@@ -15,6 +15,14 @@ pub struct ScheduleStatus {
 }
 
 #[cfg(windows)]
+fn schtasks_cmd() -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new("schtasks.exe");
+    cmd.creation_flags(0x0800_0000);
+    cmd
+}
+
+#[cfg(windows)]
 pub fn sync_windows_schedule(exe_path: &Path, cfg: &ScheduleConfig) -> Result<ScheduleStatus> {
     if !cfg.enabled {
         let _ = delete_task(NIGHTLY_TASK_NAME);
@@ -28,7 +36,7 @@ pub fn sync_windows_schedule(exe_path: &Path, cfg: &ScheduleConfig) -> Result<Sc
 
     let tr = format!("\"{}\" dream", exe_path.display());
     // Nightly daily task
-    let out1 = Command::new("schtasks.exe")
+    let out1 = schtasks_cmd()
         .args([
             "/Create",
             "/F",
@@ -51,7 +59,7 @@ pub fn sync_windows_schedule(exe_path: &Path, cfg: &ScheduleConfig) -> Result<Sc
 
     let mut boot_ok = false;
     if cfg.run_on_boot {
-        let out2 = Command::new("schtasks.exe")
+        let out2 = schtasks_cmd()
             .args([
                 "/Create",
                 "/F",
@@ -101,7 +109,7 @@ pub fn query_windows_schedule() -> ScheduleStatus {
 
 #[cfg(windows)]
 fn task_exists(name: &str) -> bool {
-    Command::new("schtasks.exe")
+    schtasks_cmd()
         .args(["/Query", "/TN", name])
         .output()
         .map(|o| o.status.success())
@@ -110,7 +118,7 @@ fn task_exists(name: &str) -> bool {
 
 #[cfg(windows)]
 fn delete_task(name: &str) -> Result<()> {
-    let _ = Command::new("schtasks.exe")
+    let _ = schtasks_cmd()
         .args(["/Delete", "/F", "/TN", name])
         .output()?;
     Ok(())

@@ -181,12 +181,14 @@ project = "{project_name}"
 
 pub fn inspect_git_state(repo_dir: &Path) -> GitSnapshot {
     let run = |args: &[&str]| -> Option<String> {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(repo_dir)
-            .args(args)
-            .output()
-            .ok()?;
+        let mut cmd = Command::new("git");
+        cmd.arg("-C").arg(repo_dir).args(args);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let out = cmd.output().ok()?;
         if !out.status.success() {
             return None;
         }

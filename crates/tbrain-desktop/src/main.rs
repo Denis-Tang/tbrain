@@ -10,7 +10,9 @@ use tbrain_core::config::{load_config, save_config, ProjectConfig, TbrainConfig}
 use tbrain_core::dream::{
     run_dream_all, test_llm_connection, DreamOptions, DreamProgressEvent, DreamProjectReport,
 };
-use tbrain_core::hosts::{connect_host, disconnect_host, status_all, HostActionResult, HostStatus, ALL_HOSTS};
+use tbrain_core::hosts::{
+    connect_host, disconnect_host, status_all, HostActionResult, HostStatus, ALL_HOSTS,
+};
 use tbrain_core::rules::{resolve_effective_rules, EffectiveRulesReport};
 use tbrain_core::scheduler::{query_windows_schedule, sync_windows_schedule, ScheduleStatus};
 use tbrain_core::storage::{LongTermRule, PendingChange, ProjectStore, SessionIndexEntry};
@@ -21,7 +23,7 @@ use tbrain_core::verify::{
 struct AppState {
     dream_running: Arc<AtomicBool>,
     dream_cancel: Mutex<Option<Arc<AtomicBool>>>,
-    last_reports: Mutex<Vec<DreamProjectReport>>,
+    last_reports: Arc<Mutex<Vec<DreamProjectReport>>>,
 }
 
 impl Default for AppState {
@@ -29,7 +31,7 @@ impl Default for AppState {
         Self {
             dream_running: Arc::new(AtomicBool::new(false)),
             dream_cancel: Mutex::new(None),
-            last_reports: Mutex::new(Vec::new()),
+            last_reports: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -40,7 +42,6 @@ struct OverviewPayload {
     cli_exe: String,
     config: TbrainConfig,
     hosts: Vec<HostStatus>,
-    schedule: ScheduleStatus,
     dream_running: bool,
     last_reports: Vec<DreamProjectReport>,
 }
@@ -70,128 +71,188 @@ fn resolve_cli_exe() -> PathBuf {
     PathBuf::from("tbrain.exe")
 }
 
-#[tauri::command]
-fn get_overview(state: State<'_, AppState>) -> Result<OverviewPayload, String> {
+fn build_overview_fast(
+    dream_running: bool,
+    last_reports: Vec<DreamProjectReport>,
+) -> Result<OverviewPayload, String> {
     let cfg = load_config().map_err(|e| e.to_string())?;
     let exe = resolve_cli_exe();
     let hosts = status_all(&exe);
-    let schedule = query_windows_schedule();
-    let last_reports = state
-        .last_reports
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
     Ok(OverviewPayload {
         version: tbrain_core::VERSION.to_string(),
         cli_exe: exe.display().to_string(),
         config: cfg,
         hosts,
-        schedule,
-        dream_running: state.dream_running.load(Ordering::Relaxed),
+        dream_running,
         last_reports,
     })
 }
 
 #[tauri::command]
-fn toggle_host(host: String, connect: bool) -> Result<HostActionResult, String> {
-    let exe = resolve_cli_exe();
-    if connect {
-        connect_host(&host, &exe).map_err(|e| e.to_string())
-    } else {
-        disconnect_host(&host).map_err(|e| e.to_string())
-    }
+async fn get_overview(state: State<'_, AppState>) -> Result<OverviewPayload, String> {
+    let dream_running = state.dream_running.load(Ordering::Relaxed);
+    let last_reports = state
+        .last_reports
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || build_overview_fast(dream_running, last_reports))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn disconnect_all_hosts() -> Result<Vec<HostActionResult>, String> {
-    let mut results = Vec::new();
-    for h in ALL_HOSTS {
-        results.push(disconnect_host(h).map_err(|e| e.to_string())?);
-    }
-    Ok(results)
+async fn get_schedule_status() -> Result<ScheduleStatus, String> {
+    tauri::async_runtime::spawn_blocking(query_windows_schedule)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn get_project_memory(project_id: String) -> Result<ProjectMemoryView, String> {
-    let cfg = load_config().map_err(|e| e.to_string())?;
-    let proj = cfg
-        .projects
-        .iter()
-        .find(|p| p.id == project_id)
-        .cloned()
-        .ok_or_else(|| format!("未找到项目: {}", project_id))?;
-    let store = ProjectStore::new(&cfg.memory_root, &proj.id, &proj.name);
-    store.ensure_initialized().map_err(|e| e.to_string())?;
-    let meta = store.load_index_meta().map_err(|e| e.to_string())?;
-    let pending = store.load_pending().map_err(|e| e.to_string())?;
-    let effective = resolve_effective_rules(&cfg, &proj.id, None).map_err(|e| e.to_string())?;
-    let latest_verify = load_latest_verify(&store);
-    Ok(ProjectMemoryView {
-        project: proj,
-        memory_dir: store.root.display().to_string(),
-        index_path: store.index_path().display().to_string(),
-        rules: meta.rules,
-        pending,
-        sessions: meta.sessions,
-        effective,
-        latest_verify,
+async fn toggle_host(host: String, connect: bool) -> Result<HostActionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let exe = resolve_cli_exe();
+        if connect {
+            connect_host(&host, &exe).map_err(|e| e.to_string())
+        } else {
+            disconnect_host(&host).map_err(|e| e.to_string())
+        }
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn run_project_verify(project_id: String) -> Result<VerificationArtifact, String> {
-    let cfg = load_config().map_err(|e| e.to_string())?;
-    run_verify(&cfg, &project_id, None).map_err(|e| e.to_string())
+async fn disconnect_all_hosts() -> Result<Vec<HostActionResult>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut results = Vec::new();
+        for h in ALL_HOSTS {
+            results.push(disconnect_host(h).map_err(|e| e.to_string())?);
+        }
+        Ok(results)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn approve_project_ratchet(project_id: String) -> Result<RatchetState, String> {
-    let cfg = load_config().map_err(|e| e.to_string())?;
-    approve_ratchet(&cfg, &project_id, None).map_err(|e| e.to_string())
+async fn get_project_memory(project_id: String) -> Result<ProjectMemoryView, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config().map_err(|e| e.to_string())?;
+        let proj = cfg
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .cloned()
+            .ok_or_else(|| format!("未找到项目: {}", project_id))?;
+        let store = ProjectStore::new(&cfg.memory_root, &proj.id, &proj.name);
+        store.ensure_initialized().map_err(|e| e.to_string())?;
+        let meta = store.load_index_meta().map_err(|e| e.to_string())?;
+        let pending = store.load_pending().map_err(|e| e.to_string())?;
+        let effective =
+            resolve_effective_rules(&cfg, &proj.id, None).map_err(|e| e.to_string())?;
+        let latest_verify = load_latest_verify(&store);
+        Ok(ProjectMemoryView {
+            project: proj,
+            memory_dir: store.root.display().to_string(),
+            index_path: store.index_path().display().to_string(),
+            rules: meta.rules,
+            pending,
+            sessions: meta.sessions,
+            effective,
+            latest_verify,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn save_settings(new_config: TbrainConfig) -> Result<TbrainConfig, String> {
-    save_config(&new_config).map_err(|e| e.to_string())?;
-    for proj in &new_config.projects {
-        let store = ProjectStore::new(&new_config.memory_root, &proj.id, &proj.name);
-        let _ = store.ensure_initialized();
-    }
-    Ok(new_config)
+async fn run_project_verify(project_id: String) -> Result<VerificationArtifact, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config().map_err(|e| e.to_string())?;
+        run_verify(&cfg, &project_id, None).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn add_project(name: String, path: String) -> Result<TbrainConfig, String> {
-    let mut cfg = load_config().map_err(|e| e.to_string())?;
-    let proj = cfg.upsert_project(name, vec![path]);
-    save_config(&cfg).map_err(|e| e.to_string())?;
-    let store = ProjectStore::new(&cfg.memory_root, &proj.id, &proj.name);
-    store.ensure_initialized().map_err(|e| e.to_string())?;
-    Ok(cfg)
+async fn approve_project_ratchet(project_id: String) -> Result<RatchetState, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config().map_err(|e| e.to_string())?;
+        approve_ratchet(&cfg, &project_id, None).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn remove_project(id_or_name: String) -> Result<TbrainConfig, String> {
-    let mut cfg = load_config().map_err(|e| e.to_string())?;
-    cfg.remove_project(&id_or_name);
-    save_config(&cfg).map_err(|e| e.to_string())?;
-    Ok(cfg)
+async fn save_settings(new_config: TbrainConfig) -> Result<TbrainConfig, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        save_config(&new_config).map_err(|e| e.to_string())?;
+        for proj in &new_config.projects {
+            let store = ProjectStore::new(&new_config.memory_root, &proj.id, &proj.name);
+            let _ = store.ensure_initialized();
+        }
+        Ok(new_config)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn test_llm() -> Result<String, String> {
-    let cfg = load_config().map_err(|e| e.to_string())?;
-    test_llm_connection(&cfg.llm).map_err(|e| e.to_string())
+async fn add_project(name: String, path: String) -> Result<TbrainConfig, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut cfg = load_config().map_err(|e| e.to_string())?;
+        let proj = cfg.upsert_project(name, vec![path]);
+        save_config(&cfg).map_err(|e| e.to_string())?;
+        let store = ProjectStore::new(&cfg.memory_root, &proj.id, &proj.name);
+        store.ensure_initialized().map_err(|e| e.to_string())?;
+        Ok(cfg)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn sync_schedule(enabled: bool, time: String, run_on_boot: bool) -> Result<ScheduleStatus, String> {
-    let mut cfg = load_config().map_err(|e| e.to_string())?;
-    cfg.dream_schedule.enabled = enabled;
-    cfg.dream_schedule.time = time;
-    cfg.dream_schedule.run_on_boot = run_on_boot;
-    save_config(&cfg).map_err(|e| e.to_string())?;
-    sync_windows_schedule(&resolve_cli_exe(), &cfg.dream_schedule).map_err(|e| e.to_string())
+async fn remove_project(id_or_name: String) -> Result<TbrainConfig, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut cfg = load_config().map_err(|e| e.to_string())?;
+        cfg.remove_project(&id_or_name);
+        save_config(&cfg).map_err(|e| e.to_string())?;
+        Ok(cfg)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn test_llm() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let cfg = load_config().map_err(|e| e.to_string())?;
+        test_llm_connection(&cfg.llm).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn sync_schedule(
+    enabled: bool,
+    time: String,
+    run_on_boot: bool,
+) -> Result<ScheduleStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut cfg = load_config().map_err(|e| e.to_string())?;
+        cfg.dream_schedule.enabled = enabled;
+        cfg.dream_schedule.time = time;
+        cfg.dream_schedule.run_on_boot = run_on_boot;
+        save_config(&cfg).map_err(|e| e.to_string())?;
+        sync_windows_schedule(&resolve_cli_exe(), &cfg.dream_schedule).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -220,6 +281,7 @@ fn start_dream(
     }
 
     let running_flag = state.dream_running.clone();
+    let last_reports_store = state.last_reports.clone();
     let app_clone = app.clone();
 
     std::thread::spawn(move || {
@@ -233,6 +295,9 @@ fn start_dream(
         });
         match res {
             Ok(reports) => {
+                if let Ok(mut guard) = last_reports_store.lock() {
+                    *guard = reports.clone();
+                }
                 let _ = app_clone.emit("dream-finished", &reports);
             }
             Err(e) => {
@@ -267,21 +332,72 @@ fn cancel_dream(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_path(path: String) -> Result<(), String> {
+async fn pick_folder(initial: Option<String>) -> Result<Option<String>, String> {
     #[cfg(windows)]
     {
-        let p = PathBuf::from(&path);
-        if p.is_dir() {
-            Command::new("explorer.exe")
-                .arg(&path)
-                .spawn()
-                .map_err(|e| e.to_string())?;
-        } else {
-            Command::new("cmd")
-                .args(["/C", "start", "", &path])
-                .spawn()
-                .map_err(|e| e.to_string())?;
-        }
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let result =
+            tauri::async_runtime::spawn_blocking(move || -> Result<Option<String>, String> {
+                let init_escaped = initial.unwrap_or_default().replace('\'', "''");
+                let ps_script = format!(
+                    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+                     Add-Type -AssemblyName System.Windows.Forms; \
+                     $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+                     $d.ShowNewFolderButton = $true; \
+                     $d.UseDescriptionForTitle = $true; \
+                     $d.Description = '选择目录'; \
+                     $init = '{init_escaped}'; \
+                     if ($init -and (Test-Path -LiteralPath $init)) {{ $d.SelectedPath = $init }}; \
+                     if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::Out.Write($d.SelectedPath) }}"
+                );
+                let output = Command::new("powershell")
+                    .args(["-NoProfile", "-STA", "-Command", &ps_script])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .map_err(|e| e.to_string())?;
+                let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if path.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(path))
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+        return Ok(result);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = initial;
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+async fn open_path(path: String) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+            let p = PathBuf::from(&path);
+            if p.is_dir() {
+                Command::new("explorer.exe")
+                    .arg(&path)
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
+            } else {
+                Command::new("cmd")
+                    .args(["/C", "start", "", &path])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
     }
     Ok(())
 }
@@ -291,6 +407,7 @@ fn main() {
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             get_overview,
+            get_schedule_status,
             toggle_host,
             disconnect_all_hosts,
             get_project_memory,
@@ -303,8 +420,30 @@ fn main() {
             sync_schedule,
             start_dream,
             cancel_dream,
+            pick_folder,
             open_path,
         ])
         .run(tauri::generate_context!())
         .expect("启动 Tbrain V2 桌面工作台失败");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn fast_overview_runs_without_blocking_subprocesses() {
+        let start = Instant::now();
+        let res = build_overview_fast(false, Vec::new());
+        let elapsed = start.elapsed();
+        assert!(res.is_ok(), "build_overview_fast failed: {:?}", res.err());
+        let payload = res.unwrap();
+        assert_eq!(payload.hosts.len(), ALL_HOSTS.len());
+        assert!(
+            elapsed.as_millis() < 500,
+            "build_overview_fast took too long: {}ms",
+            elapsed.as_millis()
+        );
+    }
 }

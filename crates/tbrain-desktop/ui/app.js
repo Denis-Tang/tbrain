@@ -5,17 +5,30 @@ const appWindow = window.__TAURI__.window.getCurrentWindow();
 document.getElementById("win-min")?.addEventListener("click", () => appWindow.minimize());
 document.getElementById("win-max")?.addEventListener("click", () => appWindow.toggleMaximize());
 document.getElementById("win-close")?.addEventListener("click", () => appWindow.close());
+document.querySelector(".drag-spacer")?.addEventListener("dblclick", () => appWindow.toggleMaximize());
+
+document.querySelectorAll(".drag-handle").forEach((el) => {
+  el.addEventListener("mousedown", (e) => {
+    if (e.button === 0 && e.detail === 1) {
+      appWindow.startDragging();
+    }
+  });
+});
 
 let overview = null;
+let scheduleStatus = null;
 const projectViews = new Map();
 const expandedProjects = new Set();
 
 function showToast(msg) {
   const el = document.getElementById("toast");
-  el.textContent = msg;
   el.hidden = false;
+  el.textContent = msg;
+  requestAnimationFrame(() => el.classList.add("is-visible"));
   clearTimeout(window.__toastTimer);
-  window.__toastTimer = setTimeout(() => { el.hidden = true; }, 2800);
+  window.__toastTimer = setTimeout(() => {
+    el.classList.remove("is-visible");
+  }, 2800);
 }
 
 function escapeHtml(str) {
@@ -24,6 +37,15 @@ function escapeHtml(str) {
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;");
+}
+
+function switchTab(tabName) {
+  document.querySelectorAll(".nav-item").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === tabName);
+  });
+  document.querySelectorAll(".page").forEach((p) => {
+    p.classList.toggle("active", p.id === `tab-${tabName}`);
+  });
 }
 
 function applyAppearance(mode) {
@@ -49,21 +71,39 @@ function appendDreamLog(msg, isErr = false) {
 function setDreamRunning(running) {
   document.getElementById("btn-start-dream").hidden = running;
   document.getElementById("btn-cancel-dream").hidden = !running;
+  document.getElementById("dream-pulse-dot").hidden = !running;
+  document.getElementById("dream-progress-card").classList.toggle("is-running", running);
+  const pill = document.getElementById("dream-run-pill");
+  if (pill) {
+    pill.textContent = running ? "运行中" : "就绪";
+    pill.className = "chip " + (running ? "blue" : "");
+  }
 }
 
-async function refreshAll() {
+async function refreshOverviewOnly() {
   overview = await invoke("get_overview");
   document.getElementById("app-version").textContent = `v${overview.version}`;
-  const connected = overview.hosts.filter((h) => h.connected).length;
-  document.getElementById("ready-label").textContent = `${connected}/${overview.hosts.length}`;
-  document.getElementById("ready-dot").classList.toggle("on", connected > 0);
   setDreamRunning(overview.dream_running);
-
-  await loadAllProjectViews();
-  renderProjects();
   renderAgents();
   renderDream();
   renderSettings();
+}
+
+async function refreshSchedule() {
+  try {
+    scheduleStatus = await invoke("get_schedule_status");
+    renderDream();
+  } catch {
+    // ignore schedule query error
+  }
+}
+
+async function refreshAll() {
+  await refreshOverviewOnly();
+  renderProjects();
+  await loadAllProjectViews();
+  renderProjects();
+  refreshSchedule();
 }
 
 async function loadAllProjectViews() {
@@ -115,6 +155,20 @@ function renderProjects() {
         : `<span class="chip err">FAIL</span>`;
     }
 
+    const verifyBodyHtml = v
+      ? `
+        ${v.gate_tamper_warning ? `<div class="tamper-strip">门禁变更告警：${escapeHtml((v.git.touched_gate_files || []).join("、"))}</div>` : ""}
+        <div class="verify-strip">
+          <div class="verify-strip-left">
+            <span class="chip ${v.ratchet_status === "violated" ? "err" : v.ratchet_status === "upgraded" ? "blue" : ""}">棘轮 ${escapeHtml(v.ratchet_status)}</span>
+            ${(v.checks || []).map((c) => `<span class="chip ${c.status === "passed" ? "ok" : "err"}">${escapeHtml(c.name)}</span>`).join("")}
+            ${(v.fitness || []).map((f) => `<span class="chip ${f.passed ? "ok" : "err"}">${escapeHtml(f.name)} (${f.occurrences}/${f.limit})</span>`).join("")}
+          </div>
+        </div>
+        ${(v.ratchet_violations || []).map((rv) => `<div class="tamper-strip">${escapeHtml(rv)}</div>`).join("")}
+      `
+      : `<div class="muted-line">尚未运行验货</div>`;
+
     const card = document.createElement("article");
     card.className = "project-card" + (isExpanded ? "" : " is-compact");
     card.innerHTML = `
@@ -147,8 +201,8 @@ function renderProjects() {
             <div class="p-section">
               <div class="p-section-head"><h3>工作目录</h3></div>
               ${(p.paths || []).map((pt) => `
-                <div class="soft-row">
-                  <div class="soft-row-main"><div class="soft-row-sub" style="margin:0">${escapeHtml(pt)}</div></div>
+                <div class="path-row">
+                  <span>${escapeHtml(pt)}</span>
                   <button type="button" class="btn quiet sm" data-open-path="${escapeHtml(pt)}">打开</button>
                 </div>
               `).join("")}
@@ -157,35 +211,28 @@ function renderProjects() {
             <div class="p-section">
               <div class="p-section-head">
                 <h3>门禁与棘轮</h3>
-                <div class="soft-row-actions">
+                <div class="item-actions">
                   ${v?.ratchet_status === "violated" ? `<button type="button" class="btn danger-ghost sm" data-approve="${escapeHtml(p.id)}">批准变更</button>` : ""}
                   ${v?.artifact_path ? `<button type="button" class="btn quiet sm" data-open-path="${escapeHtml(v.artifact_path)}">证据单</button>` : ""}
                 </div>
               </div>
-              ${v?.gate_tamper_warning ? `<div class="tamper-strip">门禁变更告警：${escapeHtml((v.git.touched_gate_files || []).join("、"))}</div>` : ""}
-              <div class="verify-strip">
-                <div class="verify-strip-left">
-                  ${verifyChip}
-                  ${v ? `<span class="chip ${v.ratchet_status === "violated" ? "err" : v.ratchet_status === "upgraded" ? "blue" : ""}">棘轮 ${escapeHtml(v.ratchet_status)}</span>` : ""}
-                  ${(v?.checks || []).map((c) => `<span class="chip ${c.status === "passed" ? "ok" : "err"}">${escapeHtml(c.name)}</span>`).join("")}
-                  ${(v?.fitness || []).map((f) => `<span class="chip ${f.passed ? "ok" : "err"}">${escapeHtml(f.name)} (${f.occurrences}/${f.limit})</span>`).join("")}
-                </div>
-              </div>
-              ${(v?.ratchet_violations || []).map((rv) => `<div class="tamper-strip">${escapeHtml(rv)}</div>`).join("")}
+              ${verifyBodyHtml}
             </div>
 
             ${pending.length > 0 ? `
               <div class="p-section">
                 <div class="p-section-head"><h3>未合并变更 (L1)</h3><span class="chip warn">${pending.length}</span></div>
-                ${pending.map((item) => `
-                  <div class="soft-row">
-                    <div class="soft-row-main">
-                      <div class="soft-row-title"><span class="chip warn">${escapeHtml(item.kind.toUpperCase())}</span> 第 ${item.round} 轮 · ${escapeHtml(item.note || item.block_id)}</div>
-                      <div class="soft-row-sub">${escapeHtml(item.user_timestamp)} · ${escapeHtml(item.session_rel_path)}</div>
+                <div class="item-list">
+                  ${pending.map((item) => `
+                    <div class="item-row">
+                      <div class="item-main">
+                        <div class="item-title"><span class="chip warn">${escapeHtml(item.kind.toUpperCase())}</span> 第 ${item.round} 轮 · ${escapeHtml(item.note || item.block_id)}</div>
+                        <div class="item-sub">${escapeHtml(item.user_timestamp)} · ${escapeHtml(item.session_rel_path)}</div>
+                      </div>
+                      <button type="button" class="btn quiet sm" data-open-path="${escapeHtml(view.memory_dir + "\\" + item.session_rel_path.replaceAll("/", "\\"))}">原话</button>
                     </div>
-                    <button type="button" class="btn quiet sm" data-open-path="${escapeHtml(view.memory_dir + "\\" + item.session_rel_path.replaceAll("/", "\\"))}">原话</button>
-                  </div>
-                `).join("")}
+                  `).join("")}
+                </div>
               </div>
             ` : ""}
 
@@ -194,48 +241,56 @@ function renderProjects() {
                 <h3>长期规则</h3>
                 <button type="button" class="btn quiet sm" data-open-path="${escapeHtml(view?.index_path || "")}">INDEX.md</button>
               </div>
-              ${rules.length === 0 ? `<div class="soft-row"><span class="agent-hint">暂无规则</span></div>` : rules.map((r) => `
-                <div class="soft-row">
-                  <div class="soft-row-main">
-                    <div class="soft-row-title">
-                      <span class="chip ${r.level === "L3" ? "ok" : ""}">${escapeHtml(r.level)}</span>
-                      <span>${escapeHtml(r.id)} · ${escapeHtml(r.text)}</span>
+              ${rules.length === 0 ? `<div class="muted-line">暂无规则</div>` : `
+                <div class="item-list">
+                  ${rules.map((r) => `
+                    <div class="item-row">
+                      <div class="item-main">
+                        <div class="item-title">
+                          <span class="chip ${r.level === "L3" ? "ok" : ""}">${escapeHtml(r.level)}</span>
+                          <span>${escapeHtml(r.id)} · ${escapeHtml(r.text)}</span>
+                        </div>
+                        <div class="item-sub">${escapeHtml(r.source_ref)}</div>
+                      </div>
                     </div>
-                    <div class="soft-row-sub">${escapeHtml(r.source_ref)}</div>
-                  </div>
+                  `).join("")}
                 </div>
-              `).join("")}
+              `}
             </div>
 
             ${suggestions.length > 0 ? `
               <div class="p-section">
                 <div class="p-section-head"><h3>待加固建议</h3><span class="chip warn">${suggestions.length}</span></div>
-                ${suggestions.map((s) => `
-                  <div class="soft-row">
-                    <div class="soft-row-main">
-                      <div class="soft-row-title">${escapeHtml(s.rule_id)} → ${escapeHtml(s.suggested_kind)}</div>
-                      <div class="soft-row-sub">${escapeHtml(s.symptom)}</div>
+                <div class="item-list">
+                  ${suggestions.map((s) => `
+                    <div class="item-row">
+                      <div class="item-main">
+                        <div class="item-title">${escapeHtml(s.rule_id)} → ${escapeHtml(s.suggested_kind)}</div>
+                        <div class="item-sub">${escapeHtml(s.symptom)}</div>
+                      </div>
                     </div>
-                  </div>
-                `).join("")}
+                  `).join("")}
+                </div>
               </div>
             ` : ""}
 
             ${sessions.length > 0 ? `
               <div class="p-section">
                 <div class="p-section-head"><h3>最近会话</h3><span class="chip">${sessions.length}</span></div>
-                ${sessions.slice(0, 6).map((s) => `
-                  <div class="soft-row">
-                    <div class="soft-row-main">
-                      <div class="soft-row-title">${escapeHtml(s.date)} · ${escapeHtml(s.title)}</div>
-                      <div class="soft-row-sub">${escapeHtml(s.host)} · ${escapeHtml(s.raw_rel_path)}</div>
+                <div class="item-list">
+                  ${sessions.slice(0, 6).map((s) => `
+                    <div class="item-row">
+                      <div class="item-main">
+                        <div class="item-title">${escapeHtml(s.date)} · ${escapeHtml(s.title)}</div>
+                        <div class="item-sub">${escapeHtml(s.host)} · ${escapeHtml(s.raw_rel_path)}</div>
+                      </div>
+                      <div class="item-actions">
+                        ${s.pruned_rel_path ? `<button type="button" class="btn quiet sm" data-open-path="${escapeHtml(view.memory_dir + "\\" + s.pruned_rel_path.replaceAll("/", "\\"))}">精简版</button>` : ""}
+                        <button type="button" class="btn quiet sm" data-open-path="${escapeHtml(view.memory_dir + "\\" + s.raw_rel_path.replaceAll("/", "\\"))}">原话</button>
+                      </div>
                     </div>
-                    <div class="soft-row-actions">
-                      ${s.pruned_rel_path ? `<button type="button" class="btn quiet sm" data-open-path="${escapeHtml(view.memory_dir + "\\" + s.pruned_rel_path.replaceAll("/", "\\"))}">精简版</button>` : ""}
-                      <button type="button" class="btn quiet sm" data-open-path="${escapeHtml(view.memory_dir + "\\" + s.raw_rel_path.replaceAll("/", "\\"))}">原话</button>
-                    </div>
-                  </div>
-                `).join("")}
+                  `).join("")}
+                </div>
               </div>
             ` : ""}
 
@@ -283,7 +338,24 @@ function renderProjects() {
       await refreshAll();
     });
 
-    card.querySelector(`[data-remove="${CSS.escape(p.id)}"]`)?.addEventListener("click", async () => {
+    const removeBtn = card.querySelector(`[data-remove="${CSS.escape(p.id)}"]`);
+    let removeArmed = false;
+    let removeTimer = null;
+    removeBtn?.addEventListener("click", async () => {
+      if (!removeArmed) {
+        removeArmed = true;
+        removeBtn.textContent = "确认移除？";
+        removeBtn.classList.remove("danger-ghost");
+        removeBtn.classList.add("danger-confirm");
+        removeTimer = setTimeout(() => {
+          removeArmed = false;
+          removeBtn.textContent = "移除项目";
+          removeBtn.classList.remove("danger-confirm");
+          removeBtn.classList.add("danger-ghost");
+        }, 3000);
+        return;
+      }
+      clearTimeout(removeTimer);
       await invoke("remove_project", { idOrName: p.id });
       expandedProjects.delete(p.id);
       projectViews.delete(p.id);
@@ -328,7 +400,7 @@ function renderAgents() {
       try {
         const res = await invoke("toggle_host", { host: h.host, connect: input.checked });
         showToast(res.detail);
-        await refreshAll();
+        await refreshOverviewOnly();
       } catch (err) {
         input.checked = !input.checked;
         showToast(String(err));
@@ -338,6 +410,27 @@ function renderAgents() {
     });
     list.appendChild(row);
   }
+}
+
+function renderDreamReports(reports) {
+  const box = document.getElementById("dream-report-list");
+  if (!reports || reports.length === 0) {
+    box.innerHTML = "";
+    return;
+  }
+  box.innerHTML = `
+    <div class="item-list">
+      ${reports.map((r) => `
+        <div class="item-row">
+          <div class="item-main">
+            <div class="item-title">${escapeHtml(r.project_name)}</div>
+            <div class="item-sub">${escapeHtml(r.summary || `处理 ${r.sessions_processed} 会话 · 规则 ${r.rules_count} · 销账 ${r.pending_cleared}`)}</div>
+          </div>
+          <span class="chip ok">已完成</span>
+        </div>
+      `).join("")}
+    </div>
+  `;
 }
 
 function renderDream() {
@@ -355,8 +448,15 @@ function renderDream() {
   document.getElementById("sched-time").value = s.time || "23:30";
   document.getElementById("sched-boot").checked = s.run_on_boot;
   const pill = document.getElementById("schedule-status-pill");
-  pill.textContent = overview.schedule.detail;
-  pill.className = "chip " + (overview.schedule.nightly_registered ? "ok" : "");
+  if (scheduleStatus) {
+    pill.textContent = scheduleStatus.detail;
+    pill.className = "chip " + (scheduleStatus.nightly_registered ? "ok" : "");
+  } else {
+    pill.textContent = s.enabled ? "已启用" : "未启用";
+    pill.className = "chip " + (s.enabled ? "ok" : "");
+  }
+
+  renderDreamReports(overview.last_reports);
 }
 
 function renderSettings() {
@@ -372,12 +472,7 @@ function renderSettings() {
 
 // Nav switching
 document.querySelectorAll(".nav-item").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    document.querySelectorAll(".nav-item").forEach((b) => b.classList.remove("active"));
-    document.querySelectorAll(".page").forEach((p) => p.classList.remove("active"));
-    btn.classList.add("active");
-    document.getElementById(`tab-${btn.dataset.tab}`).classList.add("active");
-  });
+  btn.addEventListener("click", () => switchTab(btn.dataset.tab));
 });
 
 // Appearance
@@ -395,6 +490,20 @@ const openAddProj = () => {
 document.getElementById("btn-open-add-project").addEventListener("click", openAddProj);
 document.getElementById("btn-empty-add").addEventListener("click", openAddProj);
 document.getElementById("btn-cancel-project").addEventListener("click", () => projDialog.close());
+
+document.getElementById("btn-pick-proj-path").addEventListener("click", async () => {
+  const cur = document.getElementById("new-proj-path").value.trim() || null;
+  const chosen = await invoke("pick_folder", { initial: cur });
+  if (chosen) {
+    document.getElementById("new-proj-path").value = chosen;
+    const nameInput = document.getElementById("new-proj-name");
+    if (!nameInput.value.trim()) {
+      const parts = chosen.replace(/[\\/]+$/, "").split(/[\\/]/);
+      nameInput.value = parts[parts.length - 1] || "";
+    }
+  }
+});
+
 document.getElementById("project-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const name = document.getElementById("new-proj-name").value.trim();
@@ -408,11 +517,11 @@ document.getElementById("project-form").addEventListener("submit", async (e) => 
 
 // Toolbar actions
 document.getElementById("btn-refresh-projects").addEventListener("click", refreshAll);
-document.getElementById("btn-refresh-hooks").addEventListener("click", refreshAll);
+document.getElementById("btn-refresh-hooks").addEventListener("click", refreshOverviewOnly);
 document.getElementById("btn-disconnect-all").addEventListener("click", async () => {
   await invoke("disconnect_all_hosts");
   showToast("已断开全部 Agent");
-  await refreshAll();
+  await refreshOverviewOnly();
 });
 
 document.getElementById("btn-start-dream").addEventListener("click", async () => {
@@ -444,10 +553,19 @@ document.getElementById("btn-sync-schedule").addEventListener("click", async () 
       time: document.getElementById("sched-time").value || "23:30",
       runOnBoot: document.getElementById("sched-boot").checked,
     });
+    scheduleStatus = res;
     showToast(res.detail);
-    await refreshAll();
+    await refreshOverviewOnly();
   } catch (err) {
     showToast(String(err));
+  }
+});
+
+document.getElementById("btn-pick-root").addEventListener("click", async () => {
+  const cur = document.getElementById("cfg-memory-root").value.trim() || null;
+  const chosen = await invoke("pick_folder", { initial: cur });
+  if (chosen) {
+    document.getElementById("cfg-memory-root").value = chosen;
   }
 });
 
@@ -455,7 +573,7 @@ document.getElementById("btn-open-root").addEventListener("click", () => {
   if (overview) invoke("open_path", { path: overview.config.memory_root });
 });
 
-async function saveAllSettings() {
+async function saveAllSettings(silentMsg = "已保存") {
   const next = structuredClone(overview.config);
   next.memory_root = document.getElementById("cfg-memory-root").value.trim() || "D:\\TbrainMemory";
   next.llm.base_url = document.getElementById("cfg-llm-url").value.trim();
@@ -464,11 +582,13 @@ async function saveAllSettings() {
   next.role_policy.ignore_subprocesses = document.getElementById("cfg-ignore-sub").checked;
   next.role_policy.worker_read_rules = document.getElementById("cfg-worker-read").checked;
   await invoke("save_settings", { newConfig: next });
-  showToast("已保存");
-  await refreshAll();
+  showToast(silentMsg);
+  await refreshOverviewOnly();
 }
-document.getElementById("btn-save-settings").addEventListener("click", saveAllSettings);
-document.getElementById("btn-save-role").addEventListener("click", saveAllSettings);
+
+document.getElementById("btn-save-settings").addEventListener("click", () => saveAllSettings("配置已保存"));
+document.getElementById("cfg-ignore-sub").addEventListener("change", () => saveAllSettings("已更新角色隔离"));
+document.getElementById("cfg-worker-read").addEventListener("change", () => saveAllSettings("已更新角色隔离"));
 
 document.getElementById("btn-test-llm").addEventListener("click", async () => {
   try {
@@ -495,8 +615,31 @@ listen("dream-progress", (event) => {
 listen("dream-finished", (event) => {
   setDreamRunning(false);
   const reports = event.payload || [];
+  renderDreamReports(reports);
   showToast(`整理完成 (${reports.length} 项目)`);
   refreshAll();
 });
 
-refreshAll();
+async function bootstrap() {
+  try {
+    await refreshOverviewOnly();
+    renderProjects();
+  } catch {
+    // still reveal window on error
+  }
+  requestAnimationFrame(() => {
+    requestAnimationFrame(async () => {
+      try {
+        await appWindow.show();
+      } catch {
+        // ignore if already visible
+      }
+      document.body.classList.add("is-ready");
+    });
+  });
+  await loadAllProjectViews();
+  renderProjects();
+  refreshSchedule();
+}
+
+bootstrap();

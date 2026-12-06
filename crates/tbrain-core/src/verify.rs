@@ -336,10 +336,14 @@ pub fn run_verify(
 fn execute_check(repo_dir: &Path, spec: &CheckSpec) -> CheckOutcome {
     let t0 = Instant::now();
     #[cfg(windows)]
-    let output_res = Command::new("pwsh")
-        .args(["-NoProfile", "-Command", &spec.command])
-        .current_dir(repo_dir)
-        .output();
+    let output_res = {
+        use std::os::windows::process::CommandExt;
+        Command::new("pwsh")
+            .args(["-NoProfile", "-Command", &spec.command])
+            .current_dir(repo_dir)
+            .creation_flags(0x0800_0000)
+            .output()
+    };
 
     #[cfg(not(windows))]
     let output_res = Command::new("sh")

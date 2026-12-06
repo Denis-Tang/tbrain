@@ -14,26 +14,12 @@
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <div class="titlebar" data-tauri-drag-region>
-    <div class="titlebar-brand" data-tauri-drag-region>
-      <img src="icon.svg" alt="Tbrain" draggable="false" />
-      <span>Tbrain</span>
-    </div>
-    <div class="window-actions">
-      <button type="button" class="win-btn" id="win-min" aria-label="最小化">
-        <svg viewBox="0 0 12 12"><path d="M2 6h8"/></svg>
-      </button>
-      <button type="button" class="win-btn" id="win-max" aria-label="最大化">
-        <svg viewBox="0 0 12 12"><rect x="2" y="2" width="8" height="8" rx="1"/></svg>
-      </button>
-      <button type="button" class="win-btn win-close" id="win-close" aria-label="关闭">
-        <svg viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg>
-      </button>
-    </div>
-  </div>
-
   <div class="shell">
+    <!-- Full-height integrated icon rail -->
     <aside class="rail">
+      <div class="rail-brand drag-handle" title="Tbrain">
+        <img src="icon.svg" alt="Tbrain" draggable="false" />
+      </div>
 
       <nav class="rail-nav" aria-label="主导航">
         <button type="button" class="nav-item active" data-tab="projects" title="项目">
@@ -67,186 +53,208 @@
 
       <div class="rail-foot">
         <span class="foot-ver" id="app-version">v2.0</span>
-        <div class="foot-status">
-          <span class="status-dot" id="ready-dot"></span>
-          <span id="ready-label">0/5</span>
-        </div>
       </div>
     </aside>
 
-    <main class="main">
-      <div id="toast" class="toast" hidden></div>
-
-      <!-- PAGE 1: PROJECTS (Legacy Tbrain inspired expandable cards + V2.1 Verify Cockpit) -->
-      <section class="page active" id="tab-projects">
-        <div class="col-wrap">
-          <header class="page-head">
-            <h1>项目</h1>
-            <div class="head-actions">
-              <button type="button" class="btn secondary" id="btn-refresh-projects">刷新</button>
-              <button type="button" class="btn primary" id="btn-open-add-project">新增项目</button>
-            </div>
-          </header>
-
-          <div id="projects-empty" class="card empty-card" hidden>
-            <p>暂无项目</p>
-            <button type="button" class="btn primary" id="btn-empty-add">新增项目</button>
-          </div>
-
-          <div id="projects-root-list" class="root-list"></div>
+    <!-- Seamless right content pane -->
+    <div class="content-pane">
+      <div class="drag-bar">
+        <div class="drag-spacer drag-handle"></div>
+        <div class="window-actions">
+          <button type="button" class="win-btn" id="win-min" aria-label="最小化">
+            <svg viewBox="0 0 12 12"><path d="M2.2 6h7.6"/></svg>
+          </button>
+          <button type="button" class="win-btn" id="win-max" aria-label="最大化">
+            <svg viewBox="0 0 12 12"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1.2"/></svg>
+          </button>
+          <button type="button" class="win-btn win-close" id="win-close" aria-label="关闭">
+            <svg viewBox="0 0 12 12"><path d="M2.6 2.6l6.8 6.8M9.4 2.6l-6.8 6.8"/></svg>
+          </button>
         </div>
-      </section>
+      </div>
 
-      <!-- PAGE 2: AGENTS -->
-      <section class="page" id="tab-agents">
-        <div class="col-wrap">
-          <header class="page-head">
-            <h1>Agent</h1>
-            <div class="head-actions">
-              <button type="button" class="btn secondary" id="btn-refresh-hooks">刷新</button>
-              <button type="button" class="btn danger-ghost" id="btn-disconnect-all">全部断开</button>
-            </div>
-          </header>
+      <main class="main">
+        <div id="toast" class="toast" hidden></div>
 
-          <div id="agent-list" class="agent-list"></div>
-        </div>
-      </section>
-
-      <!-- PAGE 3: DREAMING -->
-      <section class="page" id="tab-dream">
-        <div class="col-wrap">
-          <header class="page-head">
-            <h1>整理</h1>
-          </header>
-
-          <div class="dream-grid">
-            <article class="card dream-col-card">
-              <div class="card-head">
-                <h2>手动整理</h2>
+        <!-- PAGE 1: PROJECTS -->
+        <section class="page active" id="tab-projects">
+          <div class="col-wrap">
+            <header class="page-head">
+              <h1>项目</h1>
+              <div class="head-actions">
+                <button type="button" class="btn secondary" id="btn-refresh-projects">刷新</button>
+                <button type="button" class="btn primary" id="btn-open-add-project">新增项目</button>
               </div>
-              <div class="dream-col-body">
+            </header>
+
+            <div id="projects-empty" class="card empty-card" hidden>
+              <div class="empty-icon">
+                <svg viewBox="0 0 24 24"><path d="M3 7a3 3 0 0 1 3-3h3l3 3h6a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3Z"/></svg>
+              </div>
+              <p>暂无项目</p>
+              <button type="button" class="btn primary" id="btn-empty-add">新增项目</button>
+            </div>
+
+            <div id="projects-root-list" class="root-list"></div>
+          </div>
+        </section>
+
+        <!-- PAGE 2: AGENTS -->
+        <section class="page" id="tab-agents">
+          <div class="col-wrap">
+            <header class="page-head">
+              <h1>Agent</h1>
+              <div class="head-actions">
+                <button type="button" class="btn secondary" id="btn-refresh-hooks">刷新</button>
+                <button type="button" class="btn danger-ghost" id="btn-disconnect-all">全部断开</button>
+              </div>
+            </header>
+
+            <div id="agent-list" class="agent-list"></div>
+          </div>
+        </section>
+
+        <!-- PAGE 3: DREAMING -->
+        <section class="page" id="tab-dream">
+          <div class="col-wrap">
+            <header class="page-head">
+              <h1>整理</h1>
+            </header>
+
+            <div class="dream-grid">
+              <article class="card dream-col-card">
+                <div class="card-head">
+                  <h2>手动整理</h2>
+                  <span class="chip" id="dream-run-pill">就绪</span>
+                </div>
+                <div class="dream-col-body">
+                  <div class="kv-row">
+                    <label for="dream-project-select">整理范围</label>
+                    <select id="dream-project-select" class="select-inline"></select>
+                  </div>
+                  <div class="kv-row">
+                    <span>包含活跃会话</span>
+                    <label class="switch"><input type="checkbox" id="dream-force" checked /><span></span></label>
+                  </div>
+                </div>
+                <div class="card-actions">
+                  <button type="button" class="btn primary" id="btn-start-dream">开始整理</button>
+                  <button type="button" class="btn danger" id="btn-cancel-dream" hidden>中止</button>
+                </div>
+              </article>
+
+              <article class="card dream-col-card">
+                <div class="card-head">
+                  <h2>自动整理</h2>
+                  <span class="chip" id="schedule-status-pill">未启用</span>
+                </div>
+                <div class="dream-col-body">
+                  <div class="kv-row">
+                    <span>夜间自动整理</span>
+                    <label class="switch"><input type="checkbox" id="sched-enabled" /><span></span></label>
+                  </div>
+                  <div class="kv-row">
+                    <span>执行时间</span>
+                    <input type="time" id="sched-time" class="time-input" value="23:30" />
+                  </div>
+                  <div class="kv-row">
+                    <span>登录自动补跑</span>
+                    <label class="switch"><input type="checkbox" id="sched-boot" /><span></span></label>
+                  </div>
+                </div>
+                <div class="card-actions">
+                  <button type="button" class="btn secondary" id="btn-sync-schedule">同步计划</button>
+                </div>
+              </article>
+            </div>
+
+            <article class="card progress-card" id="dream-progress-card">
+              <div class="card-head">
+                <div class="progress-title">
+                  <span class="pulse-dot" id="dream-pulse-dot" hidden></span>
+                  <h2>运行进度</h2>
+                  <span class="progress-stage-inline" id="dream-stage-text">就绪</span>
+                </div>
+                <span class="tabular-num" id="dream-percent">0%</span>
+              </div>
+              <div class="progress-track">
+                <div class="progress-fill" id="dream-progress-fill" style="width: 0%"></div>
+              </div>
+              <div class="log-box" id="dream-log-box"></div>
+              <div class="report-list" id="dream-report-list"></div>
+            </article>
+          </div>
+        </section>
+
+        <!-- PAGE 4: SETTINGS -->
+        <section class="page" id="tab-settings">
+          <div class="col-wrap">
+            <header class="page-head">
+              <h1>设置</h1>
+              <div class="head-actions">
+                <button type="button" class="btn primary" id="btn-save-settings">保存配置</button>
+              </div>
+            </header>
+
+            <article class="card">
+              <div class="card-head">
+                <h2>外观</h2>
+                <div class="segmented" id="appearance-group">
+                  <button type="button" data-appearance="system">跟随系统</button>
+                  <button type="button" data-appearance="light">浅色</button>
+                  <button type="button" data-appearance="dark">深色</button>
+                </div>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-head"><h2>记忆库</h2></div>
+              <div class="field-group">
+                <label for="cfg-memory-root">根目录</label>
+                <div class="input-row">
+                  <input type="text" id="cfg-memory-root" spellcheck="false" autocomplete="off" />
+                  <button type="button" class="btn secondary" id="btn-pick-root">选择</button>
+                  <button type="button" class="btn quiet" id="btn-open-root">打开</button>
+                </div>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-head">
+                <h2>整理模型</h2>
+                <button type="button" class="btn secondary sm" id="btn-test-llm">测试连通</button>
+              </div>
+              <div class="field-grid">
                 <div class="field-group">
-                  <label for="dream-project-select">整理范围</label>
-                  <select id="dream-project-select"></select>
+                  <label for="cfg-llm-url">Base URL</label>
+                  <input type="text" id="cfg-llm-url" placeholder="http://127.0.0.1:4000/v1" spellcheck="false" />
                 </div>
-                <div class="switch-row">
-                  <span>包含活跃会话</span>
-                  <label class="switch"><input type="checkbox" id="dream-force" checked /><span></span></label>
+                <div class="field-group">
+                  <label for="cfg-llm-model">Model</label>
+                  <input type="text" id="cfg-llm-model" placeholder="deepseek-v4.1-flash" spellcheck="false" />
                 </div>
               </div>
-              <div class="card-actions">
-                <button type="button" class="btn primary" id="btn-start-dream">开始整理</button>
-                <button type="button" class="btn danger" id="btn-cancel-dream" hidden>中止</button>
+              <div class="field-group">
+                <label for="cfg-llm-key">API Key</label>
+                <input type="password" id="cfg-llm-key" placeholder="留空表示免鉴权" />
               </div>
             </article>
 
-            <article class="card dream-col-card">
-              <div class="card-head">
-                <h2>自动整理</h2>
-                <span class="chip" id="schedule-status-pill">未启用</span>
+            <article class="card">
+              <div class="card-head"><h2>角色隔离</h2></div>
+              <div class="kv-row">
+                <span>忽略子进程 Worker</span>
+                <label class="switch"><input type="checkbox" id="cfg-ignore-sub" /><span></span></label>
               </div>
-              <div class="dream-col-body">
-                <div class="switch-row">
-                  <span>夜间自动整理</span>
-                  <label class="switch"><input type="checkbox" id="sched-enabled" /><span></span></label>
-                </div>
-                <div class="switch-row">
-                  <span>执行时间</span>
-                  <input type="time" id="sched-time" class="time-input" value="23:30" />
-                </div>
-                <div class="switch-row">
-                  <span>登录自动补跑</span>
-                  <label class="switch"><input type="checkbox" id="sched-boot" /><span></span></label>
-                </div>
-              </div>
-              <div class="card-actions">
-                <button type="button" class="btn secondary" id="btn-sync-schedule">同步计划</button>
+              <div class="kv-row">
+                <span>Worker 只读规则</span>
+                <label class="switch"><input type="checkbox" id="cfg-worker-read" /><span></span></label>
               </div>
             </article>
           </div>
-
-          <article class="card">
-            <div class="card-head">
-              <h2>运行进度</h2>
-              <span class="tabular-num" id="dream-percent">0%</span>
-            </div>
-            <div class="progress-track">
-              <div class="progress-fill" id="dream-progress-fill" style="width: 0%"></div>
-            </div>
-            <div class="progress-caption" id="dream-stage-text">就绪</div>
-            <div class="log-box" id="dream-log-box"></div>
-          </article>
-        </div>
-      </section>
-
-      <!-- PAGE 4: SETTINGS -->
-      <section class="page" id="tab-settings">
-        <div class="col-wrap">
-          <header class="page-head">
-            <h1>设置</h1>
-          </header>
-
-          <article class="card">
-            <div class="card-head">
-              <h2>外观</h2>
-              <div class="segmented" id="appearance-group">
-                <button type="button" data-appearance="system">跟随系统</button>
-                <button type="button" data-appearance="light">浅色</button>
-                <button type="button" data-appearance="dark">深色</button>
-              </div>
-            </div>
-          </article>
-
-          <article class="card">
-            <div class="card-head"><h2>记忆库</h2></div>
-            <div class="field-group">
-              <label for="cfg-memory-root">根目录</label>
-              <div class="input-row">
-                <input type="text" id="cfg-memory-root" spellcheck="false" autocomplete="off" />
-                <button type="button" class="btn secondary" id="btn-open-root">打开</button>
-              </div>
-            </div>
-          </article>
-
-          <article class="card">
-            <div class="card-head"><h2>整理模型</h2></div>
-            <div class="field-grid">
-              <div class="field-group">
-                <label for="cfg-llm-url">Base URL</label>
-                <input type="text" id="cfg-llm-url" placeholder="http://127.0.0.1:4000/v1" spellcheck="false" />
-              </div>
-              <div class="field-group">
-                <label for="cfg-llm-model">Model</label>
-                <input type="text" id="cfg-llm-model" placeholder="deepseek-v4.1-flash" spellcheck="false" />
-              </div>
-            </div>
-            <div class="field-group">
-              <label for="cfg-llm-key">API Key</label>
-              <input type="password" id="cfg-llm-key" placeholder="留空表示免鉴权" />
-            </div>
-            <div class="card-actions">
-              <button type="button" class="btn secondary" id="btn-test-llm">测试连通</button>
-              <button type="button" class="btn primary" id="btn-save-settings">保存</button>
-            </div>
-          </article>
-
-          <article class="card">
-            <div class="card-head"><h2>角色隔离</h2></div>
-            <div class="switch-row">
-              <span>忽略子进程 Worker</span>
-              <label class="switch"><input type="checkbox" id="cfg-ignore-sub" /><span></span></label>
-            </div>
-            <div class="switch-row">
-              <span>Worker 只读规则</span>
-              <label class="switch"><input type="checkbox" id="cfg-worker-read" /><span></span></label>
-            </div>
-            <div class="card-actions">
-              <button type="button" class="btn primary" id="btn-save-role">保存</button>
-            </div>
-          </article>
-        </div>
-      </section>
-    </main>
+        </section>
+      </main>
+    </div>
   </div>
 
   <!-- Add Project Dialog -->
@@ -259,7 +267,10 @@
       </div>
       <div class="field-group">
         <label for="new-proj-path">工作目录</label>
-        <input type="text" id="new-proj-path" required autocomplete="off" spellcheck="false" placeholder="例如 D:\仓库集合\Tbrain" />
+        <div class="input-row">
+          <input type="text" id="new-proj-path" required autocomplete="off" spellcheck="false" placeholder="例如 D:\仓库集合\Tbrain" />
+          <button type="button" class="btn secondary" id="btn-pick-proj-path">选择</button>
+        </div>
       </div>
       <div class="card-actions">
         <button type="button" class="btn secondary" id="btn-cancel-project">取消</button>

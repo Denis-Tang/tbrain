@@ -11,8 +11,12 @@ use tbrain_core::dream::{
     run_dream_all, test_llm_connection, DreamOptions, DreamProgressEvent, DreamProjectReport,
 };
 use tbrain_core::hosts::{connect_host, disconnect_host, status_all, HostActionResult, HostStatus, ALL_HOSTS};
+use tbrain_core::rules::{resolve_effective_rules, EffectiveRulesReport};
 use tbrain_core::scheduler::{query_windows_schedule, sync_windows_schedule, ScheduleStatus};
 use tbrain_core::storage::{LongTermRule, PendingChange, ProjectStore, SessionIndexEntry};
+use tbrain_core::verify::{
+    approve_ratchet, load_latest_verify, run_verify, RatchetState, VerificationArtifact,
+};
 
 struct AppState {
     dream_running: Arc<AtomicBool>,
@@ -49,6 +53,8 @@ struct ProjectMemoryView {
     rules: Vec<LongTermRule>,
     pending: Vec<PendingChange>,
     sessions: Vec<SessionIndexEntry>,
+    effective: EffectiveRulesReport,
+    latest_verify: Option<VerificationArtifact>,
 }
 
 fn resolve_cli_exe() -> PathBuf {
@@ -118,6 +124,8 @@ fn get_project_memory(project_id: String) -> Result<ProjectMemoryView, String> {
     store.ensure_initialized().map_err(|e| e.to_string())?;
     let meta = store.load_index_meta().map_err(|e| e.to_string())?;
     let pending = store.load_pending().map_err(|e| e.to_string())?;
+    let effective = resolve_effective_rules(&cfg, &proj.id, None).map_err(|e| e.to_string())?;
+    let latest_verify = load_latest_verify(&store);
     Ok(ProjectMemoryView {
         project: proj,
         memory_dir: store.root.display().to_string(),
@@ -125,7 +133,21 @@ fn get_project_memory(project_id: String) -> Result<ProjectMemoryView, String> {
         rules: meta.rules,
         pending,
         sessions: meta.sessions,
+        effective,
+        latest_verify,
     })
+}
+
+#[tauri::command]
+fn run_project_verify(project_id: String) -> Result<VerificationArtifact, String> {
+    let cfg = load_config().map_err(|e| e.to_string())?;
+    run_verify(&cfg, &project_id, None).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn approve_project_ratchet(project_id: String) -> Result<RatchetState, String> {
+    let cfg = load_config().map_err(|e| e.to_string())?;
+    approve_ratchet(&cfg, &project_id, None).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -272,6 +294,8 @@ fn main() {
             toggle_host,
             disconnect_all_hosts,
             get_project_memory,
+            run_project_verify,
+            approve_project_ratchet,
             save_settings,
             add_project,
             remove_project,

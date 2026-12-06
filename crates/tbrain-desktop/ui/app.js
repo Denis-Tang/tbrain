@@ -158,6 +158,91 @@ async function refreshMemoryTab() {
   const pid = document.getElementById("memory-project-select").value || projects[0].id;
   currentMemoryView = await invoke("get_project_memory", { projectId: pid });
 
+  // Verify Cockpit & Ratchet
+  const v = currentMemoryView.latest_verify;
+  const vPill = document.getElementById("verify-status-pill");
+  const vMeta = document.getElementById("verify-meta-line");
+  const vTamper = document.getElementById("verify-tamper-banner");
+  const vList = document.getElementById("verify-items-list");
+  const btnApprove = document.getElementById("btn-approve-ratchet");
+  const btnOpenArt = document.getElementById("btn-open-artifact");
+  vList.innerHTML = "";
+
+  if (!v) {
+    vPill.textContent = "尚未验货";
+    vPill.className = "pill";
+    vMeta.textContent = "点击右上角“一键运行 Verify”执行必跑硬门禁、结构扫描与棘轮校验。";
+    vTamper.classList.add("hidden");
+    btnApprove.classList.add("hidden");
+    btnOpenArt.classList.add("hidden");
+  } else {
+    vPill.textContent = v.passed ? `PASS · ${v.total_duration_ms}ms` : "FAIL · 门禁未通过";
+    vPill.className = "pill " + (v.passed ? "pill-ok" : "pill-err");
+    const dirtyTag = v.git.dirty ? "含未提交改动" : "工作区干净";
+    vMeta.textContent = `Git: ${v.git.branch} @ ${v.git.head_sha} (${dirtyTag}) | 棘轮: ${v.ratchet_status} | 时间: ${v.timestamp}`;
+    btnOpenArt.classList.toggle("hidden", !v.artifact_path);
+    btnApprove.classList.toggle("hidden", v.ratchet_status !== "violated");
+
+    if (v.gate_tamper_warning) {
+      vTamper.textContent = `⚠️ 本次改动触及了门禁或测试定义（${v.git.touched_gate_files.join("、")}），请人工核对是否放宽了门禁。`;
+      vTamper.classList.remove("hidden");
+    } else {
+      vTamper.classList.add("hidden");
+    }
+
+    for (const rv of v.ratchet_violations || []) {
+      const row = document.createElement("div");
+      row.className = "list-row";
+      row.innerHTML = `<div class="row-main"><div class="row-title" style="color:var(--danger)">${rv}</div></div>`;
+      vList.appendChild(row);
+    }
+    for (const c of v.checks || []) {
+      const row = document.createElement("div");
+      row.className = "list-row";
+      row.innerHTML = `
+        <div class="row-main">
+          <div class="row-title">[行为门禁] ${c.name} <span class="pill ${c.status === "passed" ? "pill-ok" : "pill-err"}">${c.status.toUpperCase()}</span></div>
+          <div class="row-sub">${c.command} · ${c.duration_ms} ms</div>
+        </div>
+      `;
+      vList.appendChild(row);
+    }
+    for (const f of v.fitness || []) {
+      const row = document.createElement("div");
+      row.className = "list-row";
+      row.innerHTML = `
+        <div class="row-main">
+          <div class="row-title">[结构防长歪] ${f.name} <span class="pill ${f.passed ? "pill-ok" : "pill-err"}">${f.passed ? "PASS" : "FAIL"}</span></div>
+          <div class="row-sub">命中 ${f.occurrences} 处（上限 ${f.limit}）${f.fix_hint ? " · " + f.fix_hint : ""}</div>
+        </div>
+      `;
+      vList.appendChild(row);
+    }
+  }
+
+  // Hardening suggestions
+  const hSec = document.getElementById("hardening-section");
+  const hList = document.getElementById("hardening-list");
+  const suggestions = (currentMemoryView.effective && currentMemoryView.effective.hardening_suggestions) || [];
+  document.getElementById("hardening-count-pill").textContent = `${suggestions.length} 条`;
+  hList.innerHTML = "";
+  if (suggestions.length === 0) {
+    hSec.classList.add("hidden");
+  } else {
+    hSec.classList.remove("hidden");
+    for (const s of suggestions) {
+      const row = document.createElement("div");
+      row.className = "list-row";
+      row.innerHTML = `
+        <div class="row-main">
+          <div class="row-title">规则 ${s.rule_id} → 建议升级为 [${s.suggested_kind}]</div>
+          <div class="row-sub">${s.symptom}</div>
+        </div>
+      `;
+      hList.appendChild(row);
+    }
+  }
+
   // Pending changes
   const pSec = document.getElementById("pending-section");
   const pList = document.getElementById("pending-list");
@@ -184,20 +269,22 @@ async function refreshMemoryTab() {
     }
   }
 
-  // Long-term rules
+  // Long-term rules (L3 / L2 unified)
   const rList = document.getElementById("rules-list");
-  document.getElementById("rules-count-pill").textContent = `${currentMemoryView.rules.length} 条`;
+  const effRules = (currentMemoryView.effective && currentMemoryView.effective.effective_rules) || [];
+  document.getElementById("rules-count-pill").textContent = `${effRules.length} 条`;
   rList.innerHTML = "";
-  if (currentMemoryView.rules.length === 0) {
+  if (effRules.length === 0) {
     rList.innerHTML = `<div class="host-detail">暂无沉淀的长期规则。</div>`;
   } else {
-    for (const r of currentMemoryView.rules) {
+    for (const r of effRules) {
+      const isHard = r.level === "L3";
       const row = document.createElement("div");
       row.className = "list-row";
       row.innerHTML = `
         <div class="row-main">
-          <div class="row-title">${r.id} · ${r.text}</div>
-          <div class="row-sub">出处: ${r.source_ref} | 更新: ${r.updated_at}</div>
+          <div class="row-title"><span class="pill ${isHard ? "pill-ok" : ""}">${r.level} ${isHard ? "硬门禁" : "待加固"}</span> ${r.id} · ${r.text}</div>
+          <div class="row-sub">出处: ${r.source_ref}${r.linked_check ? " | 关联门禁: " + r.linked_check : ""}</div>
         </div>
       `;
       rList.appendChild(row);
@@ -293,6 +380,33 @@ document.getElementById("btn-sync-schedule").addEventListener("click", async () 
 });
 
 document.getElementById("memory-project-select").addEventListener("change", refreshMemoryTab);
+document.getElementById("btn-run-verify").addEventListener("click", async (e) => {
+  if (!currentMemoryView) return;
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  btn.textContent = "验货运行中...";
+  try {
+    const res = await invoke("run_project_verify", { projectId: currentMemoryView.project.id });
+    showToast(res.passed ? `验货全绿（${res.total_duration_ms}ms，棘轮：${res.ratchet_status}）` : "验货未通过，请查看下方红灯项");
+    await refreshMemoryTab();
+  } catch (err) {
+    showToast(`验货失败: ${err}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "一键运行 Verify";
+  }
+});
+document.getElementById("btn-approve-ratchet").addEventListener("click", async () => {
+  if (!currentMemoryView) return;
+  await invoke("approve_project_ratchet", { projectId: currentMemoryView.project.id });
+  showToast("已批准本次门禁变更并重置棘轮地板");
+  await refreshMemoryTab();
+});
+document.getElementById("btn-open-artifact").addEventListener("click", () => {
+  if (currentMemoryView?.latest_verify?.artifact_path) {
+    invoke("open_path", { path: currentMemoryView.latest_verify.artifact_path });
+  }
+});
 document.getElementById("btn-open-index").addEventListener("click", () => {
   if (currentMemoryView) invoke("open_path", { path: currentMemoryView.index_path });
 });

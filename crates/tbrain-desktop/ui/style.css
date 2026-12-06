@@ -231,6 +231,17 @@ h2 { margin: 0 0 12px; font-size: 15px; font-weight: 600; }
 
 .pill-ok { background: var(--ok-bg); color: var(--ok); border-color: #bbf7d0; }
 .pill-warn { background: var(--warn-bg); color: var(--warn); border-color: #fde68a; }
+.pill-err { background: var(--danger-bg); color: var(--danger); border-color: #fecaca; }
+
+.tamper-banner {
+  background: var(--danger-bg);
+  color: var(--danger);
+  border: 1px solid #fecaca;
+  border-radius: 8px;
+  padding: 8px 12px;
+  font-size: 12px;
+  margin-bottom: 10px;
+}
 
 .btn {
   border: 1px solid var(--border);

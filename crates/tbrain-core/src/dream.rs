@@ -1,4 +1,5 @@
 use crate::config::{LlmConfig, ProjectConfig, TbrainConfig};
+use crate::rules::{load_hardening_suggestions, save_hardening_suggestions, HardeningSuggestion};
 use crate::storage::{
     read_and_parse_session, LongTermRule, ProjectStore, PruneRange,
 };
@@ -50,13 +51,14 @@ impl Default for DreamOptions {
     }
 }
 
-const TINY_AGENT_SYSTEM_PROMPT: &str = r#"你是 Tbrain 内置的极简记忆整理代理（Dreaming Agent）。你只能使用给定的 4 个工具，严禁擅自发挥。
+const TINY_AGENT_SYSTEM_PROMPT: &str = r#"你是 Tbrain 内置的极简记忆整理代理（Dreaming Agent）。你只能使用给定的 5 个工具，严禁擅自发挥，且绝不触碰用户的 Git 工作区。
 
 严格遵守以下铁律：
 1. **只删不改**：你永远不能改写任何会话原话。精简会话时，只能调用 `apply_prune` 提交要删除的冗余区间（重复啰嗦、大段报错、无效来回试错），程序会在独立的精简阅读版上物理删除并自动插入接续标记。凡是带有规则出处或变更标记的受保护块，绝不删除。
 2. **唯一允许重写的地方**：只有通过 `update_rules_and_index` 更新总目录顶部的《长期规则》（简短几句话，必须带 `source_ref` 如 `sessions/2026-12/xxx.md#U3`）和会话简短标题。
-3. **最新优先仲裁**：处理未合并变更（pending）时，严格按 `user_timestamp` 最靠近现在的那一条为准；被推翻的旧规则从置顶《长期规则》中移除或替换。
-4. **收尾销账**：确认规则更新完成后，调用 `clear_pending` 清空已处理的变更 ID。完成后输出一句简短中文总结即可。"#;
+3. **推动文字规则升级为硬门禁**：若发现某条长期规则反复出现或具备明确可观察的失败条件，可调用 `suggest_hardening` 在本机记录一条待加固建议（供白天开发 Agent 走正常 Git 流程补进 `.tbrain/contract.toml`）。
+4. **最新优先仲裁**：处理未合并变更（pending）时，严格按 `user_timestamp` 最靠近现在的那一条为准；被推翻的旧规则从置顶《长期规则》中移除或替换。
+5. **收尾销账**：确认规则更新完成后，调用 `clear_pending` 清空已处理的变更 ID。完成后输出一句简短中文总结即可。"#;
 
 pub fn test_llm_connection(llm: &LlmConfig) -> Result<String> {
     if llm.base_url.trim().is_empty() || llm.model.trim().is_empty() {
@@ -403,6 +405,15 @@ where
                     pending_cleared_total += cleared;
                     out
                 }
+                "suggest_hardening" => {
+                    emit(
+                        on_progress,
+                        step_pct,
+                        "suggest_hardening",
+                        format!("[{}] 生成文字规则升级为硬门禁的本机建议...", proj.name),
+                    );
+                    exec_suggest_hardening(&store, &args)
+                }
                 other => json!({ "ok": false, "error": format!("未授权的工具: {}", other) }),
             };
 
@@ -544,6 +555,41 @@ fn exec_clear_pending(store: &ProjectStore, ids: &[String]) -> (Value, usize) {
     }
 }
 
+fn exec_suggest_hardening(store: &ProjectStore, args: &Value) -> Value {
+    let rule_id = args.get("rule_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let symptom = args.get("symptom").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let suggested_kind = args
+        .get("suggested_kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("check")
+        .trim();
+    let suggested_snippet = args
+        .get("suggested_snippet")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if rule_id.is_empty() || symptom.is_empty() {
+        return json!({ "ok": false, "error": "缺少 rule_id 或 symptom" });
+    }
+    let mut items = load_hardening_suggestions(store);
+    items.retain(|i| i.rule_id != rule_id);
+    items.insert(
+        0,
+        HardeningSuggestion {
+            id: format!("hdn_{}", &uuid::Uuid::new_v4().simple().to_string()[..6]),
+            rule_id: rule_id.to_string(),
+            symptom: symptom.to_string(),
+            suggested_kind: suggested_kind.to_string(),
+            suggested_snippet: suggested_snippet.to_string(),
+            created_at: Utc::now().to_rfc3339(),
+        },
+    );
+    match save_hardening_suggestions(store, &items) {
+        Ok(()) => json!({ "ok": true, "total": items.len() }),
+        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+    }
+}
+
 fn build_tiny_agent_tools() -> Value {
     json!([
         {
@@ -636,6 +682,23 @@ fn build_tiny_agent_tools() -> Value {
                         }
                     },
                     "required": ["ids"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "suggest_hardening",
+                "description": "仅在本机记录一条“文字规则升级为硬门禁”的建议（绝不改 Git 工作区），供白天开发时写入 .tbrain/contract.toml",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "rule_id": { "type": "string" },
+                        "symptom": { "type": "string" },
+                        "suggested_kind": { "type": "string", "enum": ["check", "fitness"] },
+                        "suggested_snippet": { "type": "string" }
+                    },
+                    "required": ["rule_id", "symptom", "suggested_kind"]
                 }
             }
         }

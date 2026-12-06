@@ -4,12 +4,18 @@ use serde_json::Value;
 use std::io::{self, Read};
 use std::path::PathBuf;
 use tbrain_core::config::{load_config, save_config};
+use tbrain_core::contract::write_default_contract;
 use tbrain_core::dream::{run_dream_all, test_llm_connection, DreamOptions};
 use tbrain_core::flag::{record_flag, FlagRequest};
 use tbrain_core::hook::handle_hook;
 use tbrain_core::hosts::{connect_host, disconnect_host, status_all, ALL_HOSTS};
+use tbrain_core::rules::{render_rules_text, resolve_effective_rules};
 use tbrain_core::scheduler::{query_windows_schedule, sync_windows_schedule};
 use tbrain_core::storage::{ChangeKind, ProjectStore};
+use tbrain_core::verify::{
+    approve_ratchet, install_git_pre_commit, remove_git_pre_commit, resolve_project_and_repo,
+    run_verify,
+};
 
 #[derive(Parser)]
 #[command(name = "tbrain", version, about = "Tbrain V2 · 纯 Rust 极简本地记忆外挂")]
@@ -92,6 +98,67 @@ enum Commands {
         project: String,
         #[arg(long)]
         json: bool,
+    },
+    /// 确定性查询当前已仲裁规则、硬门禁与 Git 改动命中的用户功能
+    Rules {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 运行确定性门禁、结构防长歪扫描与单向棘轮验货，生成验货证据单
+    Verify {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 在项目仓库初始化 .tbrain/contract.toml 模板
+    InitContract {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        cwd: Option<String>,
+    },
+    /// 棘轮人工批准（仅在用户故意删减或放宽旧门禁时使用）
+    Ratchet {
+        #[command(subcommand)]
+        action: RatchetAction,
+    },
+    /// 可选：为指定项目仓库安装或清爽卸载 Git pre-commit 门禁钩子
+    Gate {
+        #[command(subcommand)]
+        action: GateAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum RatchetAction {
+    Approve {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        cwd: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum GateAction {
+    Install {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        cwd: Option<String>,
+    },
+    Remove {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        cwd: Option<String>,
     },
 }
 
@@ -324,6 +391,63 @@ fn run() -> Result<()> {
                 );
             } else {
                 println!("{}", std::fs::read_to_string(store.index_path())?);
+            }
+        }
+        Commands::Rules { project, cwd, json } => {
+            let cfg = load_config()?;
+            let cwd_path = cwd.as_deref().map(std::path::Path::new);
+            let report = resolve_effective_rules(&cfg, &project, cwd_path)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", render_rules_text(&report));
+            }
+        }
+        Commands::Verify { project, cwd, json } => {
+            let cfg = load_config()?;
+            let cwd_path = cwd.as_deref().map(std::path::Path::new);
+            let artifact = run_verify(&cfg, &project, cwd_path)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&artifact)?);
+            } else {
+                println!("{}", std::fs::read_to_string(&artifact.artifact_path)?);
+            }
+            if !artifact.passed {
+                std::process::exit(1);
+            }
+        }
+        Commands::InitContract { project, cwd } => {
+            let cfg = load_config()?;
+            let cwd_path = cwd.as_deref().map(std::path::Path::new);
+            let (proj, repo_dir) = resolve_project_and_repo(&cfg, &project, cwd_path)?;
+            let path = write_default_contract(&repo_dir, &proj.name)?;
+            println!("{}", serde_json::json!({ "ok": true, "path": path }));
+        }
+        Commands::Ratchet { action } => {
+            let cfg = load_config()?;
+            match action {
+                RatchetAction::Approve { project, cwd } => {
+                    let cwd_path = cwd.as_deref().map(std::path::Path::new);
+                    let next = approve_ratchet(&cfg, &project, cwd_path)?;
+                    println!("{}", serde_json::to_string_pretty(&next)?);
+                }
+            }
+        }
+        Commands::Gate { action } => {
+            let cfg = load_config()?;
+            match action {
+                GateAction::Install { project, cwd } => {
+                    let cwd_path = cwd.as_deref().map(std::path::Path::new);
+                    let (proj, repo_dir) = resolve_project_and_repo(&cfg, &project, cwd_path)?;
+                    let p = install_git_pre_commit(&repo_dir, &current_exe(), &proj.id)?;
+                    println!("{}", serde_json::json!({ "ok": true, "hook": p }));
+                }
+                GateAction::Remove { project, cwd } => {
+                    let cwd_path = cwd.as_deref().map(std::path::Path::new);
+                    let (_proj, repo_dir) = resolve_project_and_repo(&cfg, &project, cwd_path)?;
+                    let removed = remove_git_pre_commit(&repo_dir)?;
+                    println!("{}", serde_json::json!({ "ok": true, "removed": removed }));
+                }
             }
         }
     }

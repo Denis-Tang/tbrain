@@ -1,0 +1,67 @@
+# Tbrain V2.1 自身仓库的确定性契约（Dogfooding）
+project = "Tbrain"
+
+[[checks]]
+id = "rust-workspace-tests"
+name = "全工作区单元测试与 Dreaming 端到端回归"
+command = "$env:CARGO_TARGET_DIR = \"$env:LOCALAPPDATA\\tbrain-cargo-target\"; cargo test --workspace -j 4"
+required = true
+timeout_secs = 180
+scope_paths = ["crates/"]
+rule_id = "R-CORE-TEST"
+
+[[fitness]]
+id = "no-ignored-tests"
+name = "禁止跳过测试的逃生通道"
+description = "禁止在代码中用 #[ignore] 绕过失败的测试"
+include_paths = ["crates/"]
+exclude_paths = ["crates/tbrain-core/src/contract.rs"]
+extensions = ["rs"]
+forbid_patterns = ["#[ignore]"]
+max_occurrences = 0
+fix_hint = "请修复根因，严禁使用 #[ignore] 跳过测试。"
+rule_id = "R-NO-ESCAPE"
+
+[[fitness]]
+id = "core-no-ui-coupling"
+name = "核心引擎禁止反向耦合桌面 UI"
+description = "tbrain-core 必须保持纯逻辑，严禁引用 tauri 或桌面前端"
+include_paths = ["crates/tbrain-core/src/"]
+extensions = ["rs"]
+forbid_patterns = ["use tauri", "tauri::"]
+max_occurrences = 0
+fix_hint = "请将共享逻辑留在 tbrain-core，桌面交互放在 tbrain-desktop。"
+rule_id = "R-ARCH-BOUNDARY"
+
+[[features]]
+id = "hooks-control"
+name = "五端 Hook 一键接通与清爽断开"
+paths = ["crates/tbrain-core/src/hosts/", "crates/tbrain-core/src/hook.rs"]
+checks = ["rust-workspace-tests"]
+
+[[features]]
+id = "dreaming-agent"
+name = "内置极简 Dreaming 微代理与只删不改剪辑"
+paths = ["crates/tbrain-core/src/dream.rs", "crates/tbrain-core/src/storage.rs"]
+checks = ["rust-workspace-tests"]
+
+[[features]]
+id = "verify-ratchet"
+name = "确定性门禁、结构防长歪扫描与单向棘轮"
+paths = ["crates/tbrain-core/src/contract.rs", "crates/tbrain-core/src/verify.rs", "crates/tbrain-core/src/rules.rs"]
+checks = ["rust-workspace-tests"]
+
+[[rules]]
+id = "R-CORE-TEST"
+text = "所有核心存储、角色识别、冲突打标、Dreaming 与棘轮回归测试必须 100% 通过"
+check_id = "rust-workspace-tests"
+
+[[rules]]
+id = "R-NO-ESCAPE"
+text = "严禁使用 #[ignore] 跳过失败测试"
+fitness_id = "no-ignored-tests"
+
+[[rules]]
+id = "R-ARCH-BOUNDARY"
+text = "tbrain-core 严禁反向依赖 tauri 桌面层"
+fitness_id = "core-no-ui-coupling"

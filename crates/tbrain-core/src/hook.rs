@@ -141,8 +141,8 @@ pub fn build_startup_context(
     }
 
     lines.push(format!(
-        "【变更打标指令】若本轮用户做出的新决定与上述长期规则冲突、或明确新增/撤销长期规则，请立即执行：`tbrain flag --project \"{}\" --host-key \"{}\" --kind conflict|new|revoke`（无需手数轮数或手改记录文件）。",
-        project.id, host_key
+        "【确定性命令】\n- 查询当前已仲裁规则与功能地图：`tbrain rules --project \"{}\"`\n- 本轮决策与旧规则冲突/新增/撤销时打标：`tbrain flag --project \"{}\" --host-key \"{}\" --kind conflict|new|revoke`\n- 任务收尾必跑确定性门禁与棘轮验货：`tbrain verify --project \"{}\"`",
+        project.id, project.id, host_key, project.id
     ));
 
     Ok(lines.join("\n"))

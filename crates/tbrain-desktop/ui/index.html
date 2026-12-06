@@ -1,255 +1,244 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Tbrain V2 · 记忆外挂工作台</title>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Tbrain</title>
+  <script>
+    const ap = localStorage.getItem('tbrain-appearance') || 'system';
+    document.documentElement.dataset.theme = ap === 'system'
+      ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+      : ap;
+  </script>
+  <link rel="icon" href="icon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <div class="app-shell">
-    <aside class="sidebar">
-      <div class="brand">
-        <div class="brand-mark">T</div>
-        <div>
-          <div class="brand-title">Tbrain <span class="badge">V2</span></div>
-          <div class="brand-sub">纯 Rust 极简记忆外挂</div>
-        </div>
+  <div class="shell">
+    <aside class="rail">
+      <div class="rail-brand">
+        <img src="icon.svg" alt="Tbrain" draggable="false" />
       </div>
 
-      <nav class="nav">
-        <button class="nav-item active" data-tab="hooks">
-          <span class="nav-dot"></span>
-          <span>Hook 接入控制</span>
+      <nav class="rail-nav" aria-label="主导航">
+        <button type="button" class="nav-item active" data-tab="projects" title="项目">
+          <span class="nav-icon">
+            <svg viewBox="0 0 24 24"><path d="M3 7a3 3 0 0 1 3-3h3l3 3h6a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3Z"/><path d="M8 12h8M8 16h5"/></svg>
+          </span>
+          <span class="nav-label">项目</span>
         </button>
-        <button class="nav-item" data-tab="dream">
-          <span class="nav-dot"></span>
-          <span>Dreaming 整理中心</span>
+
+        <button type="button" class="nav-item" data-tab="agents" title="Agent">
+          <span class="nav-icon">
+            <svg viewBox="0 0 24 24"><rect x="4" y="7" width="16" height="13" rx="4"/><path d="M12 3v4M8 12v2m8-2v2M8 17h8"/></svg>
+          </span>
+          <span class="nav-label">Agent</span>
         </button>
-        <button class="nav-item" data-tab="memory">
-          <span class="nav-dot"></span>
-          <span>门禁与验货驾驶舱</span>
+
+        <button type="button" class="nav-item" data-tab="dream" title="整理">
+          <span class="nav-icon">
+            <svg viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>
+          </span>
+          <span class="nav-label">整理</span>
         </button>
-        <button class="nav-item" data-tab="settings">
-          <span class="nav-dot"></span>
-          <span>项目与模型配置</span>
+
+        <button type="button" class="nav-item" data-tab="settings" title="设置">
+          <span class="nav-icon">
+            <svg viewBox="0 0 24 24"><path d="M3 7h4m6 0h8M3 17h8m6 0h4"/><circle cx="10" cy="7" r="3"/><circle cx="14" cy="17" r="3"/></svg>
+          </span>
+          <span class="nav-label">设置</span>
         </button>
       </nav>
 
-      <div class="sidebar-footer">
-        <div class="meta-label">记忆根目录</div>
-        <div class="meta-path" id="sidebar-memory-root">D:\TbrainMemory</div>
-        <button class="btn btn-ghost btn-sm full-width" id="btn-open-root">打开记忆根目录</button>
+      <div class="rail-foot">
+        <span class="foot-ver" id="app-version">v2.0</span>
+        <div class="foot-status">
+          <span class="status-dot" id="ready-dot"></span>
+          <span id="ready-label">0/5</span>
+        </div>
       </div>
     </aside>
 
     <main class="main">
-      <div id="toast" class="toast hidden"></div>
+      <div id="toast" class="toast" hidden></div>
 
-      <!-- TAB 1: HOOKS -->
-      <section class="panel active" id="tab-hooks">
-        <header class="panel-header">
-          <div>
-            <h1>五端 Hook 接入控制</h1>
-            <p class="subtitle">一键接通或清爽断开；断开即精准移除 Tbrain 钩子块，零残留且不碰其他插件。</p>
-          </div>
-          <div class="header-actions">
-            <button class="btn btn-ghost" id="btn-refresh-hooks">刷新状态</button>
-            <button class="btn btn-danger-outline" id="btn-disconnect-all">一键全部断开</button>
-          </div>
-        </header>
+      <!-- PAGE 1: PROJECTS (Legacy Tbrain inspired expandable cards + V2.1 Verify Cockpit) -->
+      <section class="page active" id="tab-projects">
+        <div class="col-wrap">
+          <header class="page-head">
+            <h1>项目</h1>
+            <div class="head-actions">
+              <button type="button" class="btn secondary" id="btn-refresh-projects">刷新</button>
+              <button type="button" class="btn primary" id="btn-open-add-project">新增项目</button>
+            </div>
+          </header>
 
-        <div class="host-grid" id="host-grid"></div>
+          <div id="projects-empty" class="card empty-card" hidden>
+            <p>暂无项目</p>
+            <button type="button" class="btn primary" id="btn-empty-add">新增项目</button>
+          </div>
+
+          <div id="projects-root-list" class="root-list"></div>
+        </div>
       </section>
 
-      <!-- TAB 2: DREAMING -->
-      <section class="panel" id="tab-dream">
-        <header class="panel-header">
-          <div>
-            <h1>Dreaming 整理中心</h1>
-            <p class="subtitle">内置极简微代理：原文物理级只删不改（自动插接续标记），仅重写置顶长期规则与索引。</p>
-          </div>
-        </header>
-
-        <div class="card dream-hero">
-          <div class="dream-controls">
-            <div class="field-inline">
-              <label for="dream-project-select">整理范围</label>
-              <select id="dream-project-select"></select>
+      <!-- PAGE 2: AGENTS -->
+      <section class="page" id="tab-agents">
+        <div class="col-wrap">
+          <header class="page-head">
+            <h1>Agent</h1>
+            <div class="head-actions">
+              <button type="button" class="btn secondary" id="btn-refresh-hooks">刷新</button>
+              <button type="button" class="btn danger-ghost" id="btn-disconnect-all">全部断开</button>
             </div>
-            <label class="checkbox-inline">
-              <input type="checkbox" id="dream-force" checked />
-              <span>包含刚刚活跃的会话</span>
-            </label>
-            <div class="spacer"></div>
-            <button class="btn btn-primary" id="btn-start-dream">立即开始 Dreaming</button>
-            <button class="btn btn-danger hidden" id="btn-cancel-dream">中止整理</button>
-          </div>
+          </header>
 
-          <div class="progress-wrap">
-            <div class="progress-top">
-              <span id="dream-stage-text">就绪，等待触发</span>
-              <strong id="dream-percent">0%</strong>
+          <div id="agent-list" class="agent-list"></div>
+        </div>
+      </section>
+
+      <!-- PAGE 3: DREAMING -->
+      <section class="page" id="tab-dream">
+        <div class="col-wrap">
+          <header class="page-head">
+            <h1>整理</h1>
+            <div class="head-actions">
+              <button type="button" class="btn primary" id="btn-start-dream">开始整理</button>
+              <button type="button" class="btn danger" id="btn-cancel-dream" hidden>中止</button>
             </div>
-            <div class="progress-bar">
+          </header>
+
+          <article class="card">
+            <div class="toolbar-row">
+              <select id="dream-project-select" class="select-compact"></select>
+              <label class="switch-inline">
+                <span class="switch"><input type="checkbox" id="dream-force" checked /><span></span></span>
+                <span>含活跃会话</span>
+              </label>
+              <div class="spacer"></div>
+              <span class="tabular-num" id="dream-percent">0%</span>
+            </div>
+
+            <div class="progress-track">
               <div class="progress-fill" id="dream-progress-fill" style="width: 0%"></div>
             </div>
-          </div>
+            <div class="progress-caption" id="dream-stage-text">就绪</div>
 
-          <div class="log-box" id="dream-log-box">
-            <div class="log-empty">点击“立即开始 Dreaming”查看实时处理进度与微代理操作日志。</div>
-          </div>
-        </div>
+            <div class="log-box" id="dream-log-box"></div>
+          </article>
 
-        <div class="card">
-          <div class="card-title-row">
-            <h2>Windows 定时与开机补跑</h2>
-            <span class="pill" id="schedule-status-pill">检查中...</span>
-          </div>
-          <div class="form-row">
-            <label class="checkbox-inline">
-              <input type="checkbox" id="sched-enabled" />
-              <span>启用夜间自动 Dreaming</span>
-            </label>
-            <div class="field-inline">
-              <label for="sched-time">每天时间</label>
-              <input type="time" id="sched-time" value="23:30" />
+          <article class="card">
+            <div class="card-head">
+              <h2>定时计划</h2>
+              <span class="chip" id="schedule-status-pill">未启用</span>
             </div>
-            <label class="checkbox-inline">
-              <input type="checkbox" id="sched-boot" />
-              <span>错过时次日登录自动补跑</span>
-            </label>
-            <div class="spacer"></div>
-            <button class="btn btn-secondary" id="btn-sync-schedule">同步到 Windows 计划任务</button>
-          </div>
+            <div class="switch-row">
+              <span>夜间自动整理</span>
+              <label class="switch"><input type="checkbox" id="sched-enabled" /><span></span></label>
+            </div>
+            <div class="switch-row">
+              <span>执行时间</span>
+              <input type="time" id="sched-time" class="time-input" value="23:30" />
+            </div>
+            <div class="switch-row">
+              <span>登录自动补跑</span>
+              <label class="switch"><input type="checkbox" id="sched-boot" /><span></span></label>
+            </div>
+            <div class="card-actions">
+              <button type="button" class="btn secondary" id="btn-sync-schedule">同步计划</button>
+            </div>
+          </article>
         </div>
       </section>
 
-      <!-- TAB 3: MEMORY & VERIFY COCKPIT -->
-      <section class="panel" id="tab-memory">
-        <header class="panel-header">
-          <div>
-            <h1>门禁、规则与验货驾驶舱</h1>
-            <p class="subtitle">一键运行确定性门禁、结构防长歪扫描与单向棘轮验货，集中审阅 L1/L2/L3 规则与验货证据单。</p>
-          </div>
-          <div class="header-actions">
-            <select id="memory-project-select"></select>
-            <button class="btn btn-primary" id="btn-run-verify">一键运行 Verify</button>
-            <button class="btn btn-ghost" id="btn-open-index">INDEX.md</button>
-            <button class="btn btn-ghost" id="btn-open-proj-dir">打开目录</button>
-          </div>
-        </header>
+      <!-- PAGE 4: SETTINGS -->
+      <section class="page" id="tab-settings">
+        <div class="col-wrap">
+          <header class="page-head">
+            <h1>设置</h1>
+          </header>
 
-        <div id="memory-empty" class="card empty-state hidden">
-          请先在「项目与模型配置」中添加至少一个项目。
-        </div>
-
-        <div id="memory-content">
-          <div class="card" id="verify-cockpit-card">
-            <div class="card-title-row">
-              <h2>最近一次验货证据单与棘轮地板</h2>
-              <div class="header-actions">
-                <span class="pill" id="verify-status-pill">尚未验货</span>
-                <button class="btn btn-danger-outline btn-sm hidden" id="btn-approve-ratchet">批准门禁变更</button>
-                <button class="btn btn-ghost btn-sm hidden" id="btn-open-artifact">打开证据单</button>
+          <article class="card">
+            <div class="card-head">
+              <h2>外观</h2>
+              <div class="segmented" id="appearance-group">
+                <button type="button" data-appearance="system">跟随系统</button>
+                <button type="button" data-appearance="light">浅色</button>
+                <button type="button" data-appearance="dark">深色</button>
               </div>
             </div>
-            <div id="verify-tamper-banner" class="tamper-banner hidden"></div>
-            <div class="host-detail" id="verify-meta-line">点击右上角“一键运行 Verify”执行必跑硬门禁与结构扫描。</div>
-            <div class="list-stack" id="verify-items-list" style="margin-top: 10px;"></div>
-          </div>
+          </article>
 
-          <div class="card pending-card hidden" id="pending-section">
-            <div class="card-title-row">
-              <h2>L1 · 尚未夜间合并的最新变更（最新优先）</h2>
-              <span class="pill pill-warn" id="pending-count-pill">0 条</span>
+          <article class="card">
+            <div class="card-head"><h2>记忆库</h2></div>
+            <div class="field-group">
+              <label for="cfg-memory-root">根目录</label>
+              <div class="input-row">
+                <input type="text" id="cfg-memory-root" spellcheck="false" autocomplete="off" />
+                <button type="button" class="btn secondary" id="btn-open-root">打开</button>
+              </div>
             </div>
-            <div class="list-stack" id="pending-list"></div>
-          </div>
+          </article>
 
-          <div class="card hidden" id="hardening-section">
-            <div class="card-title-row">
-              <h2>Dreaming 待加固硬检查建议（文字 → 硬门禁）</h2>
-              <span class="pill pill-warn" id="hardening-count-pill">0 条</span>
+          <article class="card">
+            <div class="card-head"><h2>整理模型</h2></div>
+            <div class="field-grid">
+              <div class="field-group">
+                <label for="cfg-llm-url">Base URL</label>
+                <input type="text" id="cfg-llm-url" placeholder="http://127.0.0.1:4000/v1" spellcheck="false" />
+              </div>
+              <div class="field-group">
+                <label for="cfg-llm-model">Model</label>
+                <input type="text" id="cfg-llm-model" placeholder="deepseek-v4.1-flash" spellcheck="false" />
+              </div>
             </div>
-            <div class="list-stack" id="hardening-list"></div>
-          </div>
-
-          <div class="card">
-            <div class="card-title-row">
-              <h2>L3 硬门禁 / L2 长期规则</h2>
-              <span class="pill" id="rules-count-pill">0 条</span>
+            <div class="field-group">
+              <label for="cfg-llm-key">API Key</label>
+              <input type="password" id="cfg-llm-key" placeholder="留空表示免鉴权" />
             </div>
-            <div class="list-stack" id="rules-list"></div>
-          </div>
-
-          <div class="card">
-            <div class="card-title-row">
-              <h2>会话原话与精简阅读版</h2>
-              <span class="pill" id="sessions-count-pill">0 场</span>
+            <div class="card-actions">
+              <button type="button" class="btn secondary" id="btn-test-llm">测试连通</button>
+              <button type="button" class="btn primary" id="btn-save-settings">保存</button>
             </div>
-            <div class="list-stack" id="sessions-list"></div>
-          </div>
-        </div>
-      </section>
+          </article>
 
-      <!-- TAB 4: SETTINGS -->
-      <section class="panel" id="tab-settings">
-        <header class="panel-header">
-          <div>
-            <h1>项目与模型配置</h1>
-            <p class="subtitle">管理项目目录映射、记忆根目录、Dreaming 自定义模型与 Commander/Worker 隔离策略。</p>
-          </div>
-        </header>
-
-        <div class="card">
-          <h2>项目目录绑定</h2>
-          <div class="form-row">
-            <input type="text" id="new-proj-name" placeholder="项目名称（如 Tbrain）" />
-            <input type="text" id="new-proj-path" class="flex-1" placeholder="项目根目录路径（如 D:\仓库集合\Tbrain）" />
-            <button class="btn btn-primary" id="btn-add-project">添加项目</button>
-          </div>
-          <div class="list-stack" id="projects-list" style="margin-top: 14px;"></div>
-        </div>
-
-        <div class="card">
-          <h2>Dreaming 模型与全局设置</h2>
-          <div class="form-grid">
-            <label class="field">
-              <span>记忆根目录</span>
-              <input type="text" id="cfg-memory-root" />
-            </label>
-            <label class="field">
-              <span>模型接口地址（OpenAI 兼容 Base URL）</span>
-              <input type="text" id="cfg-llm-url" placeholder="http://127.0.0.1:4000/v1" />
-            </label>
-            <label class="field">
-              <span>模型名称</span>
-              <input type="text" id="cfg-llm-model" placeholder="deepseek-v4.1-flash" />
-            </label>
-            <label class="field">
-              <span>API Key（本机免鉴权可留空）</span>
-              <input type="password" id="cfg-llm-key" placeholder="sk-..." />
-            </label>
-          </div>
-          <div class="form-row" style="margin-top: 14px;">
-            <label class="checkbox-inline">
-              <input type="checkbox" id="cfg-ignore-sub" />
-              <span>自动识别并静默忽略 Worker 子进程（只记 Commander 主会话）</span>
-            </label>
-            <label class="checkbox-inline">
-              <input type="checkbox" id="cfg-worker-read" />
-              <span>允许 Worker 只读项目长期规则</span>
-            </label>
-          </div>
-          <div class="form-row" style="margin-top: 16px;">
-            <button class="btn btn-primary" id="btn-save-settings">保存配置</button>
-            <button class="btn btn-ghost" id="btn-test-llm">测试模型连通性</button>
-          </div>
+          <article class="card">
+            <div class="card-head"><h2>角色隔离</h2></div>
+            <div class="switch-row">
+              <span>忽略子进程 Worker</span>
+              <label class="switch"><input type="checkbox" id="cfg-ignore-sub" /><span></span></label>
+            </div>
+            <div class="switch-row">
+              <span>Worker 只读规则</span>
+              <label class="switch"><input type="checkbox" id="cfg-worker-read" /><span></span></label>
+            </div>
+            <div class="card-actions">
+              <button type="button" class="btn primary" id="btn-save-role">保存</button>
+            </div>
+          </article>
         </div>
       </section>
     </main>
   </div>
+
+  <!-- Add Project Dialog -->
+  <dialog id="project-dialog" class="modal">
+    <form id="project-form" method="dialog">
+      <h2>新增项目</h2>
+      <div class="field-group">
+        <label for="new-proj-name">名称</label>
+        <input type="text" id="new-proj-name" required autocomplete="off" spellcheck="false" placeholder="例如 Tbrain" />
+      </div>
+      <div class="field-group">
+        <label for="new-proj-path">工作目录</label>
+        <input type="text" id="new-proj-path" required autocomplete="off" spellcheck="false" placeholder="例如 D:\仓库集合\Tbrain" />
+      </div>
+      <div class="card-actions">
+        <button type="button" class="btn secondary" id="btn-cancel-project">取消</button>
+        <button type="submit" class="btn primary">创建</button>
+      </div>
+    </form>
+  </dialog>
 
   <script src="app.js"></script>
 </body>

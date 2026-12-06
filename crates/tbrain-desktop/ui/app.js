@@ -1,5 +1,10 @@
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
+const appWindow = window.__TAURI__.window.getCurrentWindow();
+
+document.getElementById("win-min")?.addEventListener("click", () => appWindow.minimize());
+document.getElementById("win-max")?.addEventListener("click", () => appWindow.toggleMaximize());
+document.getElementById("win-close")?.addEventListener("click", () => appWindow.close());
 
 let overview = null;
 const projectViews = new Map();

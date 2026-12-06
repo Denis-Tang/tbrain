@@ -10,12 +10,13 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "Tbrain V2 · 记忆外挂工作台",
-        "width": 1120,
-        "height": 740,
-        "minWidth": 900,
-        "minHeight": 620,
+        "title": "Tbrain",
+        "width": 1080,
+        "height": 720,
+        "minWidth": 880,
+        "minHeight": 600,
         "resizable": true,
+        "decorations": false,
         "center": true
       }
     ],

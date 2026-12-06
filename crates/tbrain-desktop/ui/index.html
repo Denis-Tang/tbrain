@@ -14,11 +14,26 @@
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
+  <div class="titlebar" data-tauri-drag-region>
+    <div class="titlebar-brand" data-tauri-drag-region>
+      <img src="icon.svg" alt="Tbrain" draggable="false" />
+      <span>Tbrain</span>
+    </div>
+    <div class="window-actions">
+      <button type="button" class="win-btn" id="win-min" aria-label="最小化">
+        <svg viewBox="0 0 12 12"><path d="M2 6h8"/></svg>
+      </button>
+      <button type="button" class="win-btn" id="win-max" aria-label="最大化">
+        <svg viewBox="0 0 12 12"><rect x="2" y="2" width="8" height="8" rx="1"/></svg>
+      </button>
+      <button type="button" class="win-btn win-close" id="win-close" aria-label="关闭">
+        <svg viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg>
+      </button>
+    </div>
+  </div>
+
   <div class="shell">
     <aside class="rail">
-      <div class="rail-brand">
-        <img src="icon.svg" alt="Tbrain" draggable="false" />
-      </div>
 
       <nav class="rail-nav" aria-label="主导航">
         <button type="button" class="nav-item active" data-tab="projects" title="项目">
@@ -102,51 +117,64 @@
         <div class="col-wrap">
           <header class="page-head">
             <h1>整理</h1>
-            <div class="head-actions">
-              <button type="button" class="btn primary" id="btn-start-dream">开始整理</button>
-              <button type="button" class="btn danger" id="btn-cancel-dream" hidden>中止</button>
-            </div>
           </header>
 
+          <div class="dream-grid">
+            <article class="card dream-col-card">
+              <div class="card-head">
+                <h2>手动整理</h2>
+              </div>
+              <div class="dream-col-body">
+                <div class="field-group">
+                  <label for="dream-project-select">整理范围</label>
+                  <select id="dream-project-select"></select>
+                </div>
+                <div class="switch-row">
+                  <span>包含活跃会话</span>
+                  <label class="switch"><input type="checkbox" id="dream-force" checked /><span></span></label>
+                </div>
+              </div>
+              <div class="card-actions">
+                <button type="button" class="btn primary" id="btn-start-dream">开始整理</button>
+                <button type="button" class="btn danger" id="btn-cancel-dream" hidden>中止</button>
+              </div>
+            </article>
+
+            <article class="card dream-col-card">
+              <div class="card-head">
+                <h2>自动整理</h2>
+                <span class="chip" id="schedule-status-pill">未启用</span>
+              </div>
+              <div class="dream-col-body">
+                <div class="switch-row">
+                  <span>夜间自动整理</span>
+                  <label class="switch"><input type="checkbox" id="sched-enabled" /><span></span></label>
+                </div>
+                <div class="switch-row">
+                  <span>执行时间</span>
+                  <input type="time" id="sched-time" class="time-input" value="23:30" />
+                </div>
+                <div class="switch-row">
+                  <span>登录自动补跑</span>
+                  <label class="switch"><input type="checkbox" id="sched-boot" /><span></span></label>
+                </div>
+              </div>
+              <div class="card-actions">
+                <button type="button" class="btn secondary" id="btn-sync-schedule">同步计划</button>
+              </div>
+            </article>
+          </div>
+
           <article class="card">
-            <div class="toolbar-row">
-              <select id="dream-project-select" class="select-compact"></select>
-              <label class="switch-inline">
-                <span class="switch"><input type="checkbox" id="dream-force" checked /><span></span></span>
-                <span>含活跃会话</span>
-              </label>
-              <div class="spacer"></div>
+            <div class="card-head">
+              <h2>运行进度</h2>
               <span class="tabular-num" id="dream-percent">0%</span>
             </div>
-
             <div class="progress-track">
               <div class="progress-fill" id="dream-progress-fill" style="width: 0%"></div>
             </div>
             <div class="progress-caption" id="dream-stage-text">就绪</div>
-
             <div class="log-box" id="dream-log-box"></div>
-          </article>
-
-          <article class="card">
-            <div class="card-head">
-              <h2>定时计划</h2>
-              <span class="chip" id="schedule-status-pill">未启用</span>
-            </div>
-            <div class="switch-row">
-              <span>夜间自动整理</span>
-              <label class="switch"><input type="checkbox" id="sched-enabled" /><span></span></label>
-            </div>
-            <div class="switch-row">
-              <span>执行时间</span>
-              <input type="time" id="sched-time" class="time-input" value="23:30" />
-            </div>
-            <div class="switch-row">
-              <span>登录自动补跑</span>
-              <label class="switch"><input type="checkbox" id="sched-boot" /><span></span></label>
-            </div>
-            <div class="card-actions">
-              <button type="button" class="btn secondary" id="btn-sync-schedule">同步计划</button>
-            </div>
           </article>
         </div>
       </section>

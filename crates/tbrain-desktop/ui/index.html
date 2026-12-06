@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tbrain V2 · 记忆外挂工作台</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">T</div>
+        <div>
+          <div class="brand-title">Tbrain <span class="badge">V2</span></div>
+          <div class="brand-sub">纯 Rust 极简记忆外挂</div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-item active" data-tab="hooks">
+          <span class="nav-dot"></span>
+          <span>Hook 接入控制</span>
+        </button>
+        <button class="nav-item" data-tab="dream">
+          <span class="nav-dot"></span>
+          <span>Dreaming 整理中心</span>
+        </button>
+        <button class="nav-item" data-tab="memory">
+          <span class="nav-dot"></span>
+          <span>长期规则与记忆</span>
+        </button>
+        <button class="nav-item" data-tab="settings">
+          <span class="nav-dot"></span>
+          <span>项目与模型配置</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="meta-label">记忆根目录</div>
+        <div class="meta-path" id="sidebar-memory-root">D:\TbrainMemory</div>
+        <button class="btn btn-ghost btn-sm full-width" id="btn-open-root">打开记忆根目录</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <div id="toast" class="toast hidden"></div>
+
+      <!-- TAB 1: HOOKS -->
+      <section class="panel active" id="tab-hooks">
+        <header class="panel-header">
+          <div>
+            <h1>五端 Hook 接入控制</h1>
+            <p class="subtitle">一键接通或清爽断开；断开即精准移除 Tbrain 钩子块，零残留且不碰其他插件。</p>
+          </div>
+          <div class="header-actions">
+            <button class="btn btn-ghost" id="btn-refresh-hooks">刷新状态</button>
+            <button class="btn btn-danger-outline" id="btn-disconnect-all">一键全部断开</button>
+          </div>
+        </header>
+
+        <div class="host-grid" id="host-grid"></div>
+      </section>
+
+      <!-- TAB 2: DREAMING -->
+      <section class="panel" id="tab-dream">
+        <header class="panel-header">
+          <div>
+            <h1>Dreaming 整理中心</h1>
+            <p class="subtitle">内置极简微代理：原文物理级只删不改（自动插接续标记），仅重写置顶长期规则与索引。</p>
+          </div>
+        </header>
+
+        <div class="card dream-hero">
+          <div class="dream-controls">
+            <div class="field-inline">
+              <label for="dream-project-select">整理范围</label>
+              <select id="dream-project-select"></select>
+            </div>
+            <label class="checkbox-inline">
+              <input type="checkbox" id="dream-force" checked />
+              <span>包含刚刚活跃的会话</span>
+            </label>
+            <div class="spacer"></div>
+            <button class="btn btn-primary" id="btn-start-dream">立即开始 Dreaming</button>
+            <button class="btn btn-danger hidden" id="btn-cancel-dream">中止整理</button>
+          </div>
+
+          <div class="progress-wrap">
+            <div class="progress-top">
+              <span id="dream-stage-text">就绪，等待触发</span>
+              <strong id="dream-percent">0%</strong>
+            </div>
+            <div class="progress-bar">
+              <div class="progress-fill" id="dream-progress-fill" style="width: 0%"></div>
+            </div>
+          </div>
+
+          <div class="log-box" id="dream-log-box">
+            <div class="log-empty">点击“立即开始 Dreaming”查看实时处理进度与微代理操作日志。</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title-row">
+            <h2>Windows 定时与开机补跑</h2>
+            <span class="pill" id="schedule-status-pill">检查中...</span>
+          </div>
+          <div class="form-row">
+            <label class="checkbox-inline">
+              <input type="checkbox" id="sched-enabled" />
+              <span>启用夜间自动 Dreaming</span>
+            </label>
+            <div class="field-inline">
+              <label for="sched-time">每天时间</label>
+              <input type="time" id="sched-time" value="23:30" />
+            </div>
+            <label class="checkbox-inline">
+              <input type="checkbox" id="sched-boot" />
+              <span>错过时次日登录自动补跑</span>
+            </label>
+            <div class="spacer"></div>
+            <button class="btn btn-secondary" id="btn-sync-schedule">同步到 Windows 计划任务</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: MEMORY PREVIEW -->
+      <section class="panel" id="tab-memory">
+        <header class="panel-header">
+          <div>
+            <h1>项目长期规则与记忆预览</h1>
+            <p class="subtitle">置顶展示最新冲突标记与长期规则，每条均可直达原话文档核对。</p>
+          </div>
+          <div class="header-actions">
+            <select id="memory-project-select"></select>
+            <button class="btn btn-ghost" id="btn-open-index">打开 INDEX.md</button>
+            <button class="btn btn-ghost" id="btn-open-proj-dir">打开项目记忆目录</button>
+          </div>
+        </header>
+
+        <div id="memory-empty" class="card empty-state hidden">
+          请先在「项目与模型配置」中添加至少一个项目。
+        </div>
+
+        <div id="memory-content">
+          <div class="card pending-card hidden" id="pending-section">
+            <div class="card-title-row">
+              <h2>尚未夜间合并的最新变更（最新优先）</h2>
+              <span class="pill pill-warn" id="pending-count-pill">0 条</span>
+            </div>
+            <div class="list-stack" id="pending-list"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-title-row">
+              <h2>已沉淀长期规则</h2>
+              <span class="pill" id="rules-count-pill">0 条</span>
+            </div>
+            <div class="list-stack" id="rules-list"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-title-row">
+              <h2>会话原话与精简阅读版</h2>
+              <span class="pill" id="sessions-count-pill">0 场</span>
+            </div>
+            <div class="list-stack" id="sessions-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: SETTINGS -->
+      <section class="panel" id="tab-settings">
+        <header class="panel-header">
+          <div>
+            <h1>项目与模型配置</h1>
+            <p class="subtitle">管理项目目录映射、记忆根目录、Dreaming 自定义模型与 Commander/Worker 隔离策略。</p>
+          </div>
+        </header>
+
+        <div class="card">
+          <h2>项目目录绑定</h2>
+          <div class="form-row">
+            <input type="text" id="new-proj-name" placeholder="项目名称（如 Tbrain）" />
+            <input type="text" id="new-proj-path" class="flex-1" placeholder="项目根目录路径（如 D:\仓库集合\Tbrain）" />
+            <button class="btn btn-primary" id="btn-add-project">添加项目</button>
+          </div>
+          <div class="list-stack" id="projects-list" style="margin-top: 14px;"></div>
+        </div>
+
+        <div class="card">
+          <h2>Dreaming 模型与全局设置</h2>
+          <div class="form-grid">
+            <label class="field">
+              <span>记忆根目录</span>
+              <input type="text" id="cfg-memory-root" />
+            </label>
+            <label class="field">
+              <span>模型接口地址（OpenAI 兼容 Base URL）</span>
+              <input type="text" id="cfg-llm-url" placeholder="http://127.0.0.1:4000/v1" />
+            </label>
+            <label class="field">
+              <span>模型名称</span>
+              <input type="text" id="cfg-llm-model" placeholder="deepseek-v4.1-flash" />
+            </label>
+            <label class="field">
+              <span>API Key（本机免鉴权可留空）</span>
+              <input type="password" id="cfg-llm-key" placeholder="sk-..." />
+            </label>
+          </div>
+          <div class="form-row" style="margin-top: 14px;">
+            <label class="checkbox-inline">
+              <input type="checkbox" id="cfg-ignore-sub" />
+              <span>自动识别并静默忽略 Worker 子进程（只记 Commander 主会话）</span>
+            </label>
+            <label class="checkbox-inline">
+              <input type="checkbox" id="cfg-worker-read" />
+              <span>允许 Worker 只读项目长期规则</span>
+            </label>
+          </div>
+          <div class="form-row" style="margin-top: 16px;">
+            <button class="btn btn-primary" id="btn-save-settings">保存配置</button>
+            <button class="btn btn-ghost" id="btn-test-llm">测试模型连通性</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

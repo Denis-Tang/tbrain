@@ -56,7 +56,7 @@ enum Commands {
         #[arg(long)]
         note: Option<String>,
     },
-    /// 手动或定时触发内置 Dreaming 微代理
+    /// 手动或定时触发统一 Dreaming 整理管线（默认单轮结构化提炼 + 遇未解 pending 按需升级工具循环；fast-batch 仅跑单轮提炼）
     Dream {
         #[arg(long)]
         project: Option<String>,

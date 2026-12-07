@@ -3,7 +3,7 @@ use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
@@ -90,6 +90,53 @@ pub struct SessionFact {
     pub basis: String,
     #[serde(default)]
     pub quote: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub topics: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TopicsRegistry {
+    #[serde(default)]
+    pub canonical: BTreeMap<String, Vec<String>>,
+}
+
+impl TopicsRegistry {
+    fn group(&self, term: &str) -> Option<(&String, &Vec<String>)> {
+        let term = normalize_topic(term);
+        self.canonical
+            .get_key_value(&term)
+            .or_else(|| {
+                self.canonical
+                    .iter()
+                    .find(|(key, _)| normalize_topic(key) == term)
+            })
+            .or_else(|| {
+                self.canonical
+                    .iter()
+                    .find(|(_, aliases)| aliases.iter().any(|alias| normalize_topic(alias) == term))
+            })
+    }
+
+    pub fn expand_term(&self, term: &str, max_extra: usize) -> Vec<String> {
+        let Some((canonical, aliases)) = self.group(term) else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::from([normalize_topic(term)]);
+        std::iter::once(canonical)
+            .chain(aliases)
+            .map(|label| normalize_topic(label))
+            .filter(|label| !label.is_empty() && seen.insert(label.clone()))
+            .take(max_extra)
+            .collect()
+    }
+}
+
+pub(crate) fn normalize_topic(label: &str) -> String {
+    label
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,6 +281,100 @@ impl ProjectStore {
 
     pub fn index_meta_path(&self) -> PathBuf {
         self.root.join("state").join("index_meta.json")
+    }
+
+    pub fn topics_path(&self) -> PathBuf {
+        self.root.join("state").join("topics.toml")
+    }
+
+    pub fn load_topics_registry(&self) -> TopicsRegistry {
+        self.read_topics_registry().unwrap_or_default()
+    }
+
+    fn read_topics_registry(&self) -> Result<TopicsRegistry> {
+        match fs::read_to_string(self.topics_path()) {
+            Ok(raw) => Ok(toml::from_str(&raw)?),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(TopicsRegistry::default()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    pub fn save_topics_registry(&self, reg: &TopicsRegistry) -> Result<()> {
+        atomic_write(&self.topics_path(), toml::to_string_pretty(reg)?.as_bytes())
+    }
+
+    /// Add aliases under the caller's project lock, returning the number of new aliases.
+    pub fn merge_topic_aliases(&self, updates: &[(String, Vec<String>)]) -> Result<usize> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let mut reg = self.read_topics_registry()?;
+        let mut added = 0;
+        for (canonical, aliases) in updates {
+            let canonical = normalize_topic(canonical);
+            if canonical.is_empty() {
+                continue;
+            }
+            let key = reg
+                .canonical
+                .keys()
+                .find(|key| normalize_topic(key) == canonical)
+                .cloned()
+                .unwrap_or_else(|| canonical.clone());
+            let mut seen: HashSet<_> = reg
+                .canonical
+                .get(&key)
+                .into_iter()
+                .flatten()
+                .map(|alias| normalize_topic(alias))
+                .collect();
+            seen.insert(canonical);
+            let new: Vec<_> = aliases
+                .iter()
+                .map(|alias| normalize_topic(alias))
+                .filter(|alias| !alias.is_empty() && seen.insert(alias.clone()))
+                .collect();
+            if !new.is_empty() {
+                added += new.len();
+                reg.canonical.entry(key).or_default().extend(new);
+            }
+        }
+        if added > 0 {
+            self.save_topics_registry(&reg)?;
+        }
+        Ok(added)
+    }
+
+    pub fn top_canonical_topics(&self, limit: usize) -> Vec<(String, usize)> {
+        let reg = self.load_topics_registry();
+        let mut sessions_by_topic: BTreeMap<_, HashSet<_>> = reg
+            .canonical
+            .keys()
+            .map(|key| normalize_topic(key))
+            .filter(|key| !key.is_empty())
+            .map(|key| (key, HashSet::new()))
+            .collect();
+        for entry in self.load_index_meta().unwrap_or_default().sessions {
+            for label in entry.key_facts.iter().flat_map(|fact| &fact.topics) {
+                let label = normalize_topic(label);
+                if !label.is_empty() {
+                    let canonical = reg
+                        .group(&label)
+                        .map_or(label, |(key, _)| normalize_topic(key));
+                    sessions_by_topic
+                        .entry(canonical)
+                        .or_default()
+                        .insert(entry.session_id.clone());
+                }
+            }
+        }
+        let mut topics: Vec<_> = sessions_by_topic
+            .into_iter()
+            .map(|(label, sessions)| (label, sessions.len()))
+            .collect();
+        topics.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        topics.truncate(limit);
+        topics
     }
 
     pub fn lock(&self) -> Result<File> {
@@ -1629,6 +1770,75 @@ mod tests {
     use chrono::TimeZone;
 
     #[test]
+    fn topics_registry_preserves_aliases_and_counts_distinct_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ProjectStore::new(tmp.path(), "topics", "Topics");
+        assert_eq!(store.load_topics_registry(), TopicsRegistry::default());
+        let reg = TopicsRegistry {
+            canonical: BTreeMap::from([
+                ("Hobbies".into(), vec!["Crafts".into()]),
+                ("travel".into(), vec![]),
+            ]),
+        };
+        store.save_topics_registry(&reg).unwrap();
+        assert_eq!(store.topics_path(), store.root.join("state/topics.toml"));
+        assert_eq!(store.load_topics_registry(), reg);
+        let guard = store.lock().unwrap();
+        let updates = [(
+            " HOBBIES ".into(),
+            vec![
+                " crafts ".into(),
+                " Interests ".into(),
+                "INTERESTS".into(),
+                " Hobbies ".into(),
+                " ".into(),
+            ],
+        )];
+        assert_eq!(store.merge_topic_aliases(&updates).unwrap(), 1);
+        assert_eq!(store.merge_topic_aliases(&updates).unwrap(), 0);
+        drop(guard);
+        let merged = store.load_topics_registry();
+        assert_eq!(merged.canonical["Hobbies"], ["Crafts", "interests"]);
+        assert_eq!(merged.expand_term("HoBbies", 4), ["crafts", "interests"]);
+        assert_eq!(merged.expand_term(" INTERESTS ", 4), ["hobbies", "crafts"]);
+        assert_eq!(merged.expand_term("CRAFTS", 1), ["hobbies"]);
+        assert!(merged.expand_term("other", 4).is_empty());
+        assert!(merged.expand_term("crafts", 0).is_empty());
+
+        let at = parse_flexible_timestamp("2026-01-01").unwrap();
+        for id in ["first", "second"] {
+            store.append_message("codex", id, "user", id, at).unwrap();
+        }
+        let mut meta = store.load_index_meta().unwrap();
+        let legacy: SessionFact = serde_json::from_value(serde_json::json!({
+            "text": "Legacy fact", "source_ref": "sessions/example.md#U1"
+        }))
+        .unwrap();
+        assert!(legacy.topics.is_empty());
+        assert!(serde_json::to_value(&legacy)
+            .unwrap()
+            .get("topics")
+            .is_none());
+        let mut fact = legacy;
+        fact.topics = vec!["Crafts".into(), "hobbies".into(), "new topic".into()];
+        meta.sessions[0].key_facts = vec![fact.clone(), fact.clone()];
+        fact.topics = vec!["INTERESTS".into()];
+        meta.sessions[1].key_facts.push(fact);
+        store.write_index_and_meta(&meta).unwrap();
+        assert_eq!(
+            store.top_canonical_topics(3),
+            vec![
+                ("hobbies".to_string(), 2),
+                ("new topic".to_string(), 1),
+                ("travel".to_string(), 0),
+            ]
+        );
+        assert_eq!(store.top_canonical_topics(1), vec![("hobbies".to_string(), 2)]);
+
+        fs::write(store.topics_path(), "[broken").unwrap();
+        assert_eq!(store.load_topics_registry(), TopicsRegistry::default());
+    }
+    #[test]
     fn extracts_engineering_entities_in_first_seen_order() {
         let text = r#"检查 D:\仓库集合\src\QueueStore.RS、D:/仓库集合/src/queuestore.rs、
             src\retry_policy.toml、wire_queue WireQueue retry-window ERR_QUEUE_FULL E0609。
@@ -1767,6 +1977,7 @@ mod tests {
         let fact = SessionFact {
             text: "Proposal 5 accepted".into(), source_ref: source_ref.clone(), event_date: None,
             basis: "user_ratified".into(), quote: Some("Proposal 5".into()),
+            topics: Vec::new(),
         };
         let rule = LongTermRule {
             id: "R1".into(), text: fact.text.clone(), source_ref: source_ref.clone(),

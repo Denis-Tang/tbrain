@@ -1,16 +1,17 @@
 use crate::config::{LlmConfig, ProjectConfig, TbrainConfig};
 use crate::rules::{load_hardening_suggestions, save_hardening_suggestions, HardeningSuggestion};
 use crate::storage::{
-    collapse_whitespace, is_pasted_content, parse_source_ref_blocks, read_and_parse_session,
-    source_ref_basis, verify_extractive_anchor, verify_extractive_anchor_with_year, CandidateRule,
-    ChangeKind, LongTermRule, PendingChange, ProjectStore, PruneRange, SessionFact, SessionIndexEntry,
-    MessageBlock,
+    collapse_whitespace, is_pasted_content, normalize_topic, parse_source_ref_blocks,
+    read_and_parse_session, source_ref_basis, verify_extractive_anchor,
+    verify_extractive_anchor_with_year, CandidateRule, ChangeKind, LongTermRule, MessageBlock,
+    PendingChange, ProjectStore, PruneRange, SessionFact, SessionIndexEntry,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Duration, Local, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -275,13 +276,31 @@ where
     let client = DreamClient::new(&cfg.llm, &opts.cancel)?;
     let mut processed = HashSet::new();
     let mut summaries = Vec::new();
-    let batches = candidate_sessions.chunks(opts.batch_size.max(1));
-    let count = batches.len().min(if opts.max_batches == 0 {
+    let mut batch_starts = vec![0];
+    let mut batch_bytes = 0_u64;
+    for (i, session) in candidate_sessions.iter().enumerate() {
+        let bytes = store
+            .resolve_memory_file(&session.raw_rel_path.replace('\\', "/"))
+            .and_then(|path| Ok(fs::metadata(path)?.len()))
+            .unwrap_or(0); // The batch reader reports any missing or unreadable file.
+        let batch_start = *batch_starts.last().unwrap();
+        if i > batch_start
+            && (i - batch_start >= opts.batch_size.max(1)
+                || batch_bytes.saturating_add(bytes) > 55_000)
+        {
+            batch_starts.push(i);
+            batch_bytes = 0;
+        }
+        batch_bytes = batch_bytes.saturating_add(bytes);
+    }
+    batch_starts.push(candidate_sessions.len());
+    let count = (batch_starts.len() - 1).min(if opts.max_batches == 0 {
         usize::MAX
     } else {
         opts.max_batches
     });
-    for (index, sessions) in batches.take(count).enumerate() {
+    for (index, bounds) in batch_starts.windows(2).take(count).enumerate() {
+        let sessions = &candidate_sessions[bounds[0]..bounds[1]];
         let pending: Vec<_> = store
             .load_pending()?
             .into_iter()
@@ -308,7 +327,7 @@ where
         let unresolved: Vec<_> = store.load_pending()?.into_iter()
             .filter(|p| outcome.extracted.contains(&p.session_id))
             .collect();
-        if opts.mode == DreamMode::Agent && (!unresolved.is_empty() || !outcome.rejected_rules.is_empty()) {
+        if opts.mode == DreamMode::Agent && !unresolved.is_empty() {
             let sessions: Vec<_> = sessions.iter()
                 .filter(|session| outcome.extracted.contains(&session.session_id))
                 .cloned().collect();
@@ -316,7 +335,7 @@ where
             let summary = run_agent_batch(&client, &escalation, &outcome, &mut report, |step| {
                 emit(
                     on_progress,
-                    (25 + (index * 65 + step * 65 / 12) / count) as u8,
+                    (25 + (index * 65 + step * 65 / 6) / count) as u8,
                     "agent_step",
                     format!(
                         "[{}] 第 {} 批微代理推理中（第 {} 步）",
@@ -580,10 +599,10 @@ fn run_agent_batch(
     let mut summary = "整理完成".into();
     let mut resolved = extraction.resolved.clone();
     let mut can_clear = extraction.rejected_rules.is_empty();
-    for step in 0..12 {
+    for step in 0..6 {
         on_step(step);
         let message = client.complete(
-            json!({"messages": messages, "tools": tools, "tool_choice": "auto"}),
+            json!({"reasoning_effort": "low", "messages": messages, "tools": tools, "tool_choice": "auto"}),
             report,
         )?;
         messages.push(message.clone());
@@ -665,7 +684,8 @@ fn run_agent_batch(
 
 const FAST_BATCH_PROMPT: &str = r#"You are Tbrain's lightweight memory consolidator. Read each session's user blocks (`U#`) and assistant previews (`A#`), extract concise atomic facts and durable rules supported by the user's statements or explicit decisions, resolve pending rule changes, and optionally prune purely redundant assistant chatter. Return ONLY a single valid JSON object (no commentary outside JSON):
 {"session_titles":[{"session_id":"...","title":"concise topic title"}],
- "session_facts":[{"session_id":"...","entities":["entity1"],"facts":[{"text":"concise atomic fact","source_ref":"sessions/...md#U1","quote":"verbatim evidence","event_date":"YYYY-MM-DD"}]}],
+ "session_facts":[{"session_id":"...","entities":["entity1"],"facts":[{"text":"concise atomic fact","source_ref":"sessions/...md#U1","quote":"verbatim evidence","event_date":"YYYY-MM-DD","topics":["topic1","topic2"]}]}],
+ "topic_aliases":[{"canonical":"hobbies","aliases":["crafts","leisure"]}],
  "upsert_rules":[{"id":"...","text":"...","source_ref":"sessions/...md#A5+U6","quote":"verbatim evidence","supersedes_rule_id":"optional existing rule ID"}],
  "retire_rules":[{"id":"...","superseded_by":"...","reason":"..."}],
  "prunes":[{"session_id":"...","deletes":[{"start_block":"A1","end_block":"A1","reason":"..."}]}],
@@ -677,7 +697,9 @@ Rules:
 3. Strict speaker isolation: use the exact session path plus `#U<n>` for a direct user statement, or `#A<m>+U<n>` for a concrete assistant proposal explicitly ratified or selected in the first user turn after it. A standalone `#A<m>` is forbidden. Omit unconfirmed suggestions, mere acknowledgments, and pasted third-party claims as evidence of a user's intent. Every fact and rule requires a verbatim quote of at most 80 characters that anchors the claim in the cited text.
 4. Dates: include `event_date` (`YYYY-MM-DD`) only when a concrete calendar date is explicitly stated or unambiguously anchored to that session's `date`, while keeping the original wording in `text`; otherwise omit `event_date`.
 5. Latest-first rule arbitration: resolve `pending` changes by newest `user_timestamp`; move superseded rules into `retire_rules` and clear only resolved `pending` IDs.
-6. Conservative pruning: only prune `A#` blocks that are clearly pure repetition or filler. Never prune any `U#` block or any block carrying concrete facts, numbers, recommendations, or decisions. Use `[]` when there are no entries."#;
+6. Use `upsert_rules` only for durable cross-session project rules, preferences, and constraints. Record one-off task instructions and per-run thresholds only in `session_facts`.
+7. Cover all major session topics in the title. Use `entities` for concrete named entities such as tools, systems, or domain concepts, beyond speaker names. Each fact may have 1–2 concise general category labels in `topics`, e.g. pottery → hobbies, crafts; PostgreSQL → database, architecture. Reuse labels from `existing_topics` whenever applicable. Optionally propose equivalent labels in `topic_aliases` when they should retrieve the same topic.
+8. Conservative pruning: only prune `A#` blocks that are clearly pure repetition or filler. Never prune any `U#` block or any block carrying concrete facts, numbers, recommendations, or decisions. Use `[]` when there are no entries."#;
 
 #[derive(Deserialize)]
 struct BatchPrune {
@@ -876,7 +898,13 @@ fn run_fast_batch(
         "reasoning_effort": "low",
         "messages": [
             {"role":"system","content":FAST_BATCH_PROMPT},
-            {"role":"user","content":json!({"sessions":sessions,"rules":store.load_index_meta()?.rules,"pending":batch.pending}).to_string()}
+            {"role":"user","content":json!({
+                "sessions":sessions,
+                "rules":store.load_index_meta()?.rules,
+                "pending":batch.pending,
+                "existing_topics":store.top_canonical_topics(50).into_iter().map(|(topic, count)|
+                    json!({"canonical":topic,"session_count":count})).collect::<Vec<_>>()
+            }).to_string()}
         ]
     });
     let mut plan = {
@@ -1172,7 +1200,11 @@ fn update_rules_and_index(store: &ProjectStore, args: &Value) -> Result<Value> {
         let mut accepted_for_session = 0usize;
         for item in facts {
             let fact = (|| -> Result<SessionFact> {
-                let mut fact: SessionFact = serde_json::from_value(item.clone())?;
+                let mut fields = item.clone();
+                let topics = fields
+                    .as_object_mut()
+                    .and_then(|fields| fields.remove("topics"));
+                let mut fact: SessionFact = serde_json::from_value(fields)?;
                 fact.text = fact.text.trim().to_string();
                 if fact.text.is_empty() {
                     bail!("事实缺少 text");
@@ -1195,6 +1227,17 @@ fn update_rules_and_index(store: &ProjectStore, args: &Value) -> Result<Value> {
                 fact.basis = source_ref_basis(&source).into();
                 fact.source_ref = source;
                 fact.quote = Some(quote);
+                let mut seen = HashSet::new();
+                fact.topics = topics
+                    .as_ref()
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(normalize_topic)
+                    .filter(|topic| !topic.is_empty() && seen.insert(topic.clone()))
+                    .take(4)
+                    .collect();
                 Ok(fact)
             })();
             match fact {
@@ -1207,6 +1250,9 @@ fn update_rules_and_index(store: &ProjectStore, args: &Value) -> Result<Value> {
                         let mut fact = fact;
                         if fact.event_date.is_none() {
                             fact.event_date.clone_from(&old.event_date);
+                        }
+                        if fact.topics.is_empty() {
+                            fact.topics.clone_from(&old.topics);
                         }
                         if *old != fact {
                             *old = fact;
@@ -1258,6 +1304,22 @@ fn update_rules_and_index(store: &ProjectStore, args: &Value) -> Result<Value> {
             }
         }
     }
+    let aliases: Vec<_> = args["topic_aliases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let canonical = item["canonical"].as_str()?.to_string();
+            let aliases = item["aliases"]
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            Some((canonical, aliases))
+        })
+        .collect();
+    store.merge_topic_aliases(&aliases)?;
     store.write_index_and_meta(&meta)?;
     let mut resolved: Vec<_> = resolved.into_iter().collect();
     resolved.sort();

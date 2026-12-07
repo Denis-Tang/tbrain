@@ -9,7 +9,7 @@ use tbrain_core::search::{
 use tbrain_core::storage::{
     derive_auto_title, is_default_session_title, parse_flexible_timestamp, parse_session_markdown,
     render_session_markdown, ChangeKind, IndexMeta, LongTermRule, PendingChange, ProjectStore,
-    PruneRange, RetiredRule, SessionFact,
+    PruneRange, RetiredRule, SessionFact, SessionIndexEntry,
 };
 
 fn recall_fixture(root: &Path) -> (TbrainConfig, ProjectStore) {
@@ -589,6 +589,7 @@ fn search_combines_lexical_normalization_bm25_roles_and_fact_evidence() {
         event_date: Some("2024-07-03".into()),
         basis: "user_stated".into(),
         quote: None,
+        topics: Vec::new(),
     });
     entry.entities.push("North Wing".into());
     meta.rules.push(LongTermRule {
@@ -692,6 +693,7 @@ fn search_combines_lexical_normalization_bm25_roles_and_fact_evidence() {
         event_date: None,
         basis: "user_stated".into(),
         quote: None,
+        topics: Vec::new(),
     });
     store.write_index_and_meta(&meta2).unwrap();
     let limited = search_memory(
@@ -1018,6 +1020,7 @@ fn p0_search_renders_ratified_assistant_proposal_beyond_220_chars() {
         event_date: None,
         basis: "user_ratified".into(),
         quote: Some("TAIL_MARKER_QUORUM_42_COMMITTED".into()),
+        topics: Vec::new(),
     });
     store.write_index_and_meta(&meta).unwrap();
 
@@ -1042,4 +1045,419 @@ fn p0_search_renders_ratified_assistant_proposal_beyond_220_chars() {
         "linked composite fact must surface with user_ratified basis"
     );
     assert_eq!(res.hits[0].session_id, expected_sid);
+}
+
+fn write_corpus_session(store: &ProjectStore, index: usize, transcript: &str) -> SessionIndexEntry {
+    let session_id = format!("session-{index:03}");
+    let date = "2026-01-01";
+    let title = format!("Capture {index} with a deliberately long title for coverage");
+    let raw_rel_path = format!("sessions/{session_id}.md");
+    let raw = format!(
+        "# {title}\n\n- session_id: `{session_id}`\n- host: `codex`\n- started_at: `{date}`\n\n## 变更区\n\n## 会话原话\n\n{transcript}\n"
+    );
+    fs::write(store.root.join(&raw_rel_path), raw).unwrap();
+    SessionIndexEntry {
+        session_id,
+        date: date.into(),
+        title,
+        raw_rel_path,
+        pruned_rel_path: None,
+        host: "codex".into(),
+        event_at: None,
+        recorded_at: None,
+        dreamed_at: None,
+        key_facts: Vec::new(),
+        entities: Vec::new(),
+    }
+}
+
+#[test]
+fn topic_alias_nominates_an_immutable_source_block_before_pagination() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ProjectStore::new(tmp.path(), "pointers", "Pointers");
+    store.ensure_initialized().unwrap();
+    let mut meta = IndexMeta::default();
+    for i in 1..=12 {
+        let text = if i == 12 {
+            "I joined a weekend ceramics wheel class"
+        } else if i <= 3 {
+            "I am keeping track of my interests."
+        } else {
+            "I sent the package."
+        };
+        meta.sessions.push(write_corpus_session(
+            &store,
+            i,
+            &format!("### U1 [2026-01-01]\n{text}\n"),
+        ));
+    }
+    let entry = &mut meta.sessions[11];
+    let expected_id = entry.session_id.clone();
+    let fact = SessionFact {
+        text: "FAKE_SPOOFED_ASSERTION_999".into(),
+        source_ref: format!("{}#U1", entry.raw_rel_path),
+        event_date: Some("2025-03-09".into()),
+        basis: "user_stated".into(),
+        quote: None,
+        topics: vec!["hobbies".into()],
+    };
+    entry.key_facts.push(fact.clone());
+    let mut missing = fact.clone();
+    missing.source_ref = format!("{}#U99", meta.sessions[4].raw_rel_path);
+    meta.sessions[4].key_facts.push(missing);
+    meta.sessions[5].key_facts.push(fact);
+    store.write_index_and_meta(&meta).unwrap();
+    let guard = store.lock().unwrap();
+    store
+        .merge_topic_aliases(&[("hobbies".into(), vec!["interests".into()])])
+        .unwrap();
+    drop(guard);
+
+    let request = SearchRequest {
+        query: "interests".into(),
+        limit: 4,
+        ..Default::default()
+    };
+    let result = search_memory(&store, &request).unwrap();
+    assert_eq!(result.total_sessions_scanned, 12);
+    assert_eq!(result.total_matching_sessions, 4);
+    let hit = result
+        .hits
+        .iter()
+        .find(|hit| hit.session_id == expected_id)
+        .unwrap();
+    assert_eq!(hit.windows.len(), 1);
+    assert_eq!(hit.windows[0].block_id, "U1");
+    assert!(hit.windows[0].excerpt.contains("ceramics wheel class"));
+    assert!(!hit.windows[0]
+        .excerpt
+        .contains("FAKE_SPOOFED_ASSERTION_999"));
+    assert_eq!(hit.matched_facts[0].text, "FAKE_SPOOFED_ASSERTION_999");
+
+    let union = search_memory(
+        &store,
+        &SearchRequest {
+            query: "interests ceramics 2025-03-09".into(),
+            mode: "all".into(),
+            ..request.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(union.total_matching_sessions, 1);
+    assert_eq!(union.hits[0].session_id, expected_id);
+    assert_eq!(
+        union.hits[0].windows.len(),
+        1,
+        "fact and raw U1 candidates must deduplicate"
+    );
+    assert_eq!(
+        search_memory(
+            &store,
+            &SearchRequest {
+                role: "assistant".into(),
+                ..request.clone()
+            }
+        )
+        .unwrap()
+        .total_matching_sessions,
+        0
+    );
+    assert_eq!(
+        search_memory(
+            &store,
+            &SearchRequest {
+                include_facts: false,
+                ..request
+            }
+        )
+        .unwrap()
+        .total_matching_sessions,
+        3
+    );
+}
+
+#[test]
+fn composite_fact_nominates_confirmation_and_expands_proposal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ProjectStore::new(tmp.path(), "composite", "Composite");
+    store.ensure_initialized().unwrap();
+    let proposal = format!("{} proposal-tail", "Consider shorter weekends. ".repeat(19));
+    let mut entry = write_corpus_session(&store, 1, &format!(
+        "### U1 [2026-01-01]\nPlease propose an option.\n\n### A1 [2026-01-01]\n{proposal}\n\n### U2 [2026-01-01]\nI accept this option.\n"
+    ));
+    entry.key_facts.push(SessionFact {
+        text: "Ceramics decision".into(),
+        source_ref: format!("{}#A1+U2", entry.raw_rel_path),
+        event_date: None,
+        basis: "user_ratified".into(),
+        quote: None,
+        topics: vec!["hobbies".into()],
+    });
+    store
+        .write_index_and_meta(&IndexMeta {
+            sessions: vec![entry],
+            ..Default::default()
+        })
+        .unwrap();
+    let request = SearchRequest {
+        query: "hobbies".into(),
+        ..Default::default()
+    };
+    let result = search_memory(&store, &request).unwrap();
+    let window = &result.hits[0].windows[0];
+    assert_eq!(window.block_id, "U2");
+    assert!(window.excerpt.contains("I accept this option."));
+    assert!(window.excerpt.contains("proposal-tail"));
+    let user_only = search_memory(
+        &store,
+        &SearchRequest {
+            role: "user".into(),
+            ..request
+        },
+    )
+    .unwrap();
+    let excerpt = &user_only.hits[0].windows[0].excerpt;
+    assert!(excerpt.contains("I accept this option."));
+    assert!(!excerpt.contains("Consider shorter weekends."));
+}
+
+#[test]
+fn lexical_floor_survives_inflated_fact_scores() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ProjectStore::new(tmp.path(), "floor", "Floor");
+    store.ensure_initialized().unwrap();
+    let mut meta = IndexMeta::default();
+    let query = "cobalt amber indigo copper quartz silver";
+    for i in 1..=10 {
+        let text = if i <= 5 {
+            format!(
+                "Cobalt was recorded here. {}",
+                "background ".repeat(600 + i * 100)
+            )
+        } else {
+            "I filed the receipts.".into()
+        };
+        let mut entry = write_corpus_session(&store, i, &format!("### U1 [2026-01-01]\n{text}\n"));
+        if i > 5 {
+            entry.key_facts = (0..10)
+                .map(|n| SessionFact {
+                    text: format!("{query} {query} article {n}"),
+                    source_ref: format!("{}#U1", entry.raw_rel_path),
+                    event_date: None,
+                    basis: "user_stated".into(),
+                    quote: None,
+                    topics: Vec::new(),
+                })
+                .collect();
+        }
+        meta.sessions.push(entry);
+    }
+    store.write_index_and_meta(&meta).unwrap();
+    let request = SearchRequest {
+        query: query.into(),
+        limit: 4,
+        group_by: "session".into(),
+        ..Default::default()
+    };
+    let raw = search_memory(
+        &store,
+        &SearchRequest {
+            include_facts: false,
+            ..request.clone()
+        },
+    )
+    .unwrap();
+    let hybrid = search_memory(&store, &request).unwrap();
+    assert_eq!(hybrid.total_matching_sessions, 10);
+    assert_eq!(hybrid.hits.len(), 4);
+    for expected in raw.hits.iter().take(2) {
+        let retained = hybrid
+            .hits
+            .iter()
+            .find(|hit| hit.session_id == expected.session_id)
+            .unwrap();
+        assert_eq!(retained.score, expected.score);
+        assert!(retained.windows[0].excerpt.contains("Cobalt"));
+    }
+    let pointer_hits: Vec<_> = hybrid
+        .hits
+        .iter()
+        .filter(|hit| !hit.matched_facts.is_empty())
+        .collect();
+    assert!(!pointer_hits.is_empty());
+    assert!(pointer_hits.iter().all(|hit| hit.score <= 3.0));
+}
+
+#[test]
+fn coverage_and_session_grouping_page_through_the_same_ranking() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ProjectStore::new(tmp.path(), "pages", "Pages");
+    store.ensure_initialized().unwrap();
+    let mut meta = IndexMeta::default();
+    for i in 1..=12 {
+        meta.sessions.push(write_corpus_session(
+            &store,
+            i,
+            concat!(
+                "### U1 [2026-01-01]\nOrchard notes for the planting season.\n\n",
+                "### U2 [2026-01-01]\nI updated the orchard plan.\n"
+            ),
+        ));
+    }
+    store.write_index_and_meta(&meta).unwrap();
+    let request = SearchRequest {
+        query: "Orchard".into(),
+        limit: 4,
+        group_by: "session".into(),
+        ..Default::default()
+    };
+    let first = search_memory(&store, &request).unwrap();
+    assert_eq!(
+        (first.page, first.hits.len(), first.total_matching_sessions),
+        (1, 4, 12)
+    );
+    assert!(first.has_more);
+    assert!(first.coverage_summary.contains("--page 2"));
+    assert_eq!(first.unexpanded_sessions.len(), 8);
+    for row in &first.unexpanded_sessions {
+        assert!(row.title.chars().count() <= 32);
+        assert_eq!(row.matched_terms, ["Orchard"]);
+        let fields = serde_json::to_value(row).unwrap();
+        assert_eq!(fields.as_object().unwrap().len(), 4);
+    }
+    assert!(serde_json::to_vec(&first).unwrap().len() < 6_000);
+
+    let second = search_memory(
+        &store,
+        &SearchRequest {
+            page: 2,
+            ..request.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            second.page,
+            second.hits.len(),
+            second.unexpanded_sessions.len()
+        ),
+        (2, 4, 4)
+    );
+    assert!(second.has_more);
+    for (first_unexpanded, second_hit) in first.unexpanded_sessions.iter().zip(&second.hits) {
+        assert_eq!(first_unexpanded.session_id, second_hit.session_id);
+        assert!(first
+            .hits
+            .iter()
+            .all(|hit| hit.session_id != second_hit.session_id));
+    }
+    assert!(first
+        .hits
+        .iter()
+        .chain(&second.hits)
+        .all(|hit| hit.windows.len() == 1));
+    let third = search_memory(
+        &store,
+        &SearchRequest {
+            page: 3,
+            ..request.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(third.hits.len(), 4);
+    assert!(!third.has_more);
+    assert!(third.unexpanded_sessions.is_empty());
+    let beyond = search_memory(
+        &store,
+        &SearchRequest {
+            page: usize::MAX,
+            ..request.clone()
+        },
+    )
+    .unwrap();
+    assert!(beyond.hits.is_empty());
+    assert!(!beyond.has_more);
+    let relevance = search_memory(
+        &store,
+        &SearchRequest {
+            page: 0,
+            group_by: "relevance".into(),
+            ..request
+        },
+    )
+    .unwrap();
+    assert_eq!(relevance.page, 1);
+    assert!(relevance.hits.iter().all(|hit| hit.windows.len() == 2));
+}
+
+#[test]
+fn search_scales_across_mixed_dreamed_and_fresh_sessions() {
+    let tmp = tempfile::tempdir().unwrap();
+    for size in [5, 50, 500] {
+        let store = ProjectStore::new(tmp.path(), &format!("scale-{size}"), "Scale");
+        store.ensure_initialized().unwrap();
+        let mut meta = IndexMeta::default();
+        for i in 1..=size {
+            let dreamed = size > 5 && i % 2 == 0;
+            let text = if dreamed {
+                "I stored the ledger binders."
+            } else {
+                "I updated the archives."
+            };
+            let mut entry =
+                write_corpus_session(&store, i, &format!("### U1 [2026-01-01]\n{text}\n"));
+            if dreamed {
+                entry.dreamed_at = Some("2026-01-02".into());
+                entry.key_facts.push(SessionFact {
+                    text: "Ledger binders were stored".into(),
+                    source_ref: format!("{}#U1", entry.raw_rel_path),
+                    event_date: None,
+                    basis: "user_stated".into(),
+                    quote: None,
+                    topics: vec!["records".into()],
+                });
+            }
+            meta.sessions.push(entry);
+        }
+        store.write_index_and_meta(&meta).unwrap();
+        let guard = store.lock().unwrap();
+        store
+            .merge_topic_aliases(&[("records".into(), vec!["archives".into()])])
+            .unwrap();
+        drop(guard);
+        let request = SearchRequest {
+            query: "archives".into(),
+            limit: 8,
+            group_by: "session".into(),
+            ..Default::default()
+        };
+        let result = search_memory(&store, &request).unwrap();
+        assert_eq!(result.total_sessions_scanned, size);
+        assert_eq!(result.total_matching_sessions, size);
+        assert_eq!(result.hits.len(), size.min(8));
+        assert!(result
+            .hits
+            .iter()
+            .any(|hit| hit.windows[0].excerpt.contains("I updated the archives.")));
+        assert_eq!(
+            result.unexpanded_sessions.len(),
+            size.saturating_sub(8).min(12)
+        );
+        assert!(serde_json::to_vec(&result).unwrap().len() < 10_000);
+        if size > 5 {
+            let last = search_memory(
+                &store,
+                &SearchRequest {
+                    page: size.div_ceil(8),
+                    ..request
+                },
+            )
+            .unwrap();
+            assert!(!last.has_more);
+            assert!(last
+                .hits
+                .iter()
+                .all(|hit| hit.windows[0].excerpt.contains("ledger binders")));
+        }
+    }
 }

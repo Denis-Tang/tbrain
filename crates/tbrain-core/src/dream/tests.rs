@@ -202,14 +202,32 @@ fn fast_batch_uses_fenced_plan_and_one_request_with_sources_and_previews() {
     let (mut cfg, store) = fixture(tmp.path());
     let a = append_session(&store, "a", "2025-07-07");
     let b = append_session(&store, "b", "2025-07-08");
+    let mut meta = store.load_index_meta().unwrap();
+    let prior = meta
+        .sessions
+        .iter_mut()
+        .find(|entry| entry.session_id == b.session_id)
+        .unwrap();
+    prior.key_facts.push(SessionFact {
+        text: "Budget review with a named supplier".into(),
+        source_ref: format!("{}#U1", prior.raw_rel_path),
+        event_date: None,
+        basis: "user_stated".into(),
+        quote: None,
+        topics: vec!["finance".into()],
+    });
+    store.write_index_and_meta(&meta).unwrap();
     let raw_path = store.root.join(&a.raw_rel_path);
     let raw = std::fs::read(&raw_path).unwrap();
     let source = format!("{}#U1", a.raw_rel_path);
     let plan = json!({
         "session_titles":[{"session_id":a.session_id,"title":"Supplier review"}],
         "session_facts":[{"session_id":a.session_id,"entities":["Supplier"],"facts":[
-            {"text":"Budget review occurred","source_ref":source,"quote":"Budget review","event_date":"2025-07-06"}
+            {"text":"Budget review occurred","source_ref":source,"quote":"Budget review","event_date":"2025-07-06",
+             "topics":[" Finance ","FINANCE"," ",42,"procurement"," Planning ","operations","extra"]}
         ]}],
+        "topic_aliases":[{"canonical":" FINANCE ","aliases":[" Spending ","SPENDING",42]},
+            {"canonical":" ","aliases":["invalid"]},{"canonical":"broken","aliases":"invalid"}],
         "upsert_rules":[{"id":"R1","text":"Retain supplier budget notes","source_ref":source,"quote":"Budget review with a named supplier"}],
         "retire_rules":[],
         "prunes":[{"session_id":a.session_id,"deletes":[{"start_block":"A1","end_block":"A1","reason":"repetition"}]}],
@@ -245,6 +263,15 @@ fn fast_batch_uses_fenced_plan_and_one_request_with_sources_and_previews() {
         .find(|s| s.session_id == a.session_id)
         .unwrap();
     assert_eq!(entry.title, "Supplier review");
+    assert_eq!(
+        entry.key_facts[0].topics,
+        ["finance", "procurement", "planning", "operations"]
+    );
+    assert_eq!(
+        store.load_topics_registry().expand_term("Spending", 4),
+        ["finance"]
+    );
+    assert_eq!(store.load_topics_registry().canonical.len(), 1);
     assert!(entry.dreamed_at.is_some());
     let unpruned = meta
         .sessions
@@ -257,6 +284,10 @@ fn fast_batch_uses_fenced_plan_and_one_request_with_sources_and_previews() {
     let brief: Value =
         serde_json::from_str(requests[0]["messages"][1]["content"].as_str().unwrap()).unwrap();
     assert_eq!(brief["sessions"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        brief["existing_topics"],
+        json!([{"canonical":"finance","session_count":1}])
+    );
     let blocks = &brief["sessions"][0]["blocks"];
     assert!(blocks[0]["content"].as_str().unwrap().chars().count() > 280);
     assert_eq!(blocks[1]["content"].as_str().unwrap().chars().count(), 280);
@@ -265,6 +296,127 @@ fn fast_batch_uses_fenced_plan_and_one_request_with_sources_and_previews() {
         run_dream_all(&cfg, &opts, |_| {}).unwrap()[0].batches_run,
         0
     );
+}
+
+#[test]
+fn default_agent_does_not_escalate_an_ordinary_rejected_rule() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut cfg, store) = fixture(tmp.path());
+    let entry = append_session(&store, "ordinary", "2025-07-07");
+    let (base, server) = mock_server(vec![extraction(json!({
+        "upsert_rules":[{"id":"R-INCOMPLETE","source_ref":format!("{}#U1", entry.raw_rel_path)}],
+        "summary":"Reviewed"
+    }))]);
+    cfg.llm.base_url = base;
+    let opts = DreamOptions {
+        force: true,
+        ..Default::default()
+    };
+    assert_eq!(opts.mode, DreamMode::Agent);
+    let report = run_dream_all(&cfg, &opts, |_| {}).unwrap().remove(0);
+    assert_eq!(report.rules_rejected, 1);
+    assert_eq!(report.sessions_processed, 1);
+    assert!(store.load_pending().unwrap().is_empty());
+    assert_eq!(server.join().unwrap().len(), 1);
+}
+
+#[test]
+fn unresolved_pending_escalates_with_six_low_effort_turns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut cfg, store) = fixture(tmp.path());
+    let entry = append_session(&store, "pending", "2025-07-07");
+    let timestamp = "2025-07-07T00:00:00Z";
+    store
+        .save_pending(&mut vec![PendingChange {
+            id: "pending-rule".into(),
+            kind: ChangeKind::NewRule,
+            session_id: entry.session_id.clone(),
+            session_rel_path: entry.raw_rel_path,
+            block_id: "U1".into(),
+            round: 1,
+            user_timestamp: timestamp.into(),
+            target_rule: None,
+            note: None,
+            created_at: timestamp.into(),
+        }])
+        .unwrap();
+    let mut replies = vec![extraction(json!({"summary":"Review pending"}))];
+    replies.extend((0..6).map(|i| {
+        completion(json!({"role":"assistant","tool_calls":[{
+            "id":format!("read-{i}"),"type":"function","function":{"name":"read_session",
+            "arguments":json!({"session_id":entry.session_id}).to_string()}
+        }]}))
+    }));
+    let (base, server) = mock_server(replies);
+    cfg.llm.base_url = base;
+    let opts = DreamOptions {
+        force: true,
+        ..Default::default()
+    };
+    let report = run_dream_all(&cfg, &opts, |_| {}).unwrap().remove(0);
+    assert_eq!(report.total_tokens, 7 * 22);
+    assert_eq!(store.load_pending().unwrap().len(), 1);
+    let requests = server.join().unwrap();
+    assert!(requests[0].get("tools").is_none());
+    assert!(requests[1..]
+        .iter()
+        .all(|request| request["reasoning_effort"] == "low" && request["tools"].is_array()));
+}
+
+#[test]
+fn batches_respect_raw_byte_budget_and_allow_one_oversize_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut cfg, store) = fixture(tmp.path());
+    let at = parse_flexible_timestamp("2025-07-07").unwrap();
+    for i in 0..5 {
+        let size = if i == 4 { 20_000 } else { 8_000 };
+        store
+            .append_message(
+                "codex",
+                &format!("large-{i}"),
+                "user",
+                &"文".repeat(size),
+                at + Duration::days(i),
+            )
+            .unwrap();
+    }
+    let (base, server) = mock_server(
+        (0..3)
+            .map(|_| extraction(json!({"summary":"Reviewed"})))
+            .collect(),
+    );
+    cfg.llm.base_url = base;
+    let opts = DreamOptions {
+        force: true,
+        batch_size: 4,
+        ..Default::default()
+    };
+    let report = run_dream_all(&cfg, &opts, |_| {}).unwrap().remove(0);
+    assert_eq!((report.batches_run, report.sessions_processed), (3, 5));
+    let requests = server.join().unwrap();
+    let sizes: Vec<_> = requests
+        .iter()
+        .map(|request| {
+            let payload: Value =
+                serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+            let sessions = payload["sessions"].as_array().unwrap();
+            let bytes: u64 = sessions
+                .iter()
+                .map(|session| {
+                    fs::metadata(store.root.join(session["path"].as_str().unwrap()))
+                        .unwrap()
+                        .len()
+                })
+                .sum();
+            assert!(sessions.len() == 1 || bytes <= 55_000);
+            (sessions.len(), bytes)
+        })
+        .collect();
+    assert_eq!(
+        sizes.iter().map(|(count, _)| *count).collect::<Vec<_>>(),
+        [1, 2, 2]
+    );
+    assert!(sizes[0].1 > 55_000);
 }
 
 #[test]

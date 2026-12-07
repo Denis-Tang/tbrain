@@ -2,12 +2,12 @@ use crate::config::ProjectConfig;
 use crate::storage::{
     engineering_entity_occurrences, extract_engineering_entities, is_safe_relative_path,
     parse_session_markdown, parse_source_ref_blocks, transcript_layout, LongTermRule, MessageBlock,
-    PendingChange, ProjectStore, RetiredRule, SessionFact, SessionIndexEntry,
+    PendingChange, ProjectStore, RetiredRule, SessionFact, SessionIndexEntry, TopicsRegistry,
 };
 use anyhow::{anyhow, bail, Result};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -58,6 +58,8 @@ pub struct SearchRequest {
     pub max_windows: usize,
     pub snippet_chars: usize,
     pub include_facts: bool,
+    pub group_by: String,
+    pub page: usize,
 }
 
 impl Default for SearchRequest {
@@ -73,6 +75,8 @@ impl Default for SearchRequest {
             max_windows: 3,
             snippet_chars: 1200,
             include_facts: true,
+            group_by: "relevance".into(),
+            page: 1,
         }
     }
 }
@@ -85,6 +89,15 @@ pub struct ChronologyEntry {
     pub block_id: String,
     pub date: String,
     pub time_source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnexpandedSession {
+    pub session_id: String,
+    pub date: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_terms: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,6 +117,14 @@ pub struct SearchResult {
     pub partial_hits: Vec<SearchHit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chronology: Vec<ChronologyEntry>,
+    #[serde(default)]
+    pub page: usize,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub coverage_summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unexpanded_sessions: Vec<UnexpandedSession>,
 }
 
 fn default_match_mode() -> String {
@@ -922,7 +943,6 @@ struct MatchPos {
 #[derive(Default)]
 struct Terms {
     counts: HashMap<usize, usize>,
-    first: Option<usize>,
     hits: Vec<MatchPos>,
     length: usize,
     phrase: bool,
@@ -938,7 +958,6 @@ impl Terms {
             }
             if let Some(&id) = query.terms.get(&term) {
                 *terms.counts.entry(id).or_default() += 1;
-                terms.first = Some(terms.first.map_or(pos, |start| start.min(pos)));
                 raw_hits.push((id, pos));
             }
         });
@@ -995,7 +1014,6 @@ struct Document {
     entry: SessionIndexEntry,
     path: String,
     blocks: Vec<(MessageBlock, Terms, usize, usize)>,
-    facts: Vec<(SessionFact, Terms)>,
     metadata: Terms,
     entity_terms: HashSet<usize>,
     counts: HashMap<usize, (usize, f64)>,
@@ -1028,6 +1046,69 @@ fn term_ids(text: &str, query: &Query) -> HashSet<usize> {
             ids.insert(id);
         }
     });
+    ids
+}
+
+struct TopicAlias {
+    terms: HashSet<String>,
+    original_ids: HashSet<usize>,
+}
+
+fn topic_aliases(registry: &TopicsRegistry, query: &Query) -> Vec<TopicAlias> {
+    let mut siblings = BTreeMap::<String, HashSet<usize>>::new();
+    for label in registry
+        .canonical
+        .iter()
+        .flat_map(|(key, aliases)| std::iter::once(key).chain(aliases))
+    {
+        // Use the same stemming as the lexical query, including for plural aliases.
+        let Ok(label_query) = Query::new(label, true) else {
+            continue;
+        };
+        let original_ids: HashSet<_> = label_query
+            .terms
+            .keys()
+            .filter_map(|term| query.terms.get(term).copied())
+            .collect();
+        if original_ids.len() == label_query.terms.len() {
+            for sibling in registry.expand_term(label, 4) {
+                siblings.entry(sibling).or_default().extend(&original_ids);
+            }
+        }
+    }
+    siblings
+        .into_iter()
+        .filter_map(|(label, original_ids)| {
+            let terms = Query::new(&label, true).ok()?.terms.into_keys().collect();
+            Some(TopicAlias {
+                terms,
+                original_ids,
+            })
+        })
+        .collect()
+}
+
+fn fact_query_terms(fact: &SessionFact, query: &Query, aliases: &[TopicAlias]) -> HashSet<usize> {
+    let mut ids = HashSet::new();
+    for field in std::iter::once(&fact.text)
+        .chain(&fact.topics)
+        .chain(&fact.event_date)
+    {
+        let mut tokens = HashSet::new();
+        tokenize(field, true, |term, _| {
+            if let Some(&id) = query.terms.get(&term) {
+                ids.insert(id);
+            }
+            if !aliases.is_empty() {
+                tokens.insert(term);
+            }
+        });
+        for alias in aliases {
+            if alias.terms.is_subset(&tokens) {
+                ids.extend(&alias.original_ids);
+            }
+        }
+    }
     ids
 }
 
@@ -1311,10 +1392,10 @@ struct ScoredDoc {
     path: String,
     view_used: String,
     hybrid_score: f64,
-    entity_boost: f64,
-    matched_distinct_terms: usize,
+    lexical_only_score: f64,
+    has_direct_lexical_hit: bool,
+    matched_term_ids: HashSet<usize>,
     has_rare_user_hit: bool,
-    has_verbatim_hit: bool,
     matched_facts: Vec<SessionFact>,
     linked_facts: Vec<(SessionFact, Vec<String>)>,
     ratified_predecessors: HashMap<usize, usize>,
@@ -1322,29 +1403,52 @@ struct ScoredDoc {
     candidates: Vec<CandidateWindow>,
 }
 
-fn assemble_ranked_hits(
-    mut scored: Vec<ScoredDoc>,
-    limit: usize,
-    max_windows: usize,
-    snippet_limit: usize,
-    block_idf: &[f64],
-    total_json_budget: usize,
-) -> (Vec<SearchHit>, bool, bool) {
+fn rank_docs(scored: &mut [ScoredDoc], limit: usize) {
     let by_score = |a: &ScoredDoc, b: &ScoredDoc| {
         b.hybrid_score
             .total_cmp(&a.hybrid_score)
             .then(a.session_id.cmp(&b.session_id))
     };
     scored.sort_by(by_score);
+    if scored.len() <= limit {
+        return;
+    }
+
+    let mut lexical: Vec<_> = scored
+        .iter()
+        .filter(|doc| doc.has_direct_lexical_hit)
+        .collect();
+    lexical.sort_by(|a, b| {
+        b.lexical_only_score
+            .total_cmp(&a.lexical_only_score)
+            .then(a.session_id.cmp(&b.session_id))
+    });
+    let floor: HashSet<_> = lexical
+        .into_iter()
+        .take(limit.div_ceil(2))
+        .map(|doc| doc.session_id.clone())
+        .collect();
+    let mut first_page = floor.clone();
+    for doc in scored.iter() {
+        if first_page.len() == limit {
+            break;
+        }
+        first_page.insert(doc.session_id.clone());
+    }
+    scored.sort_by(|a, b| {
+        first_page
+            .contains(&b.session_id)
+            .cmp(&first_page.contains(&a.session_id))
+            .then_with(|| by_score(a, b))
+    });
 
     // Same-topic latest-user-update protection (tail slot `limit - 1`):
     // if a newer session outside top-K shares a rare topic anchor (or >=2 query terms) in a
     // user block, keep it in the last slot so brief recent corrections survive older verbosity.
-    let truncated_hits = scored.len() > limit;
-    let mut promoted = None;
-    if scored.len() > limit && limit >= 2 {
+    if limit >= 2 {
         let max_top_ts = scored[..limit]
             .iter()
+            .filter(|doc| doc.has_direct_lexical_hit)
             .filter_map(|d| d.event_sort_ts)
             .max();
         let best_newer = scored[limit..]
@@ -1362,34 +1466,24 @@ fn assemble_ranked_hits(
             })
             .map(|(offset, _)| limit + offset);
         if let Some(newer_idx) = best_newer {
-            scored.swap(limit - 1, newer_idx);
-            promoted = Some(scored[limit - 1].session_id.clone());
+            let replace = scored[..limit]
+                .iter()
+                .rposition(|doc| !floor.contains(&doc.session_id))
+                .expect("the lexical floor leaves a slot for the latest update");
+            scored.swap(replace, newer_idx);
+            scored[replace..limit].rotate_left(1);
+            scored[limit..].sort_by(by_score);
         }
     }
-    let has_entity_boost = scored.iter().any(|doc| doc.entity_boost > 0.0);
-    if has_entity_boost {
-        // Preserve strong raw hits and the latest update selected by lexical ranking.
-        let floor: HashSet<_> = scored
-            .iter()
-            .take(limit)
-            .filter(|doc| doc.has_verbatim_hit || promoted.as_ref() == Some(&doc.session_id))
-            .map(|doc| doc.session_id.clone())
-            .collect();
-        for doc in &mut scored {
-            doc.hybrid_score += doc.entity_boost;
-        }
-        scored.sort_by(|a, b| {
-            floor
-                .contains(&b.session_id)
-                .cmp(&floor.contains(&a.session_id))
-                .then_with(|| by_score(a, b))
-        });
-    }
-    scored.truncate(limit);
-    if has_entity_boost {
-        scored.sort_by(by_score);
-    }
+}
 
+fn assemble_ranked_hits(
+    mut scored: Vec<ScoredDoc>,
+    max_windows: usize,
+    snippet_limit: usize,
+    block_idf: &[f64],
+    total_json_budget: usize,
+) -> (Vec<SearchHit>, bool) {
     // Reserve fixed serialized JSON overhead for envelope, hit headers, facts, and compact
     // session-level chronology so total compact JSON reliably stays inside `total_json_budget`.
     let mut used_json = 320usize;
@@ -1553,14 +1647,25 @@ fn assemble_ranked_hits(
                 .collect();
             let b_idx = scored[d_idx].candidates[w_idx].block_idx;
             let main_exc = scored[d_idx].candidates[w_idx].window.excerpt.clone();
-            if let Some((enriched, delta_json)) = enrich_window_with_neighbors(
-                &scored[d_idx].blocks_brief,
-                b_idx,
-                &main_exc,
-                &selected_blocks,
-                snippet_limit,
-                headroom.min(320),
-            ) {
+            let doc = &scored[d_idx];
+            let enriched = doc
+                .ratified_predecessors
+                .get(&b_idx)
+                .and_then(|&i| doc.blocks_brief.get(i))
+                .and_then(|(id, _, proposal)| {
+                    enrich_ratified_proposal(id, proposal, &main_exc, snippet_limit, headroom)
+                })
+                .or_else(|| {
+                    enrich_window_with_neighbors(
+                        &doc.blocks_brief,
+                        b_idx,
+                        &main_exc,
+                        &selected_blocks,
+                        snippet_limit,
+                        headroom.min(320),
+                    )
+                });
+            if let Some((enriched, delta_json)) = enriched {
                 scored[d_idx].candidates[w_idx].window.excerpt = enriched;
                 used_json += delta_json;
             }
@@ -1608,7 +1713,7 @@ fn assemble_ranked_hits(
     if total_selected < total_available_windows && snippet_limit > 0 {
         truncated_windows = true;
     }
-    (hits, truncated_hits, truncated_windows)
+    (hits, truncated_windows)
 }
 
 fn build_chronology(hits: &[SearchHit]) -> Vec<ChronologyEntry> {
@@ -2106,15 +2211,22 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
     if !matches!(request.mode.as_str(), "all" | "any") {
         bail!("无效的检索 mode: {}", request.mode);
     }
+    if !matches!(request.group_by.as_str(), "relevance" | "session") {
+        bail!("无效的检索 group_by: {}", request.group_by);
+    }
     let query = Query::new(&request.query, request.mode == "all")?;
+    let aliases = if request.include_facts {
+        topic_aliases(&store.load_topics_registry(), &query)
+    } else {
+        Vec::new()
+    };
     let range = date_range(request.since.as_deref(), request.until.as_deref())?;
     let meta = store.load_index_meta()?;
     let mut ratified_sources = HashMap::<String, HashSet<(String, String)>>::new();
     if request.role == "all" {
         let sources = meta.rules.iter().map(|rule| &rule.source_ref)
             .chain(meta.retired_rules.iter().map(|rule| &rule.source_ref))
-            .chain(meta.candidate_rules.iter().map(|rule| &rule.source_ref))
-            .chain(meta.sessions.iter().flat_map(|entry| &entry.key_facts).map(|fact| &fact.source_ref));
+            .chain(meta.candidate_rules.iter().map(|rule| &rule.source_ref));
         for (path, ids) in sources.filter_map(|source| parse_source_ref_blocks(source)) {
             if let Ok([proposal, user]) = <[String; 2]>::try_from(ids) {
                 ratified_sources.entry(path).or_default().insert((proposal, user));
@@ -2135,7 +2247,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
     let mut block_count = 0usize;
     let mut block_length = 0usize;
 
-    for mut entry in meta
+    for entry in meta
         .sessions
         .into_iter()
         .filter(|s| eligible.contains(&s.session_id))
@@ -2169,40 +2281,18 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
                 entry.entities.iter().flat_map(|entity| term_ids(entity, &query)).collect(),
             )
         };
-        let facts = if request.include_facts && request.role != "assistant" {
-            std::mem::take(&mut entry.key_facts)
-                .into_iter()
-                .map(|fact| {
-                    let terms = Terms::new(&fact.text, &query);
-                    (fact, terms)
-                })
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
         let mut doc = Document {
             entry,
             path,
             blocks,
-            facts,
             metadata,
             entity_terms,
             counts: HashMap::new(),
             length: 0,
             phrase_bonus: 0.0,
         };
-        for (terms, weight) in std::iter::once((&doc.metadata, 1.0))
-            .chain(
-                doc.blocks
-                    .iter()
-                    .map(|(b, t, _, _)| (t, weight(&request.role, &b.role))),
-            )
-            .chain(
-                doc.facts
-                    .iter()
-                    .map(|(_, t)| (t, weight(&request.role, "user"))),
-            )
-        {
+        for (block, terms, _, _) in &doc.blocks {
+            let weight = weight(&request.role, &block.role);
             doc.length += terms.length;
             for (&id, &n) in &terms.counts {
                 let (count, weighted) = doc.counts.entry(id).or_default();
@@ -2217,9 +2307,14 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         for &id in doc.counts.keys() {
             df[id] += 1;
         }
-        for id in doc.counts.keys().copied().chain(
-            doc.entity_terms.iter().copied().filter(|id| !doc.counts.contains_key(id)),
-        ) {
+        for id in doc
+            .counts
+            .keys()
+            .chain(doc.metadata.counts.keys())
+            .chain(&doc.entity_terms)
+            .copied()
+            .collect::<HashSet<_>>()
+        {
             entity_df[id] += 1;
         }
         documents.push(doc);
@@ -2245,18 +2340,11 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
     let mut exact_scored = Vec::new();
     let mut partial_scored = Vec::new();
 
-    for doc in documents {
-        let matched_distinct = doc.counts.len()
-            + doc.entity_terms.iter().filter(|id| !doc.counts.contains_key(*id)).count();
-        if matched_distinct == 0 {
-            continue;
-        }
-        let is_exact = query.matches(matched_distinct);
+    for mut doc in documents {
         let doc_bm25 = score(doc.counts.iter().map(|(&id, &v)| (id, v)), doc.length, average, &doc_idf);
 
         let mut candidates = Vec::new();
         let mut has_rare_user_hit = false;
-        let mut has_verbatim_hit = false;
         for (b_idx, (block, terms, start_line, end_line)) in doc.blocks.iter().enumerate() {
             if terms.hits.is_empty() {
                 continue;
@@ -2267,7 +2355,6 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
             let picked = pick_block_centers(&terms.hits, total_chars, &block_idf, snippet_limit);
             for (center, term_ids) in picked {
                 let win_score = window_score(blk_bm25, term_ids.len(), q_len, terms.phrase, w);
-                has_verbatim_hit |= terms.phrase || term_ids.len() == q_len;
                 if block.role == "user"
                     && (term_ids.len() >= 2
                         || term_ids
@@ -2310,30 +2397,37 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         let coverage_bonus = doc.counts.len() as f64 / q_len as f64 * 1.5;
         // Entity matches can discover sessions and break close ties. Raw block BM25,
         // phrase bonuses and lexical coverage are independent of entity counts.
-        let entity_boost = (0.15 * entity_idf.iter().enumerate()
-            .filter(|(id, _)| doc.entity_terms.contains(id))
-            .map(|(_, idf)| idf)
-            .sum::<f64>()).min(0.35);
-        let hybrid_score = best_w + 0.25 * second_w + 0.30 * doc_bm25 + doc.phrase_bonus
-            + coverage_bonus;
+        let entity_boost = (0.15
+            * entity_idf
+                .iter()
+                .enumerate()
+                .filter(|(id, _)| doc.entity_terms.contains(id))
+                .map(|(_, idf)| idf)
+                .sum::<f64>())
+        .min(0.35);
+        let lexical_only_score =
+            best_w + 0.25 * second_w + 0.30 * doc_bm25 + doc.phrase_bonus + coverage_bonus;
+        let has_direct_lexical_hit = !candidates.is_empty();
+        let mut matched_term_ids: HashSet<_> = doc
+            .counts
+            .keys()
+            .chain(doc.metadata.counts.keys())
+            .chain(&doc.entity_terms)
+            .copied()
+            .collect();
         let event_sort_ts = doc.entry.event_time();
         let raw_path = doc.entry.raw_rel_path.replace('\\', "/");
         let mut matched_facts = Vec::new();
         let mut linked_facts = Vec::new();
-        let hit_blocks: HashSet<_> = candidates.iter().map(|c| c.window.block_id.as_str()).collect();
-        for (fact, terms) in doc.facts {
-            if terms.first.is_some() {
-                matched_facts.push(fact);
-            } else if let Some((path, ids)) = parse_source_ref_blocks(&fact.source_ref) {
-                if path == raw_path && ids.len() == 2 && ids.iter().any(|id| hit_blocks.contains(id.as_str())) {
-                    linked_facts.push((fact, ids));
-                }
-            }
-        }
+        let lexical_blocks: HashSet<_> = candidates.iter().map(|c| c.block_idx).collect();
+        let positions: HashMap<_, _> = doc
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, (block, _, _, _))| (block.block_id.as_str(), i))
+            .collect();
         let mut ratified_predecessors = HashMap::new();
         if let Some(sources) = ratified_sources.get(&raw_path) {
-            let positions: HashMap<_, _> = doc.blocks.iter().enumerate()
-                .map(|(i, (block, _, _, _))| (block.block_id.as_str(), i)).collect();
             for (proposal, user) in sources {
                 if let (Some(&a), Some(&u)) = (positions.get(proposal.as_str()), positions.get(user.as_str())) {
                     if a < u {
@@ -2343,6 +2437,76 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
                 }
             }
         }
+        let mut fact_blocks = BTreeMap::<usize, HashSet<usize>>::new();
+        for fact in std::mem::take(&mut doc.entry.key_facts) {
+            let Some((path, ids)) = parse_source_ref_blocks(&fact.source_ref) else {
+                continue;
+            };
+            if path != raw_path {
+                continue;
+            }
+            // The final block is the user's confirmation for a composite source.
+            let Some(&block_idx) = ids.last().and_then(|id| positions.get(id.as_str())) else {
+                continue;
+            };
+            if let [proposal, _] = ids.as_slice() {
+                if let Some(&a) = positions.get(proposal.as_str()).filter(|&&a| a < block_idx) {
+                    let nearest = ratified_predecessors.entry(block_idx).or_insert(a);
+                    *nearest = (*nearest).max(a);
+                }
+            }
+            if !request.include_facts {
+                continue;
+            }
+            let terms = fact_query_terms(&fact, &query, &aliases);
+            if terms.is_empty() {
+                if ids.len() == 2
+                    && ids.iter().any(|id| {
+                        positions
+                            .get(id.as_str())
+                            .is_some_and(|i| lexical_blocks.contains(i))
+                    })
+                {
+                    linked_facts.push((fact, ids));
+                }
+                continue;
+            }
+            matched_term_ids.extend(&terms);
+            fact_blocks.entry(block_idx).or_default().extend(terms);
+            matched_facts.push(fact);
+        }
+        if matched_term_ids.is_empty() {
+            continue;
+        }
+        let is_exact = query.matches(matched_term_ids.len());
+        // Metadata can add a bounded ranking boost and point to a transcript block.
+        // The transcript is the sole source of window text.
+        let fact_boost = fact_blocks.values().map(HashSet::len).sum::<usize>().min(3) as f64;
+        for (block_idx, term_ids) in fact_blocks {
+            if lexical_blocks.contains(&block_idx) {
+                continue;
+            }
+            let (block, _, start_line, end_line) = &doc.blocks[block_idx];
+            let mut term_ids: Vec<_> = term_ids.into_iter().collect();
+            term_ids.sort_unstable();
+            candidates.push(CandidateWindow {
+                window: SearchWindow {
+                    block_id: block.block_id.clone(),
+                    role: block.role.clone(),
+                    speaker_tag: speaker_tag(&block.role).into(),
+                    timestamp: block.timestamp.clone(),
+                    start_line: *start_line,
+                    end_line: *end_line,
+                    anchor_line: start_line + 1,
+                    score: term_ids.len().min(3) as f64,
+                    excerpt: excerpt_at_char(&block.content, 0, snippet_limit),
+                },
+                term_ids,
+                block_idx,
+            });
+        }
+        let title_boost = 0.35 * doc.metadata.counts.len() as f64 / q_len as f64;
+        let hybrid_score = lexical_only_score + title_boost + entity_boost + fact_boost;
         let blocks_brief: Vec<(String, String, String)> = doc
             .blocks
             .into_iter()
@@ -2358,10 +2522,10 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
             view_used: view_used(&doc.path).into(),
             path: doc.path,
             hybrid_score,
-            entity_boost,
-            matched_distinct_terms: doc.counts.len(),
+            lexical_only_score,
+            has_direct_lexical_hit,
+            matched_term_ids,
             has_rare_user_hit,
-            has_verbatim_hit,
             matched_facts,
             linked_facts,
             ratified_predecessors,
@@ -2376,34 +2540,90 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
     }
 
     let limit = request.limit.clamp(1, 50);
-    let max_windows = request.max_windows.clamp(1, 8);
+    let page = request.page.max(1);
+    let offset = (page - 1).saturating_mul(limit);
+    let max_windows = if request.group_by == "session" {
+        1
+    } else {
+        request.max_windows.clamp(1, 8)
+    };
     let total_json_budget = if snippet_limit <= 1_500 && limit <= 12 {
         14_400
     } else {
         14_400.max(snippet_limit + 2_000)
     };
     let total_matching_sessions = exact_scored.len();
+    rank_docs(&mut exact_scored, limit);
 
-    let (hits, truncated_hits, mut truncated_windows) = assemble_ranked_hits(
-        exact_scored,
-        limit,
+    let mut display_terms = vec![String::new(); q_len];
+    tokenize(&request.query, false, |term, pos| {
+        if let Some(&id) = query.terms.get(&term) {
+            if display_terms[id].is_empty() {
+                let rest = &request.query[pos..];
+                display_terms[id] = if rest.starts_with(is_cjk) {
+                    rest.chars().take(term.chars().count()).collect()
+                } else {
+                    rest.chars()
+                        .take_while(char::is_ascii_alphanumeric)
+                        .take(24)
+                        .collect()
+                };
+            }
+        }
+    });
+    let unexpanded_sessions = exact_scored
+        .iter()
+        .skip(offset.saturating_add(limit))
+        .take(12)
+        .map(|doc| UnexpandedSession {
+            session_id: doc.session_id.clone(),
+            date: doc.date.clone(),
+            title: truncate_chars(&doc.title, 32),
+            matched_terms: display_terms
+                .iter()
+                .enumerate()
+                .filter(|(id, _)| doc.matched_term_ids.contains(id))
+                .map(|(_, term)| term.clone())
+                .take(3)
+                .collect(),
+        })
+        .collect();
+
+    let (hits, mut truncated_windows) = assemble_ranked_hits(
+        exact_scored.into_iter().skip(offset).take(limit).collect(),
         max_windows,
         snippet_limit,
         &block_idf,
         total_json_budget,
     );
+    let has_more = offset.saturating_add(hits.len()) < total_matching_sessions;
+    let truncated_hits = hits.len() < total_matching_sessions;
+    let coverage_summary = if has_more {
+        let remaining = total_matching_sessions - offset - hits.len();
+        format!("命中 {total_matching_sessions} 场会话，第 {page} 页已展开 {} 场，另有 {remaining} 场未展开（可用 --page {} 翻页）", hits.len(), page + 1)
+    } else if page == 1 {
+        format!("命中 {total_matching_sessions} 场会话，已全部展开")
+    } else {
+        format!(
+            "命中 {total_matching_sessions} 场会话，第 {page} 页已展开 {} 场",
+            hits.len()
+        )
+    };
 
     let mut match_mode = "exact".to_string();
     let mut partial_hits = Vec::new();
-    if hits.is_empty() && query.require_all && !partial_scored.is_empty() {
+    if page == 1 && total_matching_sessions == 0 && query.require_all && !partial_scored.is_empty()
+    {
         // Soft fallback for zero-hit `mode="all"` queries: return best partial matches without
         // breaking strict `hits` / `total_matching_sessions` semantics.
         for s in &mut partial_scored {
-            s.hybrid_score += (s.matched_distinct_terms as f64) * 3.0;
+            s.hybrid_score += s.matched_term_ids.len() as f64 * 3.0;
         }
-        let (p_hits, _, p_tw) = assemble_ranked_hits(
+        let partial_limit = limit.min(5);
+        rank_docs(&mut partial_scored, partial_limit);
+        partial_scored.truncate(partial_limit);
+        let (p_hits, p_tw) = assemble_ranked_hits(
             partial_scored,
-            limit.min(5),
             max_windows.min(2),
             snippet_limit,
             &block_idf,
@@ -2484,6 +2704,10 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         matched_pending,
         total_sessions_scanned: scanned,
         total_matching_sessions,
+        page,
+        has_more,
+        coverage_summary,
+        unexpanded_sessions,
     })
 }
 

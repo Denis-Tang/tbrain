@@ -146,6 +146,10 @@ enum Commands {
         until: Option<String>,
         #[arg(long, default_value_t = 12)]
         limit: usize,
+        #[arg(long, default_value = "relevance", value_parser = ["relevance", "session"])]
+        group_by: String,
+        #[arg(long, default_value_t = 1)]
+        page: usize,
         #[arg(long, default_value_t = 3)]
         max_windows: usize,
         #[arg(long, default_value_t = 1200)]
@@ -566,6 +570,8 @@ fn run() -> Result<()> {
             since,
             until,
             limit,
+            group_by,
+            page,
             max_windows,
             snippet_chars,
             no_facts,
@@ -584,15 +590,14 @@ fn run() -> Result<()> {
                     max_windows,
                     snippet_chars,
                     include_facts: !no_facts,
+                    group_by,
+                    page,
                 },
             )?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&result)?);
             } else {
-                println!(
-                    "扫描 {} 场会话，命中 {} 场",
-                    result.total_sessions_scanned, result.total_matching_sessions
-                );
+                println!("{}", result.coverage_summary);
                 for hit in result.hits {
                     println!("\n{}  {}  {}", hit.date, hit.title, hit.path);
                     for window in hit.windows {
@@ -616,6 +621,17 @@ fn run() -> Result<()> {
                         change.block_id,
                         change.note.as_deref().unwrap_or("")
                     );
+                }
+                if !result.unexpanded_sessions.is_empty() {
+                    println!("\n后续页会话");
+                    for session in result.unexpanded_sessions {
+                        let line: String =
+                            format!("{} {} {}", session.date, session.session_id, session.title)
+                                .chars()
+                                .take(60)
+                                .collect();
+                        println!("{line}");
+                    }
                 }
             }
         }

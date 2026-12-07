@@ -1,6 +1,6 @@
 use crate::storage::{
-    is_safe_relative_path, parse_session_markdown, transcript_layout, LongTermRule, MessageBlock,
-    PendingChange, ProjectStore, RetiredRule, SessionFact, SessionIndexEntry,
+    is_safe_relative_path, parse_session_markdown, parse_source_ref_blocks, transcript_layout,
+    LongTermRule, MessageBlock, PendingChange, ProjectStore, RetiredRule, SessionFact, SessionIndexEntry,
 };
 use anyhow::{anyhow, bail, Result};
 use chrono::NaiveDate;
@@ -1153,11 +1153,37 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 fn json_escaped_len(text: &str) -> usize {
     let mut n = text.len();
     for b in text.bytes() {
-        if matches!(b, b'"' | b'\\' | b'\n' | b'\r' | b'\t') {
-            n += 1;
-        }
+        n += match b {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 1,
+            0..=31 => 5,
+            _ => 0,
+        };
     }
     n
+}
+
+fn enrich_ratified_proposal(
+    block_id: &str,
+    proposal: &str,
+    main_excerpt: &str,
+    snippet_limit: usize,
+    max_extra_json: usize,
+) -> Option<(String, usize)> {
+    let prefix = format!("[prev ASSISTANT {block_id}] ");
+    let max_chars = snippet_limit
+        .saturating_sub(prefix.chars().count() + main_excerpt.chars().count() + 1)
+        .min(800);
+    let byte_budget = max_extra_json.saturating_sub(json_escaped_len(&prefix) + 2);
+    let mut used = 0;
+    let snippet: String = proposal.chars().take(max_chars).take_while(|ch| {
+        used += json_escaped_len(ch.encode_utf8(&mut [0; 4]));
+        used <= byte_budget
+    }).collect();
+    if snippet.is_empty() {
+        return None;
+    }
+    let extra = json_escaped_len(&prefix) + json_escaped_len(&snippet) + 2;
+    Some((format!("{prefix}{snippet}\n{main_excerpt}"), extra))
 }
 
 fn enrich_window_with_neighbors(
@@ -1247,6 +1273,8 @@ struct ScoredDoc {
     matched_distinct_terms: usize,
     has_rare_user_hit: bool,
     matched_facts: Vec<SessionFact>,
+    linked_facts: Vec<(SessionFact, Vec<String>)>,
+    ratified_predecessors: HashMap<usize, usize>,
     blocks_brief: Vec<(String, String, String)>,
     candidates: Vec<CandidateWindow>,
 }
@@ -1300,7 +1328,10 @@ fn assemble_ranked_hits(
     for doc in &scored {
         used_json += 220 + doc.session_id.len() + doc.title.len() + doc.path.len();
         used_json += 130; // one session-level chronology entry
-        used_json += doc.matched_facts.len() * 140;
+        for fact in doc.matched_facts.iter().chain(doc.linked_facts.iter().map(|(fact, _)| fact)) {
+            // Facts can appear on both the hit and the top-level response.
+            used_json += 2 * (serde_json::to_vec(fact).map_or(140, |json| json.len()) + 1);
+        }
     }
 
     let window_json_cost = |w: &SearchWindow| -> usize { 215 + json_escaped_len(&w.excerpt) };
@@ -1366,7 +1397,7 @@ fn assemble_ranked_hits(
     }
 
     // Pass 2 (Primary Neighbor Context FIRST): give every primary window readable `[prev]`/`[next]`
-    // turns (up to 220 chars per side) before spending remaining budget on secondary windows.
+    // turns before spending remaining budget on secondary windows.
     for d_idx in 0..scored.len() {
         let headroom = total_json_budget.saturating_sub(used_json);
         if headroom < 80 {
@@ -1381,14 +1412,14 @@ fn assemble_ranked_hits(
             .collect();
         let b_idx = scored[d_idx].candidates[w_idx].block_idx;
         let main_exc = scored[d_idx].candidates[w_idx].window.excerpt.clone();
-        if let Some((enriched, delta_json)) = enrich_window_with_neighbors(
-            &scored[d_idx].blocks_brief,
-            b_idx,
-            &main_exc,
-            &selected_blocks,
-            snippet_limit,
-            headroom.min(520),
-        ) {
+        let doc = &scored[d_idx];
+        let enriched = doc.ratified_predecessors.get(&b_idx)
+            .and_then(|&i| doc.blocks_brief.get(i))
+            .and_then(|(id, _, proposal)| enrich_ratified_proposal(id, proposal, &main_exc, snippet_limit, headroom))
+            .or_else(|| enrich_window_with_neighbors(
+                &doc.blocks_brief, b_idx, &main_exc, &selected_blocks, snippet_limit, headroom.min(520),
+            ));
+        if let Some((enriched, delta_json)) = enriched {
             scored[d_idx].candidates[w_idx].window.excerpt = enriched;
             used_json += delta_json;
         }
@@ -1488,6 +1519,12 @@ fn assemble_ranked_hits(
                 .then(a.start_line.cmp(&b.start_line))
         });
         total_selected += windows.len();
+        let mut matched_facts = doc.matched_facts;
+        for (fact, blocks) in doc.linked_facts {
+            if windows.iter().any(|window| blocks.contains(&window.block_id)) {
+                matched_facts.push(fact);
+            }
+        }
         hits.push(SearchHit {
             session_id: doc.session_id,
             title: doc.title,
@@ -1497,7 +1534,7 @@ fn assemble_ranked_hits(
             path: doc.path,
             score: doc.hybrid_score,
             windows,
-            matched_facts: doc.matched_facts,
+            matched_facts,
         });
     }
     if total_selected < total_available_windows && snippet_limit > 0 {
@@ -1577,6 +1614,18 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
     let query = Query::new(&request.query, request.mode == "all")?;
     let range = date_range(request.since.as_deref(), request.until.as_deref())?;
     let meta = store.load_index_meta()?;
+    let mut ratified_sources = HashMap::<String, HashSet<(String, String)>>::new();
+    if request.role == "all" {
+        let sources = meta.rules.iter().map(|rule| &rule.source_ref)
+            .chain(meta.retired_rules.iter().map(|rule| &rule.source_ref))
+            .chain(meta.candidate_rules.iter().map(|rule| &rule.source_ref))
+            .chain(meta.sessions.iter().flat_map(|entry| &entry.key_facts).map(|fact| &fact.source_ref));
+        for (path, ids) in sources.filter_map(|source| parse_source_ref_blocks(source)) {
+            if let Ok([proposal, user]) = <[String; 2]>::try_from(ids) {
+                ratified_sources.entry(path).or_default().insert((proposal, user));
+            }
+        }
+    }
     let eligible: HashSet<_> = meta
         .sessions
         .iter()
@@ -1758,12 +1807,32 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         let coverage_bonus = (matched_distinct as f64 / q_len) * 1.5;
         let hybrid_score = best_w + 0.25 * second_w + 0.30 * doc_bm25 + doc.phrase_bonus + coverage_bonus;
         let event_sort_ts = doc.entry.event_time();
-        let matched_facts: Vec<SessionFact> = doc
-            .facts
-            .into_iter()
-            .filter(|(_, terms)| terms.first.is_some())
-            .map(|(f, _)| f)
-            .collect();
+        let raw_path = doc.entry.raw_rel_path.replace('\\', "/");
+        let mut matched_facts = Vec::new();
+        let mut linked_facts = Vec::new();
+        let hit_blocks: HashSet<_> = candidates.iter().map(|c| c.window.block_id.as_str()).collect();
+        for (fact, terms) in doc.facts {
+            if terms.first.is_some() {
+                matched_facts.push(fact);
+            } else if let Some((path, ids)) = parse_source_ref_blocks(&fact.source_ref) {
+                if path == raw_path && ids.len() == 2 && ids.iter().any(|id| hit_blocks.contains(id.as_str())) {
+                    linked_facts.push((fact, ids));
+                }
+            }
+        }
+        let mut ratified_predecessors = HashMap::new();
+        if let Some(sources) = ratified_sources.get(&raw_path) {
+            let positions: HashMap<_, _> = doc.blocks.iter().enumerate()
+                .map(|(i, (block, _, _, _))| (block.block_id.as_str(), i)).collect();
+            for (proposal, user) in sources {
+                if let (Some(&a), Some(&u)) = (positions.get(proposal.as_str()), positions.get(user.as_str())) {
+                    if a < u {
+                        let nearest = ratified_predecessors.entry(u).or_insert(a);
+                        *nearest = (*nearest).max(a);
+                    }
+                }
+            }
+        }
         let blocks_brief: Vec<(String, String, String)> = doc
             .blocks
             .into_iter()
@@ -1782,6 +1851,8 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
             matched_distinct_terms: matched_distinct,
             has_rare_user_hit,
             matched_facts,
+            linked_facts,
+            ratified_predecessors,
             blocks_brief,
             candidates,
         };

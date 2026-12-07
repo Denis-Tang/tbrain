@@ -15,13 +15,17 @@ fn start_mock_openai_server(session_id: String, raw_rel: String, pending_id: Str
 
     thread::spawn(move || {
         let mut step = 0usize;
-        for stream in listener.incoming().take(5) {
+        for stream in listener.incoming().take(4) {
             let mut stream = stream.unwrap();
             let mut buf = [0u8; 32768];
             let _ = stream.read(&mut buf);
 
             let reply: Value = match step {
-                0 => json!({
+                0 => json!({"choices":[{"message":{
+                    "role":"assistant",
+                    "content":json!({"clear_pending_ids":[pending_id],"summary":"需要仲裁变更"}).to_string()
+                }}]}),
+                1 => json!({
                     "choices": [{
                         "message": {
                             "role": "assistant",
@@ -37,7 +41,7 @@ fn start_mock_openai_server(session_id: String, raw_rel: String, pending_id: Str
                         }
                     }]
                 }),
-                1 => json!({
+                2 => json!({
                     "choices": [{
                         "message": {
                             "role": "assistant",
@@ -65,10 +69,11 @@ fn start_mock_openai_server(session_id: String, raw_rel: String, pending_id: Str
                                     "function": {
                                         "name": "update_rules_and_index",
                                         "arguments": json!({
-                                            "rules": [{
+                                            "upsert_rules": [{
                                                 "id": "R001",
                                                 "text": "所有导出任务放宽到 10 分钟，超时仅告警不中断",
-                                                "source_ref": format!("{}#U3", raw_rel)
+                                                "source_ref": format!("{}#U3", raw_rel),
+                                                "quote": "10 分钟，超时仅告警"
                                             }],
                                             "session_titles": [{
                                                 "session_id": session_id,
@@ -107,9 +112,6 @@ fn start_mock_openai_server(session_id: String, raw_rel: String, pending_id: Str
                 body
             );
             let _ = stream.write_all(http.as_bytes());
-            if step >= 3 {
-                break;
-            }
         }
     });
 

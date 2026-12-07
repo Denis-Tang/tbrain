@@ -1,11 +1,13 @@
 use crate::config::{LlmConfig, ProjectConfig, TbrainConfig};
 use crate::rules::{load_hardening_suggestions, save_hardening_suggestions, HardeningSuggestion};
 use crate::storage::{
-    read_and_parse_session, LongTermRule, PendingChange, ProjectStore, PruneRange, RetiredRule,
-    SessionFact, SessionIndexEntry,
+    collapse_whitespace, is_pasted_content, parse_source_ref_blocks, read_and_parse_session,
+    source_ref_basis, verify_extractive_anchor, verify_extractive_anchor_with_year, CandidateRule,
+    ChangeKind, LongTermRule, PendingChange, ProjectStore, PruneRange, SessionFact, SessionIndexEntry,
+    MessageBlock,
 };
 use anyhow::{anyhow, bail, Context, Result};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, Local, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -90,7 +92,7 @@ const TINY_AGENT_SYSTEM_PROMPT: &str = r#"你是 Tbrain 内置的极简记忆整
 
 严格遵守以下铁律：
 1. **只删不改**：你永远不能改写任何会话原话。精简会话时，只能调用 `apply_prune` 提交要删除的冗余区间（重复啰嗦、大段报错、无效来回试错），程序会在独立的精简阅读版上物理删除并自动插入接续标记。凡是带有规则出处或变更标记的受保护块，绝不删除。绝不删除含具体事实、数字、实体、推荐清单或决策结论的块。
-2. **唯一允许重写的地方**：只有通过 `update_rules_and_index` 更新总目录顶部的《长期规则》（简短几句话，必须带 `source_ref` 如 `sessions/2026-12/xxx.md#U3`）和会话简短标题。
+2. 用 `update_rules_and_index` 修正本批提取遗留的问题。每条规则和事实都必须提供原话 `quote`（最多 80 字）和 `source_ref`。用户原话用 `sessions/...md#U3`。只有用户明确确认的助手提议才可用 `sessions/...md#A2+U3`；单独引用助手块无效。
 3. **推动文字规则升级为硬门禁**：若发现某条长期规则反复出现或具备明确可观察的失败条件，可调用 `suggest_hardening` 在本机记录一条待加固建议（供白天开发 Agent 走正常 Git 流程补进 `.tbrain/contract.toml`）。
 4. **最新优先仲裁**：处理未合并变更（pending）时，严格按 `user_timestamp` 最靠近现在的那一条为准；被推翻的旧规则从置顶《长期规则》中移除或替换。
 5. **写入顺序**：先更新规则和事实以登记用户原话出处，再提交剪辑，最后调用 `clear_pending` 清空已确认处理的变更 ID。完成后输出一句简短中文总结即可。"#;
@@ -302,8 +304,16 @@ where
             sessions,
             pending: &pending,
         };
-        let (reviewed, summary) = match opts.mode {
-            DreamMode::Agent => run_agent_batch(&client, &batch, &mut report, |step| {
+        let mut outcome = run_fast_batch_resilient(&client, &batch, &mut report)?;
+        let unresolved: Vec<_> = store.load_pending()?.into_iter()
+            .filter(|p| outcome.extracted.contains(&p.session_id))
+            .collect();
+        if opts.mode == DreamMode::Agent && (!unresolved.is_empty() || !outcome.rejected_rules.is_empty()) {
+            let sessions: Vec<_> = sessions.iter()
+                .filter(|session| outcome.extracted.contains(&session.session_id))
+                .cloned().collect();
+            let escalation = DreamBatch { store: &store, sessions: &sessions, pending: &unresolved };
+            let summary = run_agent_batch(&client, &escalation, &outcome, &mut report, |step| {
                 emit(
                     on_progress,
                     (25 + (index * 65 + step * 65 / 12) / count) as u8,
@@ -315,21 +325,21 @@ where
                         step + 1
                     ),
                 );
-            })?,
-            DreamMode::FastBatch => run_fast_batch_resilient(&client, &batch, &mut report)?,
-        };
+            })?;
+            outcome.summary = format!("{}\n{summary}", outcome.summary);
+        }
         let at = Utc::now().to_rfc3339();
         let mut current = store.load_index_meta()?;
         for session in &mut current.sessions {
-            if reviewed.contains(&session.session_id) {
+            if outcome.reviewed.contains(&session.session_id) {
                 session.dreamed_at = Some(at.clone());
             }
         }
-        if !reviewed.is_empty() {
+        if !outcome.reviewed.is_empty() {
             store.write_index_and_meta(&current)?;
         }
-        processed.extend(reviewed);
-        summaries.push(summary);
+        processed.extend(outcome.reviewed);
+        summaries.push(outcome.summary);
         report.batches_run += 1;
     }
     let current = store.load_index_meta()?;
@@ -525,29 +535,37 @@ impl DreamBatch<'_> {
         &self,
         ids: &[String],
         report: &mut DreamProjectReport,
-        reviewed: &mut HashSet<String>,
+        resolved: &HashSet<String>,
     ) -> Value {
-        let accepted: Vec<_> = self
-            .pending
-            .iter()
-            .filter(|p| ids.contains(&p.id))
+        let ids: Vec<_> = self.pending.iter()
+            .filter(|p| ids.contains(&p.id) && resolved.contains(&p.id))
+            .map(|p| p.id.clone())
             .collect();
-        let ids: Vec<_> = accepted.iter().map(|p| p.id.clone()).collect();
+        if ids.is_empty() {
+            return json!({"ok": true, "cleared": 0});
+        }
         let (out, cleared) = exec_clear_pending(self.store, &ids);
         report.pending_cleared += cleared;
-        if out["ok"] == true {
-            reviewed.extend(accepted.into_iter().map(|p| p.session_id.clone()));
-        }
         out
     }
+}
+
+#[derive(Default)]
+struct BatchOutcome {
+    reviewed: HashSet<String>,
+    extracted: HashSet<String>,
+    resolved: HashSet<String>,
+    rejected_rules: Vec<Value>,
+    summary: String,
 }
 
 fn run_agent_batch(
     client: &DreamClient<'_>,
     batch: &DreamBatch<'_>,
+    extraction: &BatchOutcome,
     report: &mut DreamProjectReport,
     mut on_step: impl FnMut(usize),
-) -> Result<(HashSet<String>, String)> {
+) -> Result<String> {
     let mut messages = vec![
         json!({"role": "system", "content": TINY_AGENT_SYSTEM_PROMPT}),
         json!({"role": "user", "content": json!({
@@ -555,12 +573,13 @@ fn run_agent_batch(
             "current_rules": batch.store.load_index_meta()?.rules,
             "pending_changes_newest_first": batch.pending,
             "sessions_to_review": batch.sessions,
+            "rejected_rules": extraction.rejected_rules,
         }).to_string()}),
     ];
     let tools = build_tiny_agent_tools();
-    let mut reviewed = HashSet::new();
     let mut summary = "整理完成".into();
-    let mut can_clear = false;
+    let mut resolved = extraction.resolved.clone();
+    let mut can_clear = extraction.rejected_rules.is_empty();
     for step in 0..12 {
         on_step(step);
         let message = client.complete(
@@ -591,9 +610,7 @@ fn run_agent_batch(
                     _ => json!({"ok":false, "error":"无效的工具参数 JSON"}),
                 };
             can_clear = update_is_clean(&out);
-            if let Some(ids) = out["updated_sessions"].as_array() {
-                reviewed.extend(ids.iter().filter_map(Value::as_str).map(str::to_string));
-            }
+            resolved.extend(resolved_pending(&out));
             outputs.insert(i, out);
         }
         for (i, call) in calls.iter().enumerate() {
@@ -609,19 +626,12 @@ fn run_agent_batch(
                     "read_session" | "apply_prune" if !batch.includes(sid) => {
                         json!({"ok": false, "error": "会话不在本批次"})
                     }
-                    "read_session" => {
-                        let out = exec_read_session(batch.store, sid);
-                        if out["ok"] == true {
-                            reviewed.insert(sid.into());
-                        }
-                        out
-                    }
+                    "read_session" => exec_read_session(batch.store, sid),
                     "apply_prune" => {
                         match serde_json::from_value::<Vec<PruneRange>>(args["deletes"].clone()) {
                             Ok(ranges) => match batch.store.apply_deterministic_prune(sid, &ranges)
                             {
                                 Ok(res) => {
-                                    reviewed.insert(sid.into());
                                     report.pruned_blocks += res.removed_blocks;
                                     json!({"ok": true, "result": res})
                                 }
@@ -635,7 +645,7 @@ fn run_agent_batch(
                     }
                     "clear_pending" => {
                         match serde_json::from_value::<Vec<String>>(args["ids"].clone()) {
-                            Ok(ids) => batch.clear(&ids, report, &mut reviewed),
+                            Ok(ids) => batch.clear(&ids, report, &resolved),
                             Err(err) => json!({"ok": false, "error": err.to_string()}),
                         }
                     }
@@ -650,13 +660,13 @@ fn run_agent_batch(
             );
         }
     }
-    Ok((reviewed, summary))
+    Ok(summary)
 }
 
-const FAST_BATCH_PROMPT: &str = r#"You are Tbrain's lightweight memory consolidator. Read each session's user blocks (`U#`) and assistant previews (`A#`), extract concise atomic facts directly supported by user statements, resolve pending rule changes, and optionally prune purely redundant assistant chatter. Return ONLY a single valid JSON object (no commentary outside JSON):
+const FAST_BATCH_PROMPT: &str = r#"You are Tbrain's lightweight memory consolidator. Read each session's user blocks (`U#`) and assistant previews (`A#`), extract concise atomic facts and durable rules supported by the user's statements or explicit decisions, resolve pending rule changes, and optionally prune purely redundant assistant chatter. Return ONLY a single valid JSON object (no commentary outside JSON):
 {"session_titles":[{"session_id":"...","title":"concise topic title"}],
- "session_facts":[{"session_id":"...","entities":["entity1"],"facts":[{"text":"concise atomic fact supported verbatim by a user block","source_ref":"sessions/...#U1","event_date":"YYYY-MM-DD"}]}],
- "upsert_rules":[{"id":"...","text":"...","source_ref":"sessions/...#U1"}],
+ "session_facts":[{"session_id":"...","entities":["entity1"],"facts":[{"text":"concise atomic fact","source_ref":"sessions/...md#U1","quote":"verbatim evidence","event_date":"YYYY-MM-DD"}]}],
+ "upsert_rules":[{"id":"...","text":"...","source_ref":"sessions/...md#A5+U6","quote":"verbatim evidence","supersedes_rule_id":"optional existing rule ID"}],
  "retire_rules":[{"id":"...","superseded_by":"...","reason":"..."}],
  "prunes":[{"session_id":"...","deletes":[{"start_block":"A1","end_block":"A1","reason":"..."}]}],
  "clear_pending_ids":[],"summary":"one-line summary"}
@@ -664,7 +674,7 @@ const FAST_BATCH_PROMPT: &str = r#"You are Tbrain's lightweight memory consolida
 Rules:
 1. Language match: write every `title`, `entities`, and `facts[].text` in the same primary language as that session's user messages.
 2. Fidelity over speculation: extract durable facts, decisions, constraints, and preferences directly stated in user blocks, preserving exact names, numbers, units, negation, and temporal qualifiers. Omit anything not directly supported by the text.
-3. Strict speaker isolation: `facts` and `upsert_rules` MUST cite ONLY user `U#` blocks (`source_ref` = exact session `path` + `#U<n>`). Never record assistant estimates or unconfirmed suggestions as user facts.
+3. Strict speaker isolation: use the exact session path plus `#U<n>` for a direct user statement, or `#A<m>+U<n>` for a concrete assistant proposal explicitly ratified or selected in the first user turn after it. A standalone `#A<m>` is forbidden. Omit unconfirmed suggestions, mere acknowledgments, and pasted third-party claims as evidence of a user's intent. Every fact and rule requires a verbatim quote of at most 80 characters that anchors the claim in the cited text.
 4. Dates: include `event_date` (`YYYY-MM-DD`) only when a concrete calendar date is explicitly stated or unambiguously anchored to that session's `date`, while keeping the original wording in `text`; otherwise omit `event_date`.
 5. Latest-first rule arbitration: resolve `pending` changes by newest `user_timestamp`; move superseded rules into `retire_rules` and clear only resolved `pending` IDs.
 6. Conservative pruning: only prune `A#` blocks that are clearly pure repetition or filler. Never prune any `U#` block or any block carrying concrete facts, numbers, recommendations, or decisions. Use `[]` when there are no entries."#;
@@ -761,7 +771,7 @@ fn run_fast_batch_resilient(
     client: &DreamClient<'_>,
     batch: &DreamBatch<'_>,
     report: &mut DreamProjectReport,
-) -> Result<(HashSet<String>, String)> {
+) -> Result<BatchOutcome> {
     match run_fast_batch(client, batch, report) {
         Ok(res) => Ok(res),
         Err(err) => {
@@ -775,7 +785,11 @@ fn run_fast_batch_resilient(
                 if msg.starts_with("CONTENT_FILTERED:") {
                     rev.insert(sid.clone());
                 }
-                return Ok((rev, format!("保留原话并跳过受限会话 {sid} ({msg})")));
+                return Ok(BatchOutcome {
+                    reviewed: rev,
+                    summary: format!("保留原话并跳过受限会话 {sid} ({msg})"),
+                    ..Default::default()
+                });
             }
             let splittable = filtered_or_empty
                 || msg.contains("JSON")
@@ -804,18 +818,22 @@ fn run_fast_batch_resilient(
                 .filter(|p| right_s.iter().any(|s| s.session_id == p.session_id))
                 .cloned()
                 .collect();
-            let (mut rev, s1) = run_fast_batch_resilient(
+            let mut left = run_fast_batch_resilient(
                 client,
                 &DreamBatch { store: batch.store, sessions: left_s, pending: &left_p },
                 report,
             )?;
-            let (rev2, s2) = run_fast_batch_resilient(
+            let right = run_fast_batch_resilient(
                 client,
                 &DreamBatch { store: batch.store, sessions: right_s, pending: &right_p },
                 report,
             )?;
-            rev.extend(rev2);
-            Ok((rev, format!("{s1}; {s2}")))
+            left.reviewed.extend(right.reviewed);
+            left.extracted.extend(right.extracted);
+            left.resolved.extend(right.resolved);
+            left.rejected_rules.extend(right.rejected_rules);
+            left.summary = format!("{}; {}", left.summary, right.summary);
+            Ok(left)
         }
     }
 }
@@ -824,7 +842,7 @@ fn run_fast_batch(
     client: &DreamClient<'_>,
     batch: &DreamBatch<'_>,
     report: &mut DreamProjectReport,
-) -> Result<(HashSet<String>, String)> {
+) -> Result<BatchOutcome> {
     let store = batch.store;
     let mut sessions = Vec::new();
     let mut blocks_by_session = HashMap::new();
@@ -836,11 +854,15 @@ fn run_fast_batch(
         let blocks: Vec<_> = parsed
             .blocks
             .iter()
-            .map(|b| {
+            .enumerate()
+            .map(|(i, b)| {
                 let text = if b.role == "user" {
                     b.content.clone()
                 } else {
-                    b.content.chars().take(280).collect()
+                    let short_reply = parsed.blocks.get(i + 1).is_some_and(|next| {
+                        next.role == "user" && next.content.chars().take(121).count() <= 120
+                    });
+                    b.content.chars().take(if short_reply { 4_000 } else { 280 }).collect()
                 };
                 json!({"block_id": b.block_id, "role": b.role, "timestamp": b.timestamp,
                 "content": text, "total_chars": b.content.chars().count()})
@@ -908,18 +930,31 @@ fn run_fast_batch(
                 .removed_blocks;
         }
     }
-    let mut reviewed = batch
+    let reviewed: HashSet<_> = batch
         .sessions
         .iter()
         .map(|s| s.session_id.clone())
         .collect();
+    let resolved = resolved_pending(&result).collect();
     if update_is_clean(&result) && !pending_ids.is_empty() {
-        let cleared = batch.clear(&pending_ids, report, &mut reviewed);
+        let cleared = batch.clear(&pending_ids, report, &resolved);
         if cleared["ok"] != true {
             bail!("FastBatch 清理待合并变更失败: {cleared}");
         }
     }
-    Ok((reviewed, string_field(&plan, "summary").to_string()))
+    Ok(BatchOutcome {
+        extracted: reviewed.clone(),
+        reviewed,
+        resolved,
+        rejected_rules: result["rejected_rules"].as_array().cloned().unwrap_or_default(),
+        summary: string_field(&plan, "summary").to_string(),
+    })
+}
+
+fn resolved_pending(result: &Value) -> impl Iterator<Item = String> + '_ {
+    result["resolved_pending_ids"].as_array().into_iter().flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
 }
 
 fn update_is_clean(result: &Value) -> bool {
@@ -971,10 +1006,37 @@ fn exec_update_rules_and_index(store: &ProjectStore, args: &Value) -> Value {
     }
 }
 
+fn verify_dream_source(
+    store: &ProjectStore,
+    source_ref: &str,
+    text: &str,
+    quote: Option<&str>,
+    anchored_year: Option<&str>,
+) -> Result<(String, MessageBlock, String)> {
+    let (path, mut blocks) = store.validated_source_blocks(source_ref, true).map_err(|e| anyhow!(e))?;
+    let ids: Vec<_> = blocks.iter().map(|block| block.block_id.as_str()).collect();
+    let source_ref = format!("{path}#{}", ids.join("+"));
+    let user = blocks.pop().expect("verified source has a user block");
+    let source_text = blocks.first().map(|assistant| format!("{}\n{}", assistant.content, user.content));
+    let source_text = source_text.as_deref().unwrap_or(&user.content);
+    match anchored_year {
+        Some(_) => verify_extractive_anchor_with_year(source_text, text, quote, anchored_year),
+        None => verify_extractive_anchor(source_text, text, quote),
+    }.map_err(|e| anyhow!(e))?;
+    Ok((source_ref, user, collapse_whitespace(quote.unwrap_or_default())))
+}
+
+fn pending_matches_source(pending: &PendingChange, source: &str) -> bool {
+    let pending_path = pending.session_rel_path.replace('\\', "/");
+    parse_source_ref_blocks(source).is_some_and(|(path, blocks)| {
+        path == pending_path && blocks.last().map(String::as_str) == Some(pending.block_id.as_str())
+    })
+}
+
 fn update_rules_and_index(store: &ProjectStore, args: &Value) -> Result<Value> {
     let mut meta = store.load_index_meta()?;
+    let pending = store.load_pending()?;
     for key in [
-        "rules",
         "upsert_rules",
         "retire_rules",
         "session_facts",
@@ -984,65 +1046,87 @@ fn update_rules_and_index(store: &ProjectStore, args: &Value) -> Result<Value> {
             bail!("{key} 必须为数组");
         }
     }
-    let legacy = args["rules"].as_array();
-    if legacy.is_some_and(Vec::is_empty) && args["allow_clear"] != true && !meta.rules.is_empty() {
-        bail!("rules: [] 会清空现有规则，需要 allow_clear: true");
+    if args.get("rules").is_some() {
+        bail!("请使用 upsert_rules 和 retire_rules 逐条更新规则");
     }
     let now = Utc::now();
-    let updated_at = now.date_naive().to_string();
+    let updated_at = now.with_timezone(&Local).date_naive().to_string();
     let mut rejected_rules = Vec::new();
     let mut rejected_facts = Vec::new();
-    let mut retained_ids = HashSet::new();
-    for (replacement, rules) in [(true, legacy), (false, args["upsert_rules"].as_array())] {
-        for (i, item) in rules.into_iter().flatten().enumerate() {
-            let id = match string_field(item, "id") {
-                "" if replacement => format!("R{:03}", i + 1),
-                id => id.to_string(),
+    let mut resolved = HashSet::new();
+    let mut composite_sources = HashSet::new();
+    for item in args["upsert_rules"].as_array().into_iter().flatten() {
+        let id = string_field(item, "id");
+        let text = string_field(item, "text");
+        let source = string_field(item, "source_ref");
+        if id.is_empty() || text.is_empty() {
+            rejected_rules.push(json!({"id":id, "source_ref":source, "error":"规则缺少 id 或 text"}));
+            continue;
+        }
+        let (source, user, quote) = match verify_dream_source(store, source, text, item["quote"].as_str(), None) {
+            Ok(evidence) => evidence,
+            Err(error) => {
+                rejected_rules.push(json!({"id":id, "source_ref":source, "error":error.to_string()}));
+                continue;
+            }
+        };
+        let basis = source_ref_basis(&source);
+        let current = meta.rules.iter().find(|rule| rule.id == id);
+        let supersedes = item["supersedes_rule_id"].as_str().map(str::trim)
+            .filter(|target| !target.is_empty() && meta.rules.iter().any(|rule| rule.id == *target))
+            .or(current.map(|rule| rule.id.as_str()));
+        let target = supersedes.unwrap_or(id);
+        let tagged = pending.iter().find(|p| p.target_rule.as_deref() == Some(target));
+        let matching_change = tagged.filter(|p| p.kind != ChangeKind::Revoke && pending_matches_source(p, &source))
+            .filter(|_| current.is_none() || target == id);
+        let new_rule_change = pending.iter().find(|p| {
+            p.target_rule.is_none() && p.kind == ChangeKind::NewRule && pending_matches_source(p, &source)
+        });
+        let identical = current.is_some_and(|rule| {
+            rule.text == text && rule.source_ref == source && rule.quote.as_deref() == Some(&quote)
+        }) && supersedes == Some(id);
+        if identical {
+            if let Some(change) = matching_change.or(new_rule_change) {
+                resolved.insert(change.id.clone());
+            }
+            continue;
+        }
+        let mut reasons = Vec::new();
+        if basis == "user_ratified" {
+            reasons.push("用户确认的助手提议");
+            composite_sources.insert(source.clone());
+        }
+        if is_pasted_content(&user.content) {
+            reasons.push("用户块包含大段粘贴内容");
+        }
+        if supersedes.is_some() && matching_change.is_none() {
+            reasons.push("修改现有规则缺少匹配的用户打标");
+        }
+        let supersedes = supersedes.map(str::to_string);
+        if reasons.is_empty() {
+            if let Some(change) = matching_change.or(new_rule_change) {
+                resolved.insert(change.id.clone());
+            }
+            if let Some(target) = supersedes {
+                meta.retire_rule(&target, Some(id.into()), Some("用户打标更新规则".into()), now);
+            }
+            meta.rules.push(LongTermRule {
+                id: id.into(), text: text.into(), source_ref: source, basis: basis.into(),
+                quote: Some(quote), updated_at: updated_at.clone(),
+            });
+            meta.candidate_rules.retain(|rule| rule.id != id);
+        } else {
+            let candidate = CandidateRule {
+                id: id.into(), text: text.into(), source_ref: source, basis: basis.into(),
+                quote: Some(quote), reason: reasons.join("；"), supersedes_rule_id: supersedes,
+                created_at: now.to_rfc3339(),
             };
-            let text = string_field(item, "text");
-            let source = string_field(item, "source_ref");
-            let source = match store.validate_source_ref(source, true) {
-                Ok((path, block)) if !id.is_empty() && !text.is_empty() => {
-                    format!("{path}#{block}")
-                }
-                result => {
-                    let error = result.err().unwrap_or_else(|| "规则缺少 id 或 text".into());
-                    rejected_rules.push(json!({"id":id, "source_ref":source, "error":error}));
-                    continue;
-                }
-            };
-            retained_ids.insert(id.clone());
-            let rule = LongTermRule {
-                id,
-                text: text.into(),
-                source_ref: source,
-                updated_at: updated_at.clone(),
-            };
-            if let Some(current) = meta.rules.iter_mut().find(|r| r.id == rule.id) {
-                *current = rule;
+            if let Some(existing) = meta.candidate_rules.iter_mut().find(|rule| rule.id == id) {
+                *existing = candidate;
             } else {
-                meta.rules.push(rule);
+                meta.candidate_rules.push(candidate);
             }
         }
-    }
-    let archive = |rule: LongTermRule, superseded_by, reason| RetiredRule {
-        id: rule.id,
-        text: rule.text,
-        source_ref: rule.source_ref,
-        retired_at: now.to_rfc3339(),
-        superseded_by,
-        reason,
-    };
-    if legacy.is_some() && rejected_rules.is_empty() {
-        meta.rules.retain(|rule| {
-            if retained_ids.contains(&rule.id) {
-                true
-            } else {
-                meta.retired_rules
-                    .push(archive(rule.clone(), None, Some("规则列表替换".into())));
-                false
-            }
-        });
     }
     for item in args["retire_rules"].as_array().into_iter().flatten() {
         let id = item.as_str().unwrap_or_else(|| string_field(item, "id"));
@@ -1051,22 +1135,30 @@ fn update_rules_and_index(store: &ProjectStore, args: &Value) -> Result<Value> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let reason = item["reason"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        if let Some(index) = meta.rules.iter().position(|rule| rule.id == id) {
-            let rule = meta.rules.remove(index);
-            meta.retired_rules
-                .push(archive(rule, superseded_by, reason));
-        } else if !meta.retired_rules.iter().any(|rule| rule.id == id) {
-            rejected_rules.push(json!({"id":id, "error":"找不到待退役的规则"}));
+        let change = pending.iter().find(|p| p.target_rule.as_deref() == Some(id));
+        let authorized = change.filter(|p| match (&superseded_by, &p.kind) {
+            (None, ChangeKind::Revoke) => true,
+            (Some(replacement), ChangeKind::Conflict) => meta.rules.iter().any(|rule| {
+                rule.id == *replacement && pending_matches_source(p, &rule.source_ref)
+            }),
+            _ => false,
+        });
+        let already_retired = meta.retired_rules.iter().any(|rule| {
+            rule.id == id && rule.superseded_by == superseded_by
+        });
+        if let Some(change) = authorized {
+            if (superseded_by.as_deref() != Some(id)
+                && meta.retire_rule(id, superseded_by, item["reason"].as_str().map(str::to_string), now))
+                || already_retired
+            {
+                resolved.insert(change.id.clone());
+                continue;
+            }
         }
+        rejected_rules.push(json!({"id":id, "error":"退役需要匹配的用户打标；替代规则须先生效"}));
     }
 
     let mut facts_indexed = 0;
-    let mut updated_sessions = HashSet::new();
     for group in args["session_facts"].as_array().into_iter().flatten() {
         let sid = string_field(group, "session_id");
         let Some(entry) = meta.sessions.iter_mut().find(|s| s.session_id == sid) else {
@@ -1085,34 +1177,45 @@ fn update_rules_and_index(store: &ProjectStore, args: &Value) -> Result<Value> {
                 if fact.text.is_empty() {
                     bail!("事实缺少 text");
                 }
-                let (path, block) = store
-                    .validate_source_ref(&fact.source_ref, true)
-                    .map_err(|e| anyhow!(e))?;
-                if path != entry.raw_rel_path.replace('\\', "/") {
-                    bail!("事实来源不属于该会话");
-                }
-                if let Some(date) = &fact.event_date {
+                let anchored_year = if let Some(date) = &fact.event_date {
                     let parsed = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")?;
                     if parsed.to_string() != *date {
                         bail!("event_date 必须为 YYYY-MM-DD");
                     }
+                    date.get(..4).filter(|year| entry.date.starts_with(year))
+                } else {
+                    None
+                };
+                let (source, _, quote) = verify_dream_source(
+                    store, &fact.source_ref, &fact.text, fact.quote.as_deref(), anchored_year,
+                )?;
+                if source.split_once('#').map(|(path, _)| path) != Some(entry.raw_rel_path.replace('\\', "/").as_str()) {
+                    bail!("事实来源不属于该会话");
                 }
-                fact.source_ref = format!("{path}#{block}");
+                fact.basis = source_ref_basis(&source).into();
+                fact.source_ref = source;
+                fact.quote = Some(quote);
                 Ok(fact)
             })();
             match fact {
                 Ok(fact) => {
                     accepted_for_session += 1;
+                    if fact.basis == "user_ratified" {
+                        composite_sources.insert(fact.source_ref.clone());
+                    }
                     if let Some(old) = entry.key_facts.iter_mut().find(|old| old.text == fact.text && old.source_ref == fact.source_ref) {
-                        if fact.event_date.is_some() && old.event_date != fact.event_date {
-                            old.event_date = fact.event_date;
+                        let mut fact = fact;
+                        if fact.event_date.is_none() {
+                            fact.event_date.clone_from(&old.event_date);
+                        }
+                        if *old != fact {
+                            *old = fact;
                             facts_indexed += 1;
                         }
                     } else {
                         entry.key_facts.push(fact);
                         facts_indexed += 1;
                     }
-                    updated_sessions.insert(sid.to_string());
                 }
                 Err(err) => rejected_facts.push(json!({"session_id":sid,"source_ref":item["source_ref"],"error":err.to_string()})),
             }
@@ -1140,20 +1243,33 @@ fn update_rules_and_index(store: &ProjectStore, args: &Value) -> Result<Value> {
         if let Some(session) = meta.sessions.iter_mut().find(|s| s.session_id == sid) {
             if !title.is_empty() {
                 session.title = title;
-                updated_sessions.insert(sid.to_string());
+            }
+        }
+    }
+    // A later arbitration may cite an assistant block omitted by an earlier prune.
+    // Use the raw view until pruning is regenerated with the newly protected source.
+    for (path, blocks) in composite_sources.iter().filter_map(|source| parse_source_ref_blocks(source)) {
+        if let Some(entry) = meta.sessions.iter_mut().find(|s| s.raw_rel_path.replace('\\', "/") == path) {
+            if let Some(pruned) = &entry.pruned_rel_path {
+                let retained = store.resolve_memory_file(pruned)
+                    .and_then(|file| read_and_parse_session(&file))
+                    .is_ok_and(|parsed| parsed.blocks.iter().any(|block| block.block_id == blocks[0]));
+                if !retained {
+                    entry.pruned_rel_path = None;
+                }
             }
         }
     }
     store.write_index_and_meta(&meta)?;
-    let mut updated_sessions: Vec<_> = updated_sessions.into_iter().collect();
-    updated_sessions.sort();
+    let mut resolved: Vec<_> = resolved.into_iter().collect();
+    resolved.sort();
     Ok(json!({
         "ok": true,
         "rules_count": meta.rules.len(),
         "rejected_rules": rejected_rules,
         "rejected_facts": rejected_facts,
         "facts_indexed": facts_indexed,
-        "updated_sessions": updated_sessions,
+        "resolved_pending_ids": resolved,
     }))
 }
 
@@ -1263,28 +1379,16 @@ fn build_tiny_agent_tools() -> Value {
             "type": "function",
             "function": {
                 "name": "update_rules_and_index",
-                "description": "更新总目录置顶的《长期规则》列表（仅保留当前生效规则，每条须带原文档出处 source_ref）以及会话简短标题",
+                "description": "逐条更新规则、事实与会话标题。每条事实和新增规则需要 source_ref 与原话 quote。",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "rules": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "id": { "type": "string" },
-                                    "text": { "type": "string" },
-                                    "source_ref": { "type": "string" }
-                                },
-                                "required": ["id", "text", "source_ref"]
-                            }
-                        },
-                        "allow_clear": { "type": "boolean" },
                         "upsert_rules": {
                             "type": "array",
                             "items": {"type":"object","properties":{
-                                "id":{"type":"string"}, "text":{"type":"string"}, "source_ref":{"type":"string"}
-                            }, "required":["id","text","source_ref"]}
+                                "id":{"type":"string"}, "text":{"type":"string"}, "source_ref":{"type":"string"},
+                                "quote":{"type":"string","maxLength":80}, "supersedes_rule_id":{"type":"string"}
+                            }, "required":["id","text","source_ref","quote"]}
                         },
                         "retire_rules": {
                             "type":"array",
@@ -1298,8 +1402,9 @@ fn build_tiny_agent_tools() -> Value {
                                 "session_id":{"type":"string"},
                                 "entities":{"type":"array","items":{"type":"string"}},
                                 "facts":{"type":"array","items":{"type":"object","properties":{
-                                    "text":{"type":"string"}, "source_ref":{"type":"string"}, "event_date":{"type":"string"}
-                                }, "required":["text","source_ref"]}}
+                                    "text":{"type":"string"}, "source_ref":{"type":"string"}, "event_date":{"type":"string"},
+                                    "quote":{"type":"string","maxLength":80}
+                                }, "required":["text","source_ref","quote"]}}
                             }, "required":["session_id","facts"]}
                         },
                         "session_titles": {

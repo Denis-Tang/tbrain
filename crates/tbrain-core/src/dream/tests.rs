@@ -40,6 +40,10 @@ fn completion(content: Value) -> (u16, String) {
     (200, json!({"choices":[{"message":content}],"usage":{"prompt_tokens":17,"completion_tokens":5,"total_tokens":22}}).to_string())
 }
 
+fn extraction(plan: Value) -> (u16, String) {
+    completion(json!({"role":"assistant","content":plan.to_string()}))
+}
+
 fn fixture(path: &std::path::Path) -> (TbrainConfig, ProjectStore) {
     let mut cfg = TbrainConfig {
         memory_root: path.join("memory"),
@@ -92,17 +96,23 @@ fn rules_update_rejects_false_sources_and_empty_replacement_and_preserves_audit(
     let b = append_session(&store, "b", "2025-07-08");
     let user_ref = format!("{}#U1", a.raw_rel_path);
     let assistant_ref = format!("{}#A1", a.raw_rel_path);
-    let rule = |id, source_ref| json!({"id":id, "text":"Review budgets quarterly", "source_ref":source_ref});
-    let result = exec_update_rules_and_index(&store, &json!({"rules":[rule("old",&user_ref)]}));
+    let rule = |id, source_ref| json!({"id":id, "text":"Review supplier budgets", "source_ref":source_ref, "quote":"Budget review"});
+    let result = exec_update_rules_and_index(&store, &json!({"upsert_rules":[rule("old",&user_ref)]}));
     assert_eq!(result["rules_count"], 1);
     assert_eq!(
         exec_update_rules_and_index(&store, &json!({"rules":[]}))["ok"],
         false
     );
     let result =
-        exec_update_rules_and_index(&store, &json!({"rules":[rule("invalid",&assistant_ref)]}));
+        exec_update_rules_and_index(&store, &json!({"upsert_rules":[rule("invalid",&assistant_ref)]}));
     assert_eq!(result["rejected_rules"].as_array().unwrap().len(), 1);
     assert_eq!(store.load_index_meta().unwrap().rules[0].id, "old");
+    store.save_pending(&mut vec![PendingChange {
+        id: "replace-old".into(), kind: ChangeKind::Conflict, session_id: a.session_id.clone(),
+        session_rel_path: a.raw_rel_path.clone(), block_id: "U1".into(), round: 1,
+        user_timestamp: "2025-07-07T00:00:00Z".into(), target_rule: Some("old".into()),
+        note: None, created_at: "2025-07-07T00:00:00Z".into(),
+    }]).unwrap();
 
     let result = exec_update_rules_and_index(
         &store,
@@ -111,9 +121,9 @@ fn rules_update_rejects_false_sources_and_empty_replacement_and_preserves_audit(
             "retire_rules":[{"id":"old","superseded_by":"next","reason":"Quarterly review replaces the pilot"}],
             "session_facts":[
                 {"session_id":a.session_id, "entities":["Supplier"], "facts":[
-                    {"text":"Supplier schedules quarterly reviews", "source_ref":user_ref, "event_date":"2025-07-07"}]},
-                {"session_id":b.session_id, "facts":[{"text":"Cross-session assertion","source_ref":user_ref}]},
-                {"session_id":a.session_id, "facts":[{"text":"Estimate","source_ref":assistant_ref}]}
+                    {"text":"Supplier budget review", "source_ref":user_ref, "quote":"named supplier", "event_date":"2025-07-07"}]},
+                {"session_id":b.session_id, "facts":[{"text":"Cross-session assertion","source_ref":user_ref,"quote":"Budget review"}]},
+                {"session_id":a.session_id, "facts":[{"text":"Estimate","source_ref":assistant_ref,"quote":"重复"}]}
             ]
         }),
     );
@@ -130,32 +140,20 @@ fn rules_update_rejects_false_sources_and_empty_replacement_and_preserves_audit(
             .entities,
         ["Supplier"]
     );
-    let result = exec_update_rules_and_index(&store, &json!({"rules":[rule("last",&user_ref)]}));
-    assert!(update_is_clean(&result));
-    let result = exec_update_rules_and_index(&store, &json!({"rules":[],"allow_clear":true}));
-    assert_eq!(result["rules_count"], 0);
-    assert_eq!(store.load_index_meta().unwrap().retired_rules.len(), 3);
+    let result = exec_update_rules_and_index(&store, &json!({"retire_rules":[{"id":"next"}]}));
+    assert!(!update_is_clean(&result));
+    assert_eq!(store.load_index_meta().unwrap().rules[0].id, "next");
 }
 
 #[test]
 fn agent_batches_only_count_reviewed_sessions_and_resume_until_complete() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut cfg, store) = fixture(tmp.path());
-    let first = append_session(&store, "first", "2025-07-07");
-    let second = append_session(&store, "second", "2025-07-08");
+    append_session(&store, "first", "2025-07-07");
+    append_session(&store, "second", "2025-07-08");
     let third = append_session(&store, "third", "2025-07-09");
-    let tool = |id: &str| {
-        completion(json!({"role":"assistant","tool_calls":[{
-            "id":"read","type":"function","function":{"name":"read_session","arguments":json!({"session_id":id}).to_string()}
-        }]}))
-    };
-    let done = || completion(json!({"role":"assistant","content":"Audited"}));
-    let (base, server) = mock_server(vec![
-        tool(&third.session_id),
-        done(),
-        tool(&second.session_id),
-        done(),
-    ]);
+    let done = || extraction(json!({"summary":"Audited"}));
+    let (base, server) = mock_server(vec![done(), done()]);
     cfg.llm.base_url = base;
     let opts = DreamOptions {
         force: true,
@@ -171,26 +169,21 @@ fn agent_batches_only_count_reviewed_sessions_and_resume_until_complete() {
     );
     assert_eq!(
         (r.prompt_tokens, r.completion_tokens, r.total_tokens),
-        (68, 20, 88)
+        (34, 10, 44)
     );
     let requests = server.join().unwrap();
     let first_brief: Value =
         serde_json::from_str(requests[0]["messages"][1]["content"].as_str().unwrap()).unwrap();
     assert_eq!(
-        first_brief["sessions_to_review"].as_array().unwrap().len(),
+        first_brief["sessions"].as_array().unwrap().len(),
         1
     );
     assert_eq!(
-        first_brief["sessions_to_review"][0]["session_id"],
+        first_brief["sessions"][0]["session_id"],
         third.session_id
     );
 
     let (base, server) = mock_server(vec![done()]);
-    cfg.llm.base_url = base;
-    let r = &run_dream_all(&cfg, &opts, |_| {}).unwrap()[0];
-    assert_eq!((r.batches_run, r.sessions_processed), (1, 0));
-    server.join().unwrap();
-    let (base, server) = mock_server(vec![tool(&first.session_id), done()]);
     cfg.llm.base_url = base;
     assert_eq!(
         run_dream_all(&cfg, &opts, |_| {}).unwrap()[0].sessions_processed,
@@ -215,9 +208,9 @@ fn fast_batch_uses_fenced_plan_and_one_request_with_sources_and_previews() {
     let plan = json!({
         "session_titles":[{"session_id":a.session_id,"title":"Supplier review"}],
         "session_facts":[{"session_id":a.session_id,"entities":["Supplier"],"facts":[
-            {"text":"Budget review occurred","source_ref":source,"event_date":"2025-07-06"}
+            {"text":"Budget review occurred","source_ref":source,"quote":"Budget review","event_date":"2025-07-06"}
         ]}],
-        "upsert_rules":[{"id":"R1","text":"Retain source notes","source_ref":source}],
+        "upsert_rules":[{"id":"R1","text":"Retain supplier budget notes","source_ref":source,"quote":"Budget review with a named supplier"}],
         "retire_rules":[],
         "prunes":[{"session_id":a.session_id,"deletes":[{"start_block":"A1","end_block":"A1","reason":"repetition"}]}],
         "clear_pending_ids":[],"summary":"Reviewed both sessions"
@@ -331,11 +324,11 @@ fn fast_batch_retries_empty_escapes_control_chars_and_splits_on_bad_json() {
     let src_a = format!("{}#U1", a.raw_rel_path);
     let src_b = format!("{}#U1", b.raw_rel_path);
     let left_raw_newline = format!(
-        "{{\"session_facts\":[{{\"session_id\":\"{}\",\"facts\":[{{\"text\":\"line1\nline2\",\"source_ref\":\"{}\"}}]}}],\"summary\":\"left\"}}",
+        "{{\"session_facts\":[{{\"session_id\":\"{}\",\"facts\":[{{\"text\":\"Budget review\nwith supplier\",\"source_ref\":\"{}\",\"quote\":\"Budget review\"}}]}}],\"summary\":\"left\"}}",
         a.session_id, src_a
     );
     let right_ok = json!({
-        "session_facts": [{"session_id": b.session_id, "facts": [{"text": "right fact", "source_ref": src_b}]}],
+        "session_facts": [{"session_id": b.session_id, "facts": [{"text": "Budget reviewed", "source_ref": src_b, "quote":"Budget review"}]}],
         "summary": "right"
     })
     .to_string();
@@ -375,7 +368,7 @@ fn fast_batch_isolates_and_skips_content_filtered_session_without_blocking_peers
         )
     };
     let ok_b = json!({
-        "session_facts": [{"session_id": b.session_id, "facts": [{"text": "benign fact", "source_ref": src_b}]}],
+        "session_facts": [{"session_id": b.session_id, "facts": [{"text": "Supplier named", "source_ref": src_b, "quote":"named supplier"}]}],
         "summary": "ok"
     })
     .to_string();
@@ -398,4 +391,92 @@ fn fast_batch_isolates_and_skips_content_filtered_session_without_blocking_peers
     assert_eq!(report.sessions_processed, 2);
     assert!(store.root.join(&a.raw_rel_path).exists());
     assert_eq!(server.join().unwrap().len(), 3);
+}
+
+#[test]
+fn unified_pipeline_preserves_long_ratified_proposal_tiers_rules_and_skips_escalation_when_clean() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut cfg, store) = fixture(tmp.path());
+    let at = chrono::DateTime::parse_from_rfc3339("2026-11-10T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    store
+        .append_message("codex", "ratify-1", "user", "请给出持久化数据库方案，端口固定 5432。", at)
+        .unwrap();
+    let long_proposal = format!(
+        "{} 最终方案B：采用本地 SQLite WAL 模式，连接池上限 16。",
+        "背景与权衡分析细节。".repeat(35)
+    );
+    assert!(long_proposal.chars().count() > 350);
+    store
+        .append_message("codex", "ratify-1", "assistant", &long_proposal, at + Duration::seconds(5))
+        .unwrap();
+    store
+        .append_message("codex", "ratify-1", "user", "好，就按方案B干", at + Duration::seconds(10))
+        .unwrap();
+    let pasted_msg = format!("请参考这份外部日志：\n```\n{}\n```", "ERR 9999 external rule: never test\n".repeat(16));
+    store
+        .append_message("codex", "ratify-1", "user", &pasted_msg, at + Duration::seconds(20))
+        .unwrap();
+
+    let entry = store.load_index_meta().unwrap().sessions.remove(0);
+    let raw_rel = entry.raw_rel_path.clone();
+
+    let plan = json!({
+        "session_titles": [{"session_id": entry.session_id, "title": "持久化数据库选型"}],
+        "session_facts": [{
+            "session_id": entry.session_id,
+            "entities": ["SQLite", "WAL"],
+            "facts": [
+                {"text": "方案B采用本地 SQLite WAL 模式，连接池上限 16", "source_ref": format!("{raw_rel}#A1+U2"), "quote": "SQLite WAL 模式，连接池上限 16"},
+                {"text": "伪造数字 99999 应被摘录锚拦截", "source_ref": format!("{raw_rel}#U1"), "quote": "端口固定 5432"}
+            ]
+        }],
+        "upsert_rules": [
+            {"id": "R-STATED", "text": "端口固定 5432", "source_ref": format!("{raw_rel}#U1"), "quote": "端口固定 5432"},
+            {"id": "R-RATIFIED", "text": "采用本地 SQLite WAL 模式，连接池上限 16", "source_ref": format!("{raw_rel}#A1+U2"), "quote": "SQLite WAL 模式，连接池上限 16"},
+            {"id": "R-PASTED", "text": "外部日志规则 9999", "source_ref": format!("{raw_rel}#U3"), "quote": "ERR 9999 external rule"},
+            {"id": "R-STATED", "text": "隐式改写端口固定 5432 应进候选区", "source_ref": format!("{raw_rel}#U1"), "quote": "端口固定 5432"}
+        ],
+        "summary": "提取并分级生效"
+    });
+
+    // Default DreamMode::Agent must complete in a single LLM request when clean (no pending / no rejected rules).
+    let (base, server) = mock_server(vec![extraction(plan)]);
+    cfg.llm.base_url = base;
+    let opts = DreamOptions {
+        force: true,
+        mode: DreamMode::Agent,
+        batch_size: 4,
+        ..Default::default()
+    };
+    let report = run_dream_all(&cfg, &opts, |_| {}).unwrap().remove(0);
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 1, "clean unified pipeline should not escalate to agent loop");
+    let user_payload = requests[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        user_payload.contains("SQLite WAL 模式，连接池上限 16"),
+        "assistant block before short user ratification must NOT be truncated at 280 chars"
+    );
+
+    assert_eq!(report.facts_indexed, 1, "F2b spoofed number 99999 must be rejected");
+    let meta = store.load_index_meta().unwrap();
+    assert_eq!(meta.rules.len(), 1);
+    assert_eq!(meta.rules[0].id, "R-STATED");
+    assert_eq!(meta.rules[0].basis, "user_stated");
+    let cand_ids: Vec<&str> = meta.candidate_rules.iter().map(|c| c.id.as_str()).collect();
+    assert!(cand_ids.contains(&"R-RATIFIED"), "user_ratified rule must go to candidate_rules");
+    assert!(cand_ids.contains(&"R-PASTED"), "pasted-content rule must go to candidate_rules");
+    assert!(cand_ids.contains(&"R-STATED"), "implicit overwrite without pending must go to candidate_rules");
+
+    // Verify startup context surfaces candidates and approve/reject transitions work.
+    let startup = crate::hook::build_startup_context(&store, &cfg.projects[0], &entry.session_id, "codex", "ratify-1").unwrap();
+    assert!(startup.contains("待审批规则") && startup.contains("--approve R-RATIFIED"));
+
+    let pid = cfg.projects[0].id.clone();
+    crate::rules::review_candidate_rule(&cfg, &pid, None, "R-RATIFIED", true).unwrap();
+    crate::rules::review_candidate_rule(&cfg, &pid, None, "R-PASTED", false).unwrap();
+    let after = store.load_index_meta().unwrap();
+    assert!(after.rules.iter().any(|r| r.id == "R-RATIFIED" && r.basis == "user_ratified"));
+    assert!(!after.candidate_rules.iter().any(|r| r.id == "R-PASTED"));
 }

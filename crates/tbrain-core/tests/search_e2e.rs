@@ -21,15 +21,20 @@ fn legacy_index_fields_default_and_manual_dream_mark_updates_only_metadata() {
     let current = store.load_index_meta().unwrap();
     let entry = &current.sessions[0];
     let legacy: IndexMeta = serde_json::from_value(serde_json::json!({
-        "rules": [],
+        "rules": [{"id":"R1","text":"Existing rule","source_ref":"legacy","updated_at":"2024-02-29"}],
         "sessions": [{
             "session_id":entry.session_id, "date":entry.date, "title":entry.title,
-            "raw_rel_path":entry.raw_rel_path, "host":entry.host
+            "raw_rel_path":entry.raw_rel_path, "host":entry.host,
+            "key_facts":[{"text":"Existing fact","source_ref":"legacy"}]
         }]
     }))
     .unwrap();
     assert!(legacy.retired_rules.is_empty());
-    assert!(legacy.sessions[0].key_facts.is_empty());
+    assert!(legacy.candidate_rules.is_empty());
+    assert_eq!(legacy.rules[0].basis, "user_stated");
+    assert_eq!(legacy.rules[0].quote, None);
+    assert_eq!(legacy.sessions[0].key_facts[0].basis, "user_stated");
+    assert_eq!(legacy.sessions[0].key_facts[0].quote, None);
     assert!(legacy.sessions[0].event_at.is_none());
     store.write_index_and_meta(&legacy).unwrap();
     let listed = list_sessions(
@@ -285,6 +290,8 @@ fn search_combines_lexical_normalization_bm25_roles_and_fact_evidence() {
         text: "Reading group meets in Oslo".into(),
         source_ref: reference.clone(),
         event_date: Some("2024-07-03".into()),
+        basis: "user_stated".into(),
+        quote: None,
     });
     entry.entities.push("North Wing".into());
     meta.rules.push(LongTermRule {
@@ -292,6 +299,8 @@ fn search_combines_lexical_normalization_bm25_roles_and_fact_evidence() {
         text: "Catalogue library sessions".into(),
         source_ref: reference,
         updated_at: at.to_rfc3339(),
+        basis: "user_stated".into(),
+        quote: None,
     });
     store.write_index_and_meta(&meta).unwrap();
     store
@@ -384,6 +393,8 @@ fn search_combines_lexical_normalization_bm25_roles_and_fact_evidence() {
         text: "Oslo archive backup".into(),
         source_ref: format!("{other_path}#U1"),
         event_date: None,
+        basis: "user_stated".into(),
+        quote: None,
     });
     store.write_index_and_meta(&meta2).unwrap();
     let limited = search_memory(
@@ -676,4 +687,62 @@ fn v23_anchor_first_read_context_windows_partial_fallback_and_latest_update() {
         "multi-turn primary window should include adjacent context before secondary windows consume budget, got: {}",
         multi_turn_hit.windows[0].excerpt
     );
+}
+
+#[test]
+fn p0_search_renders_ratified_assistant_proposal_beyond_220_chars() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ProjectStore::new(tmp.path(), "rat", "Ratified");
+    store.ensure_initialized().unwrap();
+    let at = chrono::DateTime::parse_from_rfc3339("2026-11-12T09:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    store
+        .append_message("codex", "s1", "user", "设计队列方案", at)
+        .unwrap();
+    let proposal = format!(
+        "{} TAIL_MARKER_QUORUM_42_COMMITTED",
+        "前置分析与备选对比说明。".repeat(32)
+    );
+    assert!(proposal.chars().count() > 350);
+    store
+        .append_message("codex", "s1", "assistant", &proposal, at + chrono::Duration::seconds(5))
+        .unwrap();
+    store
+        .append_message("codex", "s1", "user", "好，确认采用 quorum_decision_tag", at + chrono::Duration::seconds(10))
+        .unwrap();
+
+    let mut meta = store.load_index_meta().unwrap();
+    let expected_sid = meta.sessions[0].session_id.clone();
+    let path = meta.sessions[0].raw_rel_path.replace('\\', "/");
+    meta.sessions[0].key_facts.push(SessionFact {
+        text: "采用队列方案 TAIL_MARKER_QUORUM_42_COMMITTED".into(),
+        source_ref: format!("{path}#A1+U2"),
+        event_date: None,
+        basis: "user_ratified".into(),
+        quote: Some("TAIL_MARKER_QUORUM_42_COMMITTED".into()),
+    });
+    store.write_index_and_meta(&meta).unwrap();
+
+    let res = search_memory(
+        &store,
+        &SearchRequest {
+            query: "quorum_decision_tag".into(),
+            limit: 5,
+            snippet_chars: 1200,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res.hits.len(), 1);
+    let excerpt = &res.hits[0].windows[0].excerpt;
+    assert!(
+        excerpt.contains("TAIL_MARKER_QUORUM_42_COMMITTED"),
+        "ratified predecessor #A1 must expand beyond 220-char neighbor cap, got: {excerpt}"
+    );
+    assert!(
+        res.matched_facts.iter().any(|f| f.basis == "user_ratified" && f.source_ref.ends_with("#A1+U2")),
+        "linked composite fact must surface with user_ratified basis"
+    );
+    assert_eq!(res.hits[0].session_id, expected_sid);
 }

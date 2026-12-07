@@ -47,6 +47,25 @@ pub struct LongTermRule {
     pub text: String,
     pub source_ref: String,
     pub updated_at: String,
+    #[serde(default = "default_source_basis")]
+    pub basis: String,
+    #[serde(default)]
+    pub quote: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CandidateRule {
+    pub id: String,
+    pub text: String,
+    pub source_ref: String,
+    #[serde(default = "default_source_basis")]
+    pub basis: String,
+    #[serde(default)]
+    pub quote: Option<String>,
+    pub reason: String,
+    #[serde(default)]
+    pub supersedes_rule_id: Option<String>,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +86,10 @@ pub struct SessionFact {
     pub source_ref: String,
     #[serde(default)]
     pub event_date: Option<String>,
+    #[serde(default = "default_source_basis")]
+    pub basis: String,
+    #[serde(default)]
+    pub quote: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -495,28 +518,41 @@ impl ProjectStore {
         source_ref: &str,
         require_user_block: bool,
     ) -> std::result::Result<(String, String), String> {
-        let normalized = source_ref.trim().replace('\\', "/");
-        let (path, id) = normalized.split_once('#').ok_or("来源缺少 #block_id")?;
-        if !path.starts_with("sessions/")
-            || !path.ends_with(".md")
-            || path.contains("..")
-            || !is_block_id(id)
-        {
-            return Err(format!("无效的会话来源: {source_ref}"));
-        }
+        let (path, blocks) = self.validated_source_blocks(source_ref, require_user_block)?;
+        let ids: Vec<_> = blocks.iter().map(|block| block.block_id.as_str()).collect();
+        Ok((path, ids.join("+")))
+    }
+
+    pub(crate) fn validated_source_blocks(
+        &self,
+        source_ref: &str,
+        require_user_block: bool,
+    ) -> std::result::Result<(String, Vec<MessageBlock>), String> {
+        let (path, ids) = parse_source_ref_blocks(source_ref)
+            .ok_or_else(|| format!("无效的会话来源: {source_ref}"))?;
         let absolute = self
-            .resolve_memory_file(path)
+            .resolve_memory_file(&path)
             .map_err(|err| err.to_string())?;
         let parsed = read_and_parse_session(&absolute).map_err(|err| err.to_string())?;
-        let block = parsed
-            .blocks
+        let positions = ids
             .iter()
-            .find(|block| block.block_id == id)
-            .ok_or_else(|| format!("来源块不存在: {source_ref}"))?;
-        if require_user_block && block.role != "user" {
-            return Err(format!("来源必须是用户块: {source_ref}"));
+            .map(|id| {
+                parsed.blocks.iter().position(|block| block.block_id == *id)
+                    .ok_or_else(|| format!("来源块不存在: {source_ref}"))
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        match positions.as_slice() {
+            [first, second] if parsed.blocks[*first].role == "assistant"
+                && parsed.blocks[*second].role == "user"
+                && first < second
+                && parsed.blocks[first + 1..*second].iter().all(|block| block.role != "user") => {}
+            [_, _] => return Err(format!("复合来源必须引用助手提议及其后的第一条用户消息: {source_ref}")),
+            [i] if require_user_block && parsed.blocks[*i].role != "user" => {
+                return Err(format!("来源必须是用户块: {source_ref}"));
+            }
+            _ => {}
         }
-        Ok((path.to_string(), id.to_string()))
+        Ok((path, positions.into_iter().map(|i| parsed.blocks[i].clone()).collect()))
     }
 
     pub(crate) fn resolve_memory_file(&self, relative: &str) -> Result<PathBuf> {
@@ -553,7 +589,7 @@ impl ProjectStore {
 
     pub fn protected_blocks_for_session(&self, session_id: &str) -> Result<BTreeSet<String>> {
         let mut protected = BTreeSet::new();
-        // 1. Referenced by any long-term rule in INDEX.md
+        // 1. Referenced by rules or indexed facts
         let meta = self.load_index_meta()?;
         let entry = meta.sessions.iter().find(|s| s.session_id == session_id);
         if let Some(entry) = entry {
@@ -563,6 +599,7 @@ impl ProjectStore {
                 .iter()
                 .map(|r| &r.source_ref)
                 .chain(meta.retired_rules.iter().map(|r| &r.source_ref))
+                .chain(meta.candidate_rules.iter().map(|r| &r.source_ref))
                 .chain(
                     meta.sessions
                         .iter()
@@ -570,11 +607,9 @@ impl ProjectStore {
                         .map(|f| &f.source_ref),
                 );
             for source in sources {
-                let normalized = source.trim().replace('\\', "/");
-                if let Some((path, id)) = normalized.split_once('#') {
-                    let id = id.split_whitespace().next().unwrap_or("");
-                    if path == raw_path && is_block_id(id) {
-                        protected.insert(id.to_string());
+                if let Some((path, blocks)) = parse_source_ref_blocks(source) {
+                    if path == raw_path {
+                        protected.extend(blocks);
                     }
                 }
             }
@@ -778,6 +813,32 @@ pub struct IndexMeta {
     pub sessions: Vec<SessionIndexEntry>,
     #[serde(default)]
     pub retired_rules: Vec<RetiredRule>,
+    #[serde(default)]
+    pub candidate_rules: Vec<CandidateRule>,
+}
+
+impl IndexMeta {
+    pub(crate) fn retire_rule(
+        &mut self,
+        id: &str,
+        superseded_by: Option<String>,
+        reason: Option<String>,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let Some(index) = self.rules.iter().position(|rule| rule.id == id) else {
+            return false;
+        };
+        let rule = self.rules.remove(index);
+        self.retired_rules.push(RetiredRule {
+            id: rule.id,
+            text: rule.text,
+            source_ref: rule.source_ref,
+            retired_at: now.to_rfc3339(),
+            superseded_by,
+            reason,
+        });
+        true
+    }
 }
 
 pub fn sort_pending_newest_first(items: &mut [PendingChange]) {
@@ -1046,6 +1107,117 @@ fn is_block_id(id: &str) -> bool {
     }
 }
 
+pub fn parse_source_ref_blocks(source_ref: &str) -> Option<(String, Vec<String>)> {
+    let normalized = source_ref.trim().replace('\\', "/");
+    let (path, fragment) = normalized.split_once('#')?;
+    if !path.starts_with("sessions/") || !path.ends_with(".md") || !is_safe_relative_path(path) {
+        return None;
+    }
+    let ids: Vec<_> = fragment.split('+').collect();
+    let valid = match ids.as_slice() {
+        [id] => is_block_id(id),
+        [assistant, user] => {
+            assistant.starts_with('A') && user.starts_with('U')
+                && is_block_id(assistant) && is_block_id(user)
+        }
+        _ => false,
+    };
+    valid.then(|| (path.to_string(), ids.into_iter().map(str::to_string).collect()))
+}
+
+fn default_source_basis() -> String {
+    "user_stated".into()
+}
+
+pub fn source_ref_basis(source_ref: &str) -> &'static str {
+    match parse_source_ref_blocks(source_ref) {
+        Some((_, ids)) if ids.len() == 2 => "user_ratified",
+        Some((_, ids)) if ids[0].starts_with('U') => "user_stated",
+        Some(_) => "assistant_only",
+        None => "",
+    }
+}
+
+pub(crate) fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn numeric_tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '%' | 'µ' | 'μ' | '°'))
+        .map(|part| part.trim_end_matches('.'))
+        .filter(|part| {
+            let number = part.strip_prefix(['v', 'V']).unwrap_or(part);
+            number.strip_prefix('.').unwrap_or(number).as_bytes().first().is_some_and(u8::is_ascii_digit)
+                && (number.len() > 1 || part.len() > number.len())
+        })
+}
+
+pub fn verify_extractive_anchor(
+    source_text: &str,
+    claim_text: &str,
+    quote: Option<&str>,
+) -> std::result::Result<(), String> {
+    verify_extractive_anchor_with_year(source_text, claim_text, quote, None)
+}
+
+pub(crate) fn verify_extractive_anchor_with_year(
+    source_text: &str,
+    claim_text: &str,
+    quote: Option<&str>,
+    anchored_year: Option<&str>,
+) -> std::result::Result<(), String> {
+    let quote = collapse_whitespace(quote.unwrap_or_default());
+    if quote.is_empty() || quote.chars().count() > 120 {
+        return Err("quote 必须包含 1–120 个字符".into());
+    }
+    if !collapse_whitespace(source_text).to_ascii_lowercase().contains(&quote.to_ascii_lowercase()) {
+        return Err("quote 必须逐字出现在来源块中".into());
+    }
+    let numbers: BTreeSet<_> = numeric_tokens(source_text).map(str::to_ascii_lowercase).collect();
+    for token in numeric_tokens(claim_text) {
+        if Some(token) != anchored_year && !numbers.contains(&token.to_ascii_lowercase()) {
+            return Err(format!("来源块缺少数字: {token}"));
+        }
+    }
+    Ok(())
+}
+
+pub fn is_pasted_content(text: &str) -> bool {
+    let mut fence = None;
+    let mut fenced_chars = 0;
+    let mut log_lines = 0;
+    let mut has_external_marker = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(marker) = fence {
+            if trimmed.starts_with(marker) {
+                fence = None;
+            } else {
+                fenced_chars += line.chars().count() + 1;
+            }
+        } else if let Some(marker) = ["```", "~~~"].into_iter().find(|m| trimmed.starts_with(m)) {
+            fence = Some(marker);
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let timestamped = parse_log_timestamp(trimmed);
+        if timestamped || ["at ", "file \"", "traceback ", "caused by:", "error ", "error:",
+            "warn ", "warn:", "info ", "debug ", "trace ", "exception ", "[error]",
+            "[warn]", "[info]", "[debug]", "[trace]"]
+            .iter().any(|prefix| lower.starts_with(prefix))
+        {
+            log_lines += 1;
+        }
+        has_external_marker |= trimmed.starts_with('>') || lower.contains("https://") || lower.contains("http://");
+    }
+    fenced_chars >= 400 || log_lines >= 6 || (has_external_marker && text.chars().count() >= 1200)
+}
+
+fn parse_log_timestamp(line: &str) -> bool {
+    let bytes = line.trim_start_matches('[').as_bytes();
+    matches!(bytes, [a, b, b':', c, d, ..] if [a, b, c, d].into_iter().all(u8::is_ascii_digit))
+        || matches!(bytes, [a, b, c, d, b'-', ..] if [a, b, c, d].into_iter().all(u8::is_ascii_digit))
+}
+
 pub(crate) fn is_safe_relative_path(path: &str) -> bool {
     !path.contains([':', '\\', '\0'])
         && path.split('/').all(|part| {
@@ -1143,6 +1315,93 @@ mod tests {
     use chrono::TimeZone;
 
     #[test]
+    fn ratified_source_requires_the_next_user_and_protects_every_block() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ProjectStore::new(tmp.path(), "demo", "Demo");
+        let at = Utc.with_ymd_and_hms(2026, 12, 6, 10, 0, 0).unwrap();
+        for turn in 1..=6 {
+            store.append_message("codex", "ratified", "user", &format!("User turn {turn}"), at).unwrap();
+            store.append_message("codex", "ratified", "assistant", &format!("Proposal {turn}"), at).unwrap();
+            if turn == 5 {
+                store.append_message("codex", "ratified", "assistant", "Additional context", at).unwrap();
+            }
+        }
+        let baseline = store.load_index_meta().unwrap();
+        let entry = &baseline.sessions[0];
+        let path = &entry.raw_rel_path;
+        let source_ref = format!("{path}#A5+U6");
+        assert_eq!(parse_source_ref_blocks(&source_ref), Some((path.clone(), vec!["A5".into(), "U6".into()])));
+        assert_eq!(source_ref_basis(&source_ref), "user_ratified");
+        assert_eq!(source_ref_basis(&format!("{path}#U6")), "user_stated");
+        assert_eq!(store.validate_source_ref(&source_ref, true).unwrap(), (path.clone(), "A5+U6".into()));
+        for fragment in ["A5", "A1+U5", "A5+U5", "A99+U6", "A5+U99", "U6+A5", "A5+U6+U5"] {
+            assert!(store.validate_source_ref(&format!("{path}#{fragment}"), true).is_err(), "{fragment}");
+        }
+        let fact = SessionFact {
+            text: "Proposal 5 accepted".into(), source_ref: source_ref.clone(), event_date: None,
+            basis: "user_ratified".into(), quote: Some("Proposal 5".into()),
+        };
+        let rule = LongTermRule {
+            id: "R1".into(), text: fact.text.clone(), source_ref: source_ref.clone(),
+            updated_at: at.date_naive().to_string(), basis: fact.basis.clone(), quote: fact.quote.clone(),
+        };
+        let raw = fs::read(store.root.join(path)).unwrap();
+        for kind in ["fact", "active", "retired", "candidate"] {
+            let mut meta = baseline.clone();
+            match kind {
+                "fact" => meta.sessions[0].key_facts.push(fact.clone()),
+                "active" => meta.rules.push(rule.clone()),
+                "retired" => {
+                    meta.rules.push(rule.clone());
+                    assert!(meta.retire_rule("R1", None, None, at));
+                }
+                "candidate" => meta.candidate_rules.push(CandidateRule {
+                    id: rule.id.clone(), text: rule.text.clone(), source_ref: source_ref.clone(),
+                    basis: fact.basis.clone(), quote: fact.quote.clone(), reason: "ratified".into(),
+                    supersedes_rule_id: None, created_at: at.to_rfc3339(),
+                }),
+                _ => unreachable!(),
+            }
+            store.write_index_and_meta(&meta).unwrap();
+            let pruned = store.apply_deterministic_prune(&entry.session_id, &[PruneRange {
+                start_block: "A5".into(), end_block: "U6".into(), continue_from: None, reason: None,
+            }]).unwrap();
+            assert_eq!(pruned.removed_blocks, 1, "{kind}");
+            assert_eq!(pruned.skipped_protected, ["A5", "U6"], "{kind}");
+            let visible = fs::read_to_string(store.root.join(pruned.pruned_rel_path)).unwrap();
+            assert!(visible.contains("Proposal 5"), "{kind}");
+            assert!(!visible.contains("Additional context"), "{kind}");
+        }
+        assert_eq!(fs::read(store.root.join(path)).unwrap(), raw);
+    }
+
+    #[test]
+    fn extractive_anchor_checks_whitespace_case_length_and_whole_numeric_tokens() {
+        let source = "Use\n  PORT 8080 and v2.3 with 3.14, .5, 24ms and 16000.";
+        assert!(verify_extractive_anchor(source, "Use port 8080 with v2.3, 3.14, .5, 24ms and 16000", Some("use  port 8080")).is_ok());
+        for claim in ["port 808", "port 80", "port 8090", "v2.4", "3.15", ".6", "24s", "1600"] {
+            assert!(verify_extractive_anchor(source, claim, Some("PORT 8080")).is_err(), "{claim}");
+        }
+        for quote in [None, Some("   "), Some("Port 8090"), Some("Use PORT 8080 with")] {
+            assert!(verify_extractive_anchor(source, "port 8080", quote).is_err(), "{quote:?}");
+        }
+        let long = "中".repeat(121);
+        assert!(verify_extractive_anchor(&long, "", Some(&long)).is_err());
+        assert!(verify_extractive_anchor(&long, "", Some(&"中".repeat(120))).is_ok());
+    }
+
+    #[test]
+    fn pasted_material_uses_code_log_and_long_external_text_thresholds() {
+        assert!(is_pasted_content(&format!("Example\n```rust\n{}\n```", "字".repeat(400))));
+        assert!(is_pasted_content(&"    at example::frame\n".repeat(6)));
+        assert!(is_pasted_content(&format!("https://example.org\n{}", "payload".repeat(200))));
+        assert!(is_pasted_content(&format!("> {}", "quoted text ".repeat(110))));
+        assert!(!is_pasted_content("Use this short snippet:\n```\nprintln!(\"ok\");\n```"));
+        assert!(!is_pasted_content(&"ordinary prose ".repeat(100)));
+        assert!(!is_pasted_content(&"ERROR short example\n".repeat(5)));
+    }
+
+    #[test]
     fn deterministic_prune_protects_referenced_blocks_and_keeps_raw_intact() {
         let tmp = tempfile::tempdir().unwrap();
         let store = ProjectStore::new(tmp.path(), "demo", "Demo");
@@ -1176,6 +1435,8 @@ mod tests {
             text: "最终定稿规则".into(),
             source_ref: format!("{}#U3", rec.session_rel_path),
             updated_at: t3.to_rfc3339(),
+            basis: "user_stated".into(),
+            quote: None,
         });
         store.write_index_and_meta(&meta).unwrap();
 

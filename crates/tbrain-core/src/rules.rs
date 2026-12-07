@@ -1,8 +1,9 @@
 use crate::config::{atomic_write, TbrainConfig};
 use crate::contract::{inspect_git_state, load_contract, path_matches_any, FeatureSpec, GitSnapshot};
-use crate::storage::{PendingChange, ProjectStore};
+use crate::storage::{CandidateRule, LongTermRule, PendingChange, ProjectStore};
 use crate::verify::{load_latest_verify, load_ratchet, resolve_project_and_repo, RatchetState};
-use anyhow::Result;
+use anyhow::{anyhow, Result};
+use chrono::{Local, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -46,6 +47,8 @@ pub struct EffectiveRulesReport {
     pub ratchet: RatchetState,
     pub pending_overrides: Vec<PendingChange>,
     pub effective_rules: Vec<EffectiveRule>,
+    #[serde(default)]
+    pub candidate_rules: Vec<CandidateRule>,
     pub features: Vec<FeatureSpec>,
     pub impacted_features: Vec<ImpactedFeatureView>,
     pub hardening_suggestions: Vec<HardeningSuggestion>,
@@ -180,12 +183,47 @@ pub fn resolve_effective_rules(
         ratchet,
         pending_overrides: pending,
         effective_rules,
+        candidate_rules: meta.candidate_rules,
         features,
         impacted_features,
         hardening_suggestions: suggestions,
         latest_verify_passed: latest_verify.as_ref().map(|v| v.passed),
         latest_verify_at: latest_verify.map(|v| v.timestamp),
     })
+}
+
+pub fn review_candidate_rule(
+    cfg: &TbrainConfig,
+    project_id: &str,
+    repo_override: Option<&Path>,
+    candidate_id: &str,
+    approve: bool,
+) -> Result<()> {
+    let (project, _) = resolve_project_and_repo(cfg, project_id, repo_override)?;
+    let store = ProjectStore::new(&cfg.memory_root, &project.id, &project.name);
+    let _guard = store.lock()?;
+    let mut meta = store.load_index_meta()?;
+    let index = meta.candidate_rules.iter().position(|rule| rule.id == candidate_id)
+        .ok_or_else(|| anyhow!("找不到候选规则: {candidate_id}"))?;
+    let candidate = meta.candidate_rules.remove(index);
+    if approve {
+        let now = Utc::now();
+        for id in candidate.supersedes_rule_id.as_deref().into_iter()
+            .filter(|id| *id != candidate.id)
+            .chain(std::iter::once(candidate.id.as_str()))
+        {
+            meta.retire_rule(id, Some(candidate.id.clone()), Some("候选规则已获批准".into()), now);
+        }
+        meta.rules.push(LongTermRule {
+            id: candidate.id,
+            text: candidate.text,
+            source_ref: candidate.source_ref,
+            updated_at: now.with_timezone(&Local).date_naive().to_string(),
+            basis: candidate.basis,
+            quote: candidate.quote,
+        });
+    }
+    store.write_index_and_meta(&meta)
 }
 
 pub fn render_rules_text(report: &EffectiveRulesReport) -> String {
@@ -217,6 +255,20 @@ pub fn render_rules_text(report: &EffectiveRulesReport) -> String {
             out.push_str(&format!(
                 "  - [{} | {}] {} {} (出处: {})\n",
                 r.level, r.enforcement, r.id, r.text, r.source_ref
+            ));
+        }
+    }
+
+    if !report.candidate_rules.is_empty() {
+        out.push_str("\n[待审批规则]\n");
+        for rule in &report.candidate_rules {
+            out.push_str(&format!(
+                "  - {} {} ({} | {}; 出处: {})\n",
+                rule.id, rule.text, rule.basis, rule.reason, rule.source_ref
+            ));
+            out.push_str(&format!(
+                "    tbrain rules --project \"{}\" --approve {} | tbrain rules --project \"{}\" --reject {}\n",
+                report.project_id, rule.id, report.project_id, rule.id
             ));
         }
     }

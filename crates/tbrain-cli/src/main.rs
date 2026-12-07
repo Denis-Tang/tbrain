@@ -9,7 +9,7 @@ use tbrain_core::dream::{run_dream_all, test_llm_connection, DreamMode, DreamOpt
 use tbrain_core::flag::{record_flag, FlagRequest};
 use tbrain_core::hook::handle_hook;
 use tbrain_core::hosts::{connect_host, disconnect_host, status_all, ALL_HOSTS};
-use tbrain_core::rules::{render_rules_text, resolve_effective_rules};
+use tbrain_core::rules::{render_rules_text, resolve_effective_rules, review_candidate_rule};
 use tbrain_core::scheduler::{query_windows_schedule, sync_windows_schedule};
 use tbrain_core::search::{
     list_facts, list_sessions, read_memory_batch, search_memory, FactsRequest, ListRequest,
@@ -201,6 +201,10 @@ enum Commands {
         cwd: Option<String>,
         #[arg(long)]
         json: bool,
+        #[arg(long, value_name = "ID", conflicts_with = "reject")]
+        approve: Option<String>,
+        #[arg(long, value_name = "ID")]
+        reject: Option<String>,
     },
     /// 运行确定性门禁、结构防长歪扫描与单向棘轮验货，生成验货证据单
     Verify {
@@ -599,7 +603,8 @@ fn run() -> Result<()> {
                     }
                 }
                 for fact in result.matched_facts {
-                    println!("[USER] {} ({})", fact.text, fact.source_ref);
+                    let quote = fact.quote.as_deref().map(|quote| format!(" | “{quote}”")).unwrap_or_default();
+                    println!("[{}] {} ({}{quote})", fact.basis, fact.text, fact.source_ref);
                 }
                 for rule in result.matched_rules {
                     println!("[长期规则] {} ({})", rule.text, rule.source_ref);
@@ -700,9 +705,12 @@ fn run() -> Result<()> {
                 }
             }
         }
-        Commands::Rules { project, cwd, json } => {
+        Commands::Rules { project, cwd, json, approve, reject } => {
             let cfg = load_config()?;
             let cwd_path = cwd.as_deref().map(std::path::Path::new);
+            if let Some(id) = approve.as_deref().or(reject.as_deref()) {
+                review_candidate_rule(&cfg, &project, cwd_path, id, approve.is_some())?;
+            }
             let report = resolve_effective_rules(&cfg, &project, cwd_path)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);

@@ -1,8 +1,8 @@
 use crate::config::{ProjectConfig, TbrainConfig};
 use crate::role::{detect_role, AgentRole};
-use crate::storage::{parse_flexible_timestamp, ProjectStore};
+use crate::storage::{collapse_whitespace, parse_flexible_timestamp, ProjectStore};
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
@@ -133,6 +133,28 @@ pub fn build_startup_context(
         }
     } else {
         lines.push("【已沉淀长期规则】暂无。".to_string());
+    }
+
+    let today = Local::now().date_naive().to_string();
+    let recent: Vec<_> = meta.rules.iter().filter(|rule| rule.updated_at == today).collect();
+    if !recent.is_empty() {
+        let ids = recent.iter().take(5).map(|r| r.id.as_str()).collect::<Vec<_>>().join(", ");
+        lines.push(format!("【今日生效规则（{} 条）】{ids}", recent.len()));
+        lines.push(format!(
+            "如需撤销，请先在会话中说明，再执行 `tbrain flag --project \"{}\" --host-key \"{host_key}\" --kind revoke --target-rule <ID>`。",
+            project.id
+        ));
+    }
+
+    if !meta.candidate_rules.is_empty() {
+        lines.push(format!("【待审批规则（{} 条）】", meta.candidate_rules.len()));
+        for rule in meta.candidate_rules.iter().take(5) {
+            let text: String = collapse_whitespace(&rule.text).chars().take(100).collect();
+            lines.push(format!(
+                "- {} {} ({})\n  `tbrain rules --project \"{}\" --approve {}` / `tbrain rules --project \"{}\" --reject {}`",
+                rule.id, text, rule.reason, project.id, rule.id, project.id, rule.id
+            ));
+        }
     }
 
     if !pending.is_empty() {

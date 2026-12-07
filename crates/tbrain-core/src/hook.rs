@@ -1,5 +1,6 @@
 use crate::config::{ProjectConfig, TbrainConfig};
 use crate::role::{detect_role, AgentRole};
+use crate::search::build_push_recall;
 use crate::storage::{collapse_whitespace, parse_flexible_timestamp, ProjectStore};
 use anyhow::Result;
 use chrono::{DateTime, Local, Utc};
@@ -49,22 +50,27 @@ pub fn handle_hook(cfg: &TbrainConfig, host: &str, event: &str, payload: &Value)
             if !prompt.is_empty() {
                 let _ = store.append_message(host, &host_session_id, "user", &prompt, now)?;
             }
-            // If this is the very first turn and host didn't fire session_start, also inject startup context once.
             let state = store.load_active_state()?;
             let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
-            if let Some(rec) = state.by_host_key.get(&host_key) {
-                if rec.last_round == 1 && event == "pre_invocation" {
-                    let context = build_startup_context(
-                        &store,
-                        project,
-                        &rec.session_id,
-                        host,
-                        &host_session_id,
-                    )?;
-                    return Ok(wrap_host_output(host, event, &context));
+            let Some(rec) = state.by_host_key.get(&host_key) else {
+                return Ok(json!({}));
+            };
+            let mut context = if rec.last_round == 1 && event == "pre_invocation" {
+                build_startup_context(&store, project, &rec.session_id, host, &host_session_id)?
+            } else {
+                String::new()
+            };
+            let already_pushed = rec.pushed_blocks.iter().cloned().collect();
+            if let Some((push_context, keys)) =
+                build_push_recall(&store, project, &rec.session_id, &prompt, &already_pushed)?
+            {
+                store.record_pushed_blocks(&host_key, &keys)?;
+                if !context.is_empty() {
+                    context.push_str("\n\n");
                 }
+                context.push_str(&push_context);
             }
-            Ok(json!({}))
+            Ok(wrap_host_output(host, event, &context))
         }
         "stop" | "session_end" => {
             // 1. Direct assistant reply from payload if provided

@@ -213,6 +213,49 @@ fn has_tbrain_in_json(path: &Path) -> bool {
     false
 }
 
+fn pi_extension_source(exe_str: &str) -> String {
+    let escaped = exe_str.replace('\\', "\\\\").replace('"', "\\\"");
+    format!(
+        r#"// Tbrain V2 minimal Pi extension (auto-generated; safe to remove cleanly)
+import {{ spawnSync }} from "node:child_process";
+
+const TBRAIN_EXE = "{escaped}";
+
+function callHook(event: string, payload: Record<string, unknown>): string {{
+  try {{
+    const res = spawnSync(TBRAIN_EXE, ["hook", "--host", "pi", "--event", event], {{
+      input: JSON.stringify(payload),
+      encoding: "utf8",
+      timeout: 8000,
+    }});
+    if (!res.stdout) return "";
+    const parsed = JSON.parse(res.stdout.trim());
+    return typeof parsed?.additionalContext === "string" ? parsed.additionalContext : "";
+  }} catch {{
+    return "";
+  }}
+}}
+
+export default function (pi: any) {{
+  pi.on("session_start", async (_ev: any, ctx: any) => {{
+    const sid = ctx?.sessionManager?.getSessionId?.() ?? "";
+    const note = callHook("session_start", {{ cwd: ctx?.cwd ?? process.cwd(), session_id: sid }});
+    if (note && ctx?.injectSystemMessage) ctx.injectSystemMessage(note);
+  }});
+  pi.on("user_prompt_submit", async (ev: any, ctx: any) => {{
+    const sid = ctx?.sessionManager?.getSessionId?.() ?? "";
+    const note = callHook("user_prompt", {{ cwd: ctx?.cwd ?? process.cwd(), session_id: sid, prompt: ev?.prompt ?? "" }});
+    if (note && ctx?.injectSystemMessage) ctx.injectSystemMessage(note);
+  }});
+  pi.on("turn_end", async (ev: any, ctx: any) => {{
+    const sid = ctx?.sessionManager?.getSessionId?.() ?? "";
+    callHook("stop", {{ cwd: ctx?.cwd ?? process.cwd(), session_id: sid, assistant_reply: ev?.text ?? "" }});
+  }});
+}}
+"#
+    )
+}
+
 pub fn connect_host(host: &str, exe_path: &Path) -> Result<HostActionResult> {
     let h = normalize_host_name(host)?;
     let exe_str = exe_path.display().to_string();
@@ -305,45 +348,7 @@ pub fn connect_host(host: &str, exe_path: &Path) -> Result<HostActionResult> {
             let ext_dir = home.join(".pi").join("agent").join("extensions");
             fs::create_dir_all(&ext_dir)?;
             let path = ext_dir.join("tbrain-v2.ts");
-            let escaped = exe_str.replace('\\', "\\\\").replace('"', "\\\"");
-            let code = format!(
-                r#"// Tbrain V2 minimal Pi extension (auto-generated; safe to remove cleanly)
-import {{ spawnSync }} from "node:child_process";
-
-const TBRAIN_EXE = "{escaped}";
-
-function callHook(event: string, payload: Record<string, unknown>): string {{
-  try {{
-    const res = spawnSync(TBRAIN_EXE, ["hook", "--host", "pi", "--event", event], {{
-      input: JSON.stringify(payload),
-      encoding: "utf8",
-      timeout: 8000,
-    }});
-    if (!res.stdout) return "";
-    const parsed = JSON.parse(res.stdout.trim());
-    return typeof parsed?.additionalContext === "string" ? parsed.additionalContext : "";
-  }} catch {{
-    return "";
-  }}
-}}
-
-export default function (pi: any) {{
-  pi.on("session_start", async (_ev: any, ctx: any) => {{
-    const sid = ctx?.sessionManager?.getSessionId?.() ?? "";
-    const note = callHook("session_start", {{ cwd: ctx?.cwd ?? process.cwd(), session_id: sid }});
-    if (note && ctx?.injectSystemMessage) ctx.injectSystemMessage(note);
-  }});
-  pi.on("user_prompt_submit", async (ev: any, ctx: any) => {{
-    const sid = ctx?.sessionManager?.getSessionId?.() ?? "";
-    callHook("user_prompt", {{ cwd: ctx?.cwd ?? process.cwd(), session_id: sid, prompt: ev?.prompt ?? "" }});
-  }});
-  pi.on("turn_end", async (ev: any, ctx: any) => {{
-    const sid = ctx?.sessionManager?.getSessionId?.() ?? "";
-    callHook("stop", {{ cwd: ctx?.cwd ?? process.cwd(), session_id: sid, assistant_reply: ev?.text ?? "" }});
-  }});
-}}
-"#
-            );
+            let code = pi_extension_source(&exe_str);
             atomic_write(&path, code.as_bytes())?;
             Ok(HostActionResult {
                 host: h.into(),
@@ -597,6 +602,15 @@ fn strip_tbrain_block_from_dsh_yaml(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pi_prompt_handler_injects_hook_context() {
+        let code = pi_extension_source("tbrain.exe");
+        let (_, prompt_handler) = code.split_once("pi.on(\"user_prompt_submit\",").unwrap();
+        let (prompt_handler, _) = prompt_handler.split_once("  });").unwrap();
+        assert!(prompt_handler.contains("const note = callHook(\"user_prompt\","));
+        assert!(prompt_handler.contains("if (note && ctx?.injectSystemMessage) ctx.injectSystemMessage(note);"));
+    }
 
     #[test]
     fn strip_tbrain_preserves_other_hooks() {

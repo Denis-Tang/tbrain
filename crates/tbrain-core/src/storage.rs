@@ -3,7 +3,7 @@ use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
@@ -120,6 +120,25 @@ impl SessionIndexEntry {
             .and_then(parse_flexible_timestamp)
             .or_else(|| parse_flexible_timestamp(&self.date))
     }
+
+    pub(crate) fn merge_entities(&mut self, incoming: impl IntoIterator<Item = String>) -> bool {
+        let old_len = self.entities.len();
+        let mut seen = HashSet::new();
+        self.entities
+            .retain(|entity| seen.insert(entity.to_lowercase()));
+        self.entities.truncate(64);
+        let mut changed = self.entities.len() != old_len;
+        for entity in incoming {
+            if self.entities.len() == 64 {
+                break;
+            }
+            if !entity.is_empty() && seen.insert(entity.to_lowercase()) {
+                self.entities.push(entity);
+                changed = true;
+            }
+        }
+        changed
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,6 +154,8 @@ pub struct ActiveSessionRecord {
     pub last_activity_at: String,
     #[serde(default)]
     pub transcript_cursor: usize,
+    #[serde(default)]
+    pub pushed_blocks: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -293,6 +314,22 @@ impl ProjectStore {
         atomic_write(&self.active_state_path(), json.as_bytes())
     }
 
+    /// Called under the project lock, alongside the hook's session update.
+    pub fn record_pushed_blocks(&self, host_key: &str, keys: &[String]) -> Result<()> {
+        let mut state = self.load_active_state()?;
+        let rec = state
+            .by_host_key
+            .get_mut(host_key)
+            .ok_or_else(|| anyhow!("找不到活动会话: {host_key}"))?;
+        for key in keys {
+            rec.pushed_blocks.retain(|old| old != key);
+            rec.pushed_blocks.push(key.clone());
+        }
+        let excess = rec.pushed_blocks.len().saturating_sub(64);
+        rec.pushed_blocks.drain(..excess);
+        self.save_active_state(&state)
+    }
+
     pub fn get_or_create_session(
         &self,
         host: &str,
@@ -362,6 +399,7 @@ impl ProjectStore {
             last_user_timestamp: None,
             last_activity_at: Utc::now().to_rfc3339(),
             transcript_cursor: 0,
+            pushed_blocks: Vec::new(),
         };
         state.by_host_key.insert(host_key.clone(), rec.clone());
         state.latest_host_key = Some(host_key);
@@ -448,6 +486,16 @@ impl ProjectStore {
         {
             let mut index_changed =
                 entry.dreamed_at.take().is_some() | entry.pruned_rel_path.take().is_some();
+            let scan = if content.len() > 16_000 && content.chars().nth(16_000).is_some() {
+                let end = content
+                    .char_indices()
+                    .nth(8_000)
+                    .map_or(content.len(), |(i, _)| i);
+                &content[..end]
+            } else {
+                content
+            };
+            index_changed |= entry.merge_entities(extract_engineering_entities(scan));
             if let Some(title) = new_title {
                 if is_default_session_title(&entry.title) {
                     entry.title = title;
@@ -1142,6 +1190,272 @@ pub(crate) fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+pub fn extract_engineering_entities(text: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    engineering_entity_occurrences(text)
+        .filter_map(|(_, entity)| seen.insert(entity.to_lowercase()).then_some(entity))
+        .take(24)
+        .collect()
+}
+
+/// Uncapped occurrences for finding the original evidence in historical blocks.
+pub(crate) fn engineering_entity_occurrences(
+    text: &str,
+) -> impl Iterator<Item = (usize, String)> + '_ {
+    let word_char =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\' | '~');
+    let mut chars = text.char_indices().peekable();
+    let mut words = std::iter::from_fn(move || {
+        let (start, first) = chars.find(|&(_, c)| word_char(c))?;
+        let mut end = start + first.len_utf8();
+        let tail = text[start..].as_bytes();
+        let explicit_path = text[start..].starts_with(['/', '\\'])
+            || text[start..].starts_with("./")
+            || text[start..].starts_with("../")
+            || text[start..].starts_with("~/")
+            || (first.is_ascii_alphabetic()
+                && tail.get(1) == Some(&b':')
+                && tail.get(2).is_some_and(|&b| matches!(b, b'/' | b'\\')));
+        if explicit_path {
+            let quote = text[..start]
+                .chars()
+                .next_back()
+                .filter(|&c| matches!(c, '"' | '\'' | '`'));
+            if let Some(path) = quote
+                .and_then(|q| text[start..].split_once(q).map(|(path, _)| path))
+                .filter(|path| !path.contains(['\r', '\n']) && engineering_file(path))
+            {
+                let end = start + path.len();
+                while chars.peek().is_some_and(|&(i, _)| i < end) {
+                    chars.next();
+                }
+                return Some((start, end, path));
+            }
+        }
+        while let Some(&(i, c)) = chars.peek() {
+            let prefix = &text[start..i];
+            let colon = c == ':'
+                && ((explicit_path && prefix.len() == 1 && first.is_ascii_alphabetic())
+                    || ((prefix.eq_ignore_ascii_case("http")
+                        || prefix.eq_ignore_ascii_case("https"))
+                        && text[i..].starts_with("://")));
+            let path_letter =
+                explicit_path && !c.is_ascii() && c.is_alphanumeric() && !engineering_file(prefix);
+            if !word_char(c) && !colon && !path_letter {
+                break;
+            }
+            end = i + c.len_utf8();
+            chars.next();
+        }
+        Some((start, end, text[start..end].trim_end_matches('.')))
+    })
+    .peekable();
+
+    std::iter::from_fn(move || {
+        while let Some((start, end, word)) = words.next() {
+            let lower = word.to_ascii_lowercase();
+            let next = words.peek().copied().filter(|&(next_start, _, _)| {
+                text[end..next_start]
+                    .chars()
+                    .all(|c| c.is_whitespace() || c == ':')
+                    && !text[end..next_start].contains('\n')
+            });
+            let candidate = if let Some((_, _, cmd)) = next.filter(|&(_, _, cmd)| {
+                matches!(
+                    lower.as_str(),
+                    "tbrain" | "cargo" | "git" | "npm" | "pytest"
+                ) && cmd.len() <= 64
+                    && cmd.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && cmd
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            }) {
+                Some((start, format!("{word} {cmd}")))
+            } else if let Some((pos, _, code)) = next.filter(|&(_, _, code)| {
+                matches!(lower.as_str(), "http" | "error" | "code")
+                    && code.len() == 3
+                    && code.bytes().all(|b| b.is_ascii_digit())
+            }) {
+                Some(if lower == "http" {
+                    (start, format!("{word} {code}"))
+                } else {
+                    (pos, code.to_string())
+                })
+            } else if let Some((_, url)) = word.split_once("://") {
+                let host = url.split('/').next().unwrap_or("");
+                engineering_hostname(host)
+                    .then(|| (start + word.len() - url.len(), host.to_string()))
+            } else if engineering_file(word) {
+                Some((start, word.replace('\\', "/")))
+            } else if engineering_hostname(word) || engineering_number(word) {
+                Some((start, word.to_string()))
+            } else {
+                let id = word.trim_start_matches('-');
+                engineering_identifier(id).then(|| (start + word.len() - id.len(), id.to_string()))
+            };
+            if let Some((pos, entity)) =
+                candidate.filter(|(_, entity)| !generic_engineering_entity(entity))
+            {
+                return Some((pos, entity));
+            }
+        }
+        None
+    })
+}
+
+fn engineering_file(word: &str) -> bool {
+    word.rsplit_once('.').is_some_and(|(name, ext)| {
+        !name.is_empty()
+            && ext.len() <= 4
+            && matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "rs" | "py"
+                    | "ts"
+                    | "tsx"
+                    | "js"
+                    | "mjs"
+                    | "jsx"
+                    | "json"
+                    | "toml"
+                    | "yml"
+                    | "yaml"
+                    | "md"
+                    | "sql"
+                    | "css"
+                    | "html"
+                    | "exe"
+                    | "ps1"
+                    | "sh"
+                    | "cmd"
+            )
+    })
+}
+
+fn engineering_hostname(word: &str) -> bool {
+    word.rsplit_once('.').is_some_and(|(_, tld)| {
+        (2..=24).contains(&tld.len())
+            && tld.bytes().all(|b| b.is_ascii_alphabetic())
+            && word.split('.').all(|label| {
+                !label.is_empty()
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+    })
+}
+
+fn engineering_number(word: &str) -> bool {
+    let digits = word.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return false;
+    }
+    let unit = &word[digits..];
+    if unit.is_empty() {
+        return (4..=5).contains(&digits)
+            && word
+                .parse::<u16>()
+                .is_ok_and(|n| n >= 1000 && !(1900..=2099).contains(&n));
+    }
+    let unit = if let Some(fraction) = unit.strip_prefix('.') {
+        let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return false;
+        }
+        &fraction[digits..]
+    } else {
+        unit
+    };
+    matches!(
+        unit.to_ascii_lowercase().as_str(),
+        "k" | "m"
+            | "g"
+            | "ns"
+            | "us"
+            | "ms"
+            | "s"
+            | "min"
+            | "h"
+            | "d"
+            | "b"
+            | "kb"
+            | "mb"
+            | "gb"
+            | "tb"
+            | "kib"
+            | "mib"
+            | "gib"
+            | "hz"
+            | "khz"
+            | "mhz"
+            | "ghz"
+            | "px"
+            | "fps"
+    )
+}
+
+fn engineering_identifier(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    if !(4..=64).contains(&bytes.len()) || !bytes.iter().any(u8::is_ascii_alphabetic) {
+        return false;
+    }
+    if bytes[0].eq_ignore_ascii_case(&b'E')
+        && (4..=7).contains(&bytes.len())
+        && bytes[1..].iter().all(u8::is_ascii_digit)
+    {
+        return true;
+    }
+    if word.contains(['_', '-']) {
+        return word
+            .split(['_', '-'])
+            .filter(|part| !part.is_empty())
+            .count()
+            >= 2
+            && bytes
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    }
+    bytes.iter().all(u8::is_ascii_alphanumeric)
+        && (bytes.windows(2).any(|w| {
+            (w[0].is_ascii_lowercase() || w[0].is_ascii_digit()) && w[1].is_ascii_uppercase()
+        }) || bytes.windows(3).any(|w| {
+            w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase() && w[2].is_ascii_lowercase()
+        }))
+}
+
+fn generic_engineering_entity(entity: &str) -> bool {
+    matches!(
+        entity.to_ascii_lowercase().as_str(),
+        "true"
+            | "false"
+            | "null"
+            | "none"
+            | "json"
+            | "utf-8"
+            | "localhost"
+            | "http"
+            | "https"
+            | "main.rs"
+            | "lib.rs"
+            | "readme.md"
+            | "skill.md"
+            | "cargo.toml"
+            | "package.json"
+            | "config.json"
+            | "settings.json"
+            | "hooks.json"
+            | "index.html"
+            | "app.js"
+            | "style.css"
+            | "git status"
+            | "git diff"
+            | "git log"
+            | "cargo test"
+            | "cargo build"
+    )
+}
+
 fn numeric_tokens(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '%' | 'µ' | 'μ' | '°'))
         .map(|part| part.trim_end_matches('.'))
@@ -1313,6 +1627,119 @@ fn parse_round_from_block_id(bid: &str) -> u32 {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn extracts_engineering_entities_in_first_seen_order() {
+        let text = r#"检查 D:\仓库集合\src\QueueStore.RS、D:/仓库集合/src/queuestore.rs、
+            src\retry_policy.toml、wire_queue WireQueue retry-window ERR_QUEUE_FULL E0609。
+            HTTP 429, error:502, code 418; tbrain read, cargo check, GIT switch, npm ci, pytest collect.
+            https://api.example.com/v2 mirror.example.net 8080 5432 16k 220ms 24h 1.5s.
+            WIRE_QUEUE true false NULL None JSON utf-8 localhost http https
+            main.rs lib.rs README.md Cargo.toml package.json config.json settings.json hooks.json
+            index.html app.js style.css git status git diff git log cargo test cargo build.
+            ordinary words 502 2026 2026-12-07."#;
+        assert_eq!(
+            extract_engineering_entities(text),
+            [
+                "D:/仓库集合/src/QueueStore.RS",
+                "src/retry_policy.toml",
+                "wire_queue",
+                "WireQueue",
+                "retry-window",
+                "ERR_QUEUE_FULL",
+                "E0609",
+                "HTTP 429",
+                "502",
+                "418",
+                "tbrain read",
+                "cargo check",
+                "GIT switch",
+                "npm ci",
+                "pytest collect",
+                "api.example.com",
+                "mirror.example.net",
+                "8080",
+                "5432",
+                "16k",
+                "220ms",
+                "24h",
+                "1.5s",
+            ],
+        );
+        let many = (0..30)
+            .map(|i| format!("probe_item_{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let entities = extract_engineering_entities(&many);
+        assert_eq!(entities.len(), 24);
+        assert_eq!(entities.last().map(String::as_str), Some("probe_item_23"));
+    }
+
+    #[test]
+    fn append_indexes_both_roles_preserves_dreaming_and_limits_entities() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ProjectStore::new(tmp.path(), "demo", "Demo");
+        let at = Utc.with_ymd_and_hms(2026, 12, 6, 10, 0, 0).unwrap();
+        store
+            .append_message("codex", "append", "user", "Use QueueStore", at)
+            .unwrap();
+        let mut meta = store.load_index_meta().unwrap();
+        meta.sessions[0].entities.push("Dream Entity".into());
+        store.write_index_and_meta(&meta).unwrap();
+        let large = format!(
+            "queueStore assistant_probe {} omitted_probe",
+            "测".repeat(16_000)
+        );
+        store
+            .append_message("codex", "append", "assistant", &large, at)
+            .unwrap();
+        let entry = store.load_index_meta().unwrap().sessions.remove(0);
+        assert_eq!(
+            entry.entities,
+            ["QueueStore", "Dream Entity", "assistant_probe"]
+        );
+        let raw = read_and_parse_session(&store.root.join(&entry.raw_rel_path)).unwrap();
+        assert_eq!(raw.blocks[1].content, large);
+        for batch in 0..4 {
+            let text = (0..24)
+                .map(|i| format!("probe_item_{batch}_{i}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            store
+                .append_message("codex", "append", "assistant", &text, at)
+                .unwrap();
+        }
+        let entities = store.load_index_meta().unwrap().sessions.remove(0).entities;
+        assert_eq!(entities.len(), 64);
+        assert_eq!(
+            &entities[..3],
+            &["QueueStore", "Dream Entity", "assistant_probe"]
+        );
+        assert_eq!(entities.last().map(String::as_str), Some("probe_item_2_12"));
+    }
+
+    #[test]
+    fn active_session_pushes_default_for_legacy_state_and_keep_recent_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ProjectStore::new(tmp.path(), "demo", "Demo");
+        let rec = store
+            .get_or_create_session("pi", "legacy", Utc::now())
+            .unwrap();
+        let mut legacy = serde_json::to_value(rec).unwrap();
+        legacy.as_object_mut().unwrap().remove("pushed_blocks");
+        let rec: ActiveSessionRecord = serde_json::from_value(legacy).unwrap();
+        assert!(rec.pushed_blocks.is_empty());
+        let keys: Vec<_> = (1..=65).map(|i| format!("prior#U{i}")).collect();
+        store.record_pushed_blocks("pi:legacy", &keys).unwrap();
+        store
+            .record_pushed_blocks("pi:legacy", &keys[1..2])
+            .unwrap();
+        let state = store.load_active_state().unwrap();
+        let pushed = &state.by_host_key["pi:legacy"].pushed_blocks;
+        assert_eq!(pushed.len(), 64);
+        assert_eq!(pushed[0], "prior#U3");
+        assert_eq!(pushed[63], "prior#U2");
+    }
 
     #[test]
     fn ratified_source_requires_the_next_user_and_protects_every_block() {

@@ -1221,17 +1221,15 @@ fn update_rules_and_index(store: &ProjectStore, args: &Value) -> Result<Value> {
             }
         }
         if accepted_for_session > 0 {
-            for entity in group["entities"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-            {
-                if !entity.is_empty() && !entry.entities.iter().any(|e| e == entity) {
-                    entry.entities.push(entity.into());
-                }
-            }
+            entry.merge_entities(
+                group["entities"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .map(str::to_string),
+            );
         }
     }
     for item in args["session_titles"].as_array().into_iter().flatten() {

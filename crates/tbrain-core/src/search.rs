@@ -76,6 +76,16 @@ impl Default for SearchRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChronologyEntry {
+    pub hit: usize,
+    pub window: usize,
+    pub session_id: String,
+    pub block_id: String,
+    pub date: String,
+    pub time_source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchResult {
     pub hits: Vec<SearchHit>,
     pub matched_facts: Vec<SessionFact>,
@@ -84,6 +94,18 @@ pub struct SearchResult {
     pub total_sessions_scanned: usize,
     pub total_matching_sessions: usize,
     pub truncated_hits: bool,
+    #[serde(default)]
+    pub truncated_windows: bool,
+    #[serde(default = "default_match_mode")]
+    pub match_mode: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partial_hits: Vec<SearchHit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chronology: Vec<ChronologyEntry>,
+}
+
+fn default_match_mode() -> String {
+    "exact".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,6 +129,8 @@ pub struct SearchWindow {
     pub timestamp: String,
     pub start_line: usize,
     pub end_line: usize,
+    #[serde(default)]
+    pub anchor_line: usize,
     pub score: f64,
     pub excerpt: String,
 }
@@ -474,45 +498,132 @@ pub fn read_memory(store: &ProjectStore, request: &ReadRequest) -> Result<ReadRe
     let lines: Vec<_> = rendered.split_inclusive('\n').collect();
     let limit = request.limit.clamp(1, 1000);
     let max_chars = request.max_chars.clamp(1, 60_000);
-    let start = block_line
-        .or(request.around_line)
-        .map_or(request.start, |line| line.saturating_sub(limit / 2))
-        .clamp(1, lines.len() + 1);
-    let mut content = String::new();
-    let mut remaining = max_chars;
-    let mut end = start - 1;
-    let mut next_start = None;
-    let mut next_start_char = None;
-    let mut reason = None;
-    for (index, line) in lines.iter().enumerate().skip(start - 1) {
-        let number = index + 1;
-        if number - start == limit {
-            next_start = Some(number);
-            reason = Some("line_limit".into());
-            break;
-        }
-        let offset = if number == start {
-            request.start_char
+    let anchor = block_line.or(request.around_line);
+
+    let (start, end, content, next_start, next_start_char, reason) = if let Some(anchor_line) =
+        anchor.filter(|_| request.start_char == 0 && !lines.is_empty())
+    {
+        // Anchor-first allocation: guarantee the requested block/line fits before expanding context.
+        let a = anchor_line.clamp(1, lines.len());
+        let a_idx = a - 1;
+        let line_chars: Vec<usize> = lines.iter().map(|l| l.chars().count()).collect();
+        let mut lo = a_idx;
+        let mut hi = a_idx;
+        let mut used_chars = line_chars[a_idx];
+        let mut anchor_truncated = false;
+
+        if used_chars > max_chars {
+            anchor_truncated = true;
         } else {
-            0
-        };
-        let mut chars = line.char_indices();
-        let begin = chars.nth(offset).map_or(line.len(), |(byte, _)| byte);
-        let slice = &line[begin..];
-        if let Some((byte, _)) = slice.char_indices().nth(remaining) {
-            if end < start {
-                content.push_str(&slice[..byte]);
-                end = number;
-                next_start_char = Some(offset + remaining);
+            // First include the rest of the anchored block (up to next `### ` header or budget).
+            let mut probe = a_idx + 1;
+            while probe < lines.len()
+                && (hi - lo + 1) < limit
+                && !lines[probe].starts_with("### ")
+                && used_chars + line_chars[probe] <= max_chars
+            {
+                used_chars += line_chars[probe];
+                hi = probe;
+                probe += 1;
             }
-            next_start = Some(number);
-            reason = Some("char_limit".into());
-            break;
+            // Then expand symmetrically around the anchor while keeping chronological order.
+            loop {
+                let mut grew = false;
+                if hi + 1 < lines.len()
+                    && (hi - lo + 1) < limit
+                    && used_chars + line_chars[hi + 1] <= max_chars
+                {
+                    hi += 1;
+                    used_chars += line_chars[hi];
+                    grew = true;
+                }
+                if lo > 0
+                    && (hi - lo + 1) < limit
+                    && used_chars + line_chars[lo - 1] <= max_chars
+                {
+                    lo -= 1;
+                    used_chars += line_chars[lo];
+                    grew = true;
+                }
+                if !grew {
+                    break;
+                }
+            }
         }
-        remaining -= slice.chars().count();
-        content.push_str(slice);
-        end = number;
-    }
+
+        if anchor_truncated {
+            let line = lines[a_idx];
+            let byte = line
+                .char_indices()
+                .nth(max_chars)
+                .map_or(line.len(), |(b, _)| b);
+            (
+                a,
+                a,
+                line[..byte].to_string(),
+                Some(a),
+                Some(max_chars),
+                Some("char_limit".into()),
+            )
+        } else {
+            let out: String = lines[lo..=hi].iter().copied().collect();
+            let has_more_after = hi + 1 < lines.len();
+            let has_more_before = lo > 0;
+            let hit_line_limit = (hi - lo + 1) >= limit;
+            let (ns, rsn) = if has_more_after {
+                (
+                    Some(hi + 2),
+                    Some(if hit_line_limit { "line_limit" } else { "char_limit" }.into()),
+                )
+            } else if has_more_before {
+                (
+                    None,
+                    Some(if hit_line_limit { "line_limit" } else { "char_limit" }.into()),
+                )
+            } else {
+                (None, None)
+            };
+            (lo + 1, hi + 1, out, ns, None, rsn)
+        }
+    } else {
+        let start = request.start.clamp(1, lines.len() + 1);
+        let mut content = String::new();
+        let mut remaining = max_chars;
+        let mut end = start - 1;
+        let mut next_start = None;
+        let mut next_start_char = None;
+        let mut reason = None;
+        for (index, line) in lines.iter().enumerate().skip(start - 1) {
+            let number = index + 1;
+            if number - start == limit {
+                next_start = Some(number);
+                reason = Some("line_limit".into());
+                break;
+            }
+            let offset = if number == start {
+                request.start_char
+            } else {
+                0
+            };
+            let mut chars = line.char_indices();
+            let begin = chars.nth(offset).map_or(line.len(), |(byte, _)| byte);
+            let slice = &line[begin..];
+            if let Some((byte, _)) = slice.char_indices().nth(remaining) {
+                if end < start {
+                    content.push_str(&slice[..byte]);
+                    end = number;
+                    next_start_char = Some(offset + remaining);
+                }
+                next_start = Some(number);
+                reason = Some("char_limit".into());
+                break;
+            }
+            remaining -= slice.chars().count();
+            content.push_str(slice);
+            end = number;
+        }
+        (start, end, content, next_start, next_start_char, reason)
+    };
     Ok(ReadResult {
         target: request.target.clone(),
         view_used: view_used(&path).into(),
@@ -799,11 +910,18 @@ impl Query {
     }
 }
 
+#[derive(Clone, Copy)]
+struct MatchPos {
+    term_id: usize,
+    byte_pos: usize,
+    char_pos: usize,
+}
+
 #[derive(Default)]
 struct Terms {
     counts: HashMap<usize, usize>,
     first: Option<usize>,
-    hits: Vec<(usize, usize)>,
+    hits: Vec<MatchPos>,
     length: usize,
     phrase: bool,
 }
@@ -811,6 +929,7 @@ struct Terms {
 impl Terms {
     fn new(text: &str, query: &Query) -> Self {
         let mut terms = Self::default();
+        let mut raw_hits: Vec<(usize, usize)> = Vec::new();
         tokenize(text, true, |term, pos| {
             if !stop_word(&term) || query.terms.contains_key(&term) {
                 terms.length += 1;
@@ -818,12 +937,46 @@ impl Terms {
             if let Some(&id) = query.terms.get(&term) {
                 *terms.counts.entry(id).or_default() += 1;
                 terms.first = Some(terms.first.map_or(pos, |start| start.min(pos)));
-                if terms.hits.len() < 128 {
-                    terms.hits.push((id, pos));
-                }
+                raw_hits.push((id, pos));
             }
         });
-        if terms.first.is_some() {
+        if !raw_hits.is_empty() {
+            // Keep up to 2048 hits; if a giant block exceeds that, downsample uniformly while
+            // keeping both early and late occurrences so late updates are never dropped.
+            if raw_hits.len() > 2048 {
+                let step = raw_hits.len() as f64 / 2048.0;
+                let mut sampled = Vec::with_capacity(2048);
+                for i in 0..2048 {
+                    let idx = ((i as f64) * step).floor() as usize;
+                    sampled.push(raw_hits[idx.min(raw_hits.len() - 1)]);
+                }
+                if let Some(&last) = raw_hits.last() {
+                    if sampled.last().copied() != Some(last) {
+                        *sampled.last_mut().unwrap() = last;
+                    }
+                }
+                raw_hits = sampled;
+            }
+            // Convert byte offsets to Unicode char offsets in a single forward pass.
+            raw_hits.sort_by_key(|&(_, byte_pos)| byte_pos);
+            let mut char_iter = text.char_indices().enumerate().peekable();
+            let mut cur_char = 0usize;
+            terms.hits = Vec::with_capacity(raw_hits.len());
+            for (term_id, byte_pos) in raw_hits {
+                while let Some(&(c_idx, (b_idx, _))) = char_iter.peek() {
+                    if b_idx <= byte_pos {
+                        cur_char = c_idx;
+                        char_iter.next();
+                    } else {
+                        break;
+                    }
+                }
+                terms.hits.push(MatchPos {
+                    term_id,
+                    byte_pos,
+                    char_pos: cur_char,
+                });
+            }
             terms.phrase = text
                 .split_whitespace()
                 .collect::<Vec<_>>()
@@ -868,6 +1021,7 @@ fn weight(role: &str, field_role: &str) -> f64 {
     }
 }
 
+#[cfg(test)]
 fn best_hit_pos(hits: &[(usize, usize)], fallback: usize, idf: &[f64], limit: usize) -> usize {
     if hits.len() <= 1 {
         return fallback;
@@ -899,13 +1053,520 @@ fn best_hit_pos(hits: &[(usize, usize)], fallback: usize, idf: &[f64], limit: us
     best_pos
 }
 
-fn excerpt(content: &str, hit: usize, limit: usize) -> String {
-    let hit_chars = content[..hit].chars().count();
+/// Pick up to 2 non-overlapping character-scale windows within a block:
+/// primary window maximizes rare-term cluster density; optional secondary window
+/// captures uncovered query terms or a distant late cluster in long blocks.
+fn pick_block_centers(
+    hits: &[MatchPos],
+    total_chars: usize,
+    idf: &[f64],
+    limit: usize,
+) -> Vec<(MatchPos, Vec<usize>)> {
+    if hits.is_empty() {
+        return Vec::new();
+    }
+    let eval_window = |center_char: usize, bonus_covered: &HashSet<usize>| -> (f64, Vec<usize>) {
+        let lo = center_char
+            .saturating_sub(limit / 2)
+            .min(total_chars.saturating_sub(limit));
+        let hi = lo.saturating_add(limit);
+        let mut seen = HashSet::new();
+        let mut sc = 0.0_f64;
+        for h in hits {
+            if h.char_pos >= lo && h.char_pos < hi {
+                let w = idf.get(h.term_id).copied().unwrap_or(1.0).max(0.05);
+                if seen.insert(h.term_id) {
+                    sc += if bonus_covered.contains(&h.term_id) {
+                        w * 0.45
+                    } else {
+                        w
+                    };
+                } else {
+                    sc += w * 0.08;
+                }
+            }
+        }
+        let mut tids: Vec<usize> = seen.into_iter().collect();
+        tids.sort_unstable();
+        (sc, tids)
+    };
+
+    let empty = HashSet::new();
+    let mut best_first = hits[0];
+    let mut best_first_score = -1.0_f64;
+    let mut best_first_terms = Vec::new();
+    for &h in hits {
+        let (sc, tids) = eval_window(h.char_pos, &empty);
+        if sc > best_first_score {
+            best_first_score = sc;
+            best_first = h;
+            best_first_terms = tids;
+        }
+    }
+
+    let mut out = vec![(best_first, best_first_terms.clone())];
+    // Consider a second non-overlapping window only if the block has distant hits.
+    let first_covered: HashSet<usize> = best_first_terms.into_iter().collect();
+    let mut best_second: Option<(MatchPos, f64, Vec<usize>)> = None;
+    for &h in hits {
+        if h.char_pos.abs_diff(best_first.char_pos) < limit {
+            continue;
+        }
+        let (sc, tids) = eval_window(h.char_pos, &first_covered);
+        let has_new = tids.iter().any(|t| !first_covered.contains(t));
+        let eff = if has_new { sc * 1.35 } else { sc };
+        if best_second.as_ref().is_none_or(|(_, bsc, _)| eff > *bsc) {
+            best_second = Some((h, eff, tids));
+        }
+    }
+    if let Some((h2, _, tids2)) = best_second {
+        out.push((h2, tids2));
+    }
+    out
+}
+
+fn excerpt_at_char(content: &str, hit_char: usize, limit: usize) -> String {
     let total = content.chars().count();
-    let start = hit_chars
+    if total <= limit {
+        return content.to_string();
+    }
+    let start = hit_char
         .saturating_sub(limit / 2)
         .min(total.saturating_sub(limit));
     content.chars().skip(start).take(limit).collect()
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let compact: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = compact.chars().count();
+    if count <= max_chars {
+        compact
+    } else if max_chars > 3 {
+        let mut s: String = compact.chars().take(max_chars - 3).collect();
+        s.push_str("...");
+        s
+    } else {
+        compact.chars().take(max_chars).collect()
+    }
+}
+
+fn json_escaped_len(text: &str) -> usize {
+    let mut n = text.len();
+    for b in text.bytes() {
+        if matches!(b, b'"' | b'\\' | b'\n' | b'\r' | b'\t') {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn enrich_window_with_neighbors(
+    blocks: &[(String, String, String)],
+    block_idx: usize,
+    main_excerpt: &str,
+    selected_blocks: &HashSet<usize>,
+    snippet_limit: usize,
+    max_extra_json: usize,
+) -> Option<(String, usize)> {
+    let main_chars = main_excerpt.chars().count();
+    let char_headroom = snippet_limit.saturating_sub(main_chars);
+    if char_headroom < 48 || max_extra_json < 56 {
+        return None;
+    }
+
+    let prev_block = block_idx
+        .checked_sub(1)
+        .filter(|i| !selected_blocks.contains(i))
+        .and_then(|i| blocks.get(i));
+    let next_block = Some(block_idx + 1)
+        .filter(|i| !selected_blocks.contains(i))
+        .and_then(|i| blocks.get(i));
+    let neighbor_slots = usize::from(prev_block.is_some()) + usize::from(next_block.is_some());
+    if neighbor_slots == 0 {
+        return None;
+    }
+    let effective_headroom = char_headroom.min(max_extra_json);
+    let per_neighbor = ((effective_headroom / neighbor_slots).min(220)).saturating_sub(24);
+    if per_neighbor < 20 {
+        return None;
+    }
+
+    let mut pieces = Vec::new();
+    if let Some((bid, role, content)) = prev_block {
+        let snippet = truncate_chars(content, per_neighbor);
+        if !snippet.is_empty() {
+            pieces.push(format!(
+                "[prev {} {}] {}",
+                speaker_tag(role).trim_matches(['[', ']']),
+                bid,
+                snippet
+            ));
+        }
+    }
+    pieces.push(main_excerpt.to_string());
+    if let Some((bid, role, content)) = next_block {
+        let snippet = truncate_chars(content, per_neighbor);
+        if !snippet.is_empty() {
+            pieces.push(format!(
+                "[next {} {}] {}",
+                speaker_tag(role).trim_matches(['[', ']']),
+                bid,
+                snippet
+            ));
+        }
+    }
+    if pieces.len() <= 1 {
+        return None;
+    }
+    let combined = pieces.join("\n");
+    if combined.chars().count() > snippet_limit {
+        return None;
+    }
+    let delta_json = json_escaped_len(&combined).saturating_sub(json_escaped_len(main_excerpt));
+    if delta_json > max_extra_json {
+        return None;
+    }
+    Some((combined, delta_json))
+}
+
+struct CandidateWindow {
+    window: SearchWindow,
+    term_ids: Vec<usize>,
+    block_idx: usize,
+}
+
+struct ScoredDoc {
+    session_id: String,
+    title: String,
+    date: String,
+    event_at: Option<String>,
+    event_sort_ts: Option<chrono::DateTime<chrono::Utc>>,
+    path: String,
+    view_used: String,
+    hybrid_score: f64,
+    matched_distinct_terms: usize,
+    has_rare_user_hit: bool,
+    matched_facts: Vec<SessionFact>,
+    blocks_brief: Vec<(String, String, String)>,
+    candidates: Vec<CandidateWindow>,
+}
+
+fn assemble_ranked_hits(
+    mut scored: Vec<ScoredDoc>,
+    limit: usize,
+    max_windows: usize,
+    snippet_limit: usize,
+    block_idf: &[f64],
+    total_json_budget: usize,
+) -> (Vec<SearchHit>, bool, bool) {
+    scored.sort_by(|a, b| {
+        b.hybrid_score
+            .total_cmp(&a.hybrid_score)
+            .then(a.session_id.cmp(&b.session_id))
+    });
+
+    // Same-topic latest-user-update protection (tail slot `limit - 1`):
+    // if a newer session outside top-K shares a rare topic anchor (or >=2 query terms) in a
+    // user block, keep it in the last slot so brief recent corrections survive older verbosity.
+    let truncated_hits = scored.len() > limit;
+    if scored.len() > limit && limit >= 2 {
+        let max_top_ts = scored[..limit]
+            .iter()
+            .filter_map(|d| d.event_sort_ts)
+            .max();
+        let best_newer = scored[limit..]
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| {
+                d.has_rare_user_hit
+                    && d.event_sort_ts.is_some()
+                    && max_top_ts.is_none_or(|top| d.event_sort_ts.unwrap() > top)
+            })
+            .max_by(|(_, a), (_, b)| {
+                a.event_sort_ts
+                    .cmp(&b.event_sort_ts)
+                    .then_with(|| a.hybrid_score.total_cmp(&b.hybrid_score))
+            })
+            .map(|(offset, _)| limit + offset);
+        if let Some(newer_idx) = best_newer {
+            scored.swap(limit - 1, newer_idx);
+        }
+    }
+    scored.truncate(limit);
+
+    // Reserve fixed serialized JSON overhead for envelope, hit headers, facts, and compact
+    // session-level chronology so total compact JSON reliably stays inside `total_json_budget`.
+    let mut used_json = 320usize;
+    for doc in &scored {
+        used_json += 220 + doc.session_id.len() + doc.title.len() + doc.path.len();
+        used_json += 130; // one session-level chronology entry
+        used_json += doc.matched_facts.len() * 140;
+    }
+
+    let window_json_cost = |w: &SearchWindow| -> usize { 215 + json_escaped_len(&w.excerpt) };
+
+    let mut selected_indices: Vec<Vec<usize>> = vec![Vec::new(); scored.len()];
+    let mut covered_terms: HashSet<usize> = HashSet::new();
+    let mut truncated_windows = false;
+    let total_available_windows: usize = scored.iter().map(|d| d.candidates.len()).sum();
+
+    // Pass 1 (Guaranteed Breadth): every returned hit gets its #1 primary window first.
+    let remaining_hits_with_cand = scored.iter().filter(|d| !d.candidates.is_empty()).count();
+    let per_hit_floor = if remaining_hits_with_cand > 0 {
+        total_json_budget
+            .saturating_sub(used_json)
+            .checked_div(remaining_hits_with_cand)
+            .unwrap_or(280)
+            .saturating_sub(215)
+            .max(200)
+    } else {
+        snippet_limit
+    };
+    for d_idx in 0..scored.len() {
+        if scored[d_idx].candidates.is_empty() {
+            continue;
+        }
+        let mut best_w_idx = 0usize;
+        let mut best_gain = -1.0_f64;
+        for (w_idx, cand) in scored[d_idx].candidates.iter().enumerate() {
+            let new_idf: f64 = cand
+                .term_ids
+                .iter()
+                .filter(|t| !covered_terms.contains(t))
+                .map(|&t| block_idf.get(t).copied().unwrap_or(1.0))
+                .sum();
+            let gain = cand.window.score + new_idf * 1.25;
+            if gain > best_gain {
+                best_gain = gain;
+                best_w_idx = w_idx;
+            }
+        }
+        let cost = window_json_cost(&scored[d_idx].candidates[best_w_idx].window);
+        if used_json + cost > total_json_budget
+            && scored[d_idx].candidates[best_w_idx]
+                .window
+                .excerpt
+                .chars()
+                .count()
+                > per_hit_floor
+        {
+            let shrunk = truncate_chars(
+                &scored[d_idx].candidates[best_w_idx].window.excerpt,
+                per_hit_floor,
+            );
+            scored[d_idx].candidates[best_w_idx].window.excerpt = shrunk;
+            truncated_windows = true;
+        }
+        let final_cost = window_json_cost(&scored[d_idx].candidates[best_w_idx].window);
+        selected_indices[d_idx].push(best_w_idx);
+        used_json += final_cost;
+        for &t in &scored[d_idx].candidates[best_w_idx].term_ids {
+            covered_terms.insert(t);
+        }
+    }
+
+    // Pass 2 (Primary Neighbor Context FIRST): give every primary window readable `[prev]`/`[next]`
+    // turns (up to 220 chars per side) before spending remaining budget on secondary windows.
+    for d_idx in 0..scored.len() {
+        let headroom = total_json_budget.saturating_sub(used_json);
+        if headroom < 80 {
+            break;
+        }
+        let Some(&w_idx) = selected_indices[d_idx].first() else {
+            continue;
+        };
+        let selected_blocks: HashSet<usize> = selected_indices[d_idx]
+            .iter()
+            .map(|&idx| scored[d_idx].candidates[idx].block_idx)
+            .collect();
+        let b_idx = scored[d_idx].candidates[w_idx].block_idx;
+        let main_exc = scored[d_idx].candidates[w_idx].window.excerpt.clone();
+        if let Some((enriched, delta_json)) = enrich_window_with_neighbors(
+            &scored[d_idx].blocks_brief,
+            b_idx,
+            &main_exc,
+            &selected_blocks,
+            snippet_limit,
+            headroom.min(520),
+        ) {
+            scored[d_idx].candidates[w_idx].window.excerpt = enriched;
+            used_json += delta_json;
+        }
+    }
+
+    // Pass 3 (Complementary Secondary Windows): fill remaining budget with distinct secondary
+    // windows across sessions prioritizing newly covered query terms.
+    for round in 1..max_windows {
+        loop {
+            let mut best_choice: Option<(usize, usize, f64)> = None;
+            for (d_idx, doc) in scored.iter().enumerate() {
+                if selected_indices[d_idx].len() != round {
+                    continue;
+                }
+                for (w_idx, cand) in doc.candidates.iter().enumerate() {
+                    if selected_indices[d_idx].contains(&w_idx) {
+                        continue;
+                    }
+                    let cost = window_json_cost(&cand.window);
+                    if used_json + cost > total_json_budget {
+                        continue;
+                    }
+                    let new_idf: f64 = cand
+                        .term_ids
+                        .iter()
+                        .filter(|t| !covered_terms.contains(t))
+                        .map(|&t| block_idf.get(t).copied().unwrap_or(1.0))
+                        .sum();
+                    let gain = cand.window.score + new_idf * 1.5;
+                    if best_choice.as_ref().is_none_or(|(_, _, bg)| gain > *bg) {
+                        best_choice = Some((d_idx, w_idx, gain));
+                    }
+                }
+            }
+            let Some((d_idx, w_idx, _)) = best_choice else {
+                break;
+            };
+            let cost = window_json_cost(&scored[d_idx].candidates[w_idx].window);
+            selected_indices[d_idx].push(w_idx);
+            used_json += cost;
+            for &t in &scored[d_idx].candidates[w_idx].term_ids {
+                covered_terms.insert(t);
+            }
+        }
+        if used_json >= total_json_budget {
+            break;
+        }
+    }
+
+    // Pass 3b (Optional Secondary Neighbor Enrichment if spare budget remains):
+    for round in 1..max_windows {
+        for d_idx in 0..scored.len() {
+            let headroom = total_json_budget.saturating_sub(used_json);
+            if headroom < 90 {
+                break;
+            }
+            let Some(&w_idx) = selected_indices[d_idx].get(round) else {
+                continue;
+            };
+            let selected_blocks: HashSet<usize> = selected_indices[d_idx]
+                .iter()
+                .map(|&idx| scored[d_idx].candidates[idx].block_idx)
+                .collect();
+            let b_idx = scored[d_idx].candidates[w_idx].block_idx;
+            let main_exc = scored[d_idx].candidates[w_idx].window.excerpt.clone();
+            if let Some((enriched, delta_json)) = enrich_window_with_neighbors(
+                &scored[d_idx].blocks_brief,
+                b_idx,
+                &main_exc,
+                &selected_blocks,
+                snippet_limit,
+                headroom.min(320),
+            ) {
+                scored[d_idx].candidates[w_idx].window.excerpt = enriched;
+                used_json += delta_json;
+            }
+        }
+    }
+
+    let mut total_selected = 0usize;
+    let mut hits = Vec::with_capacity(scored.len());
+    for (d_idx, doc) in scored.into_iter().enumerate() {
+        let mut chosen_pos: Vec<usize> = selected_indices[d_idx].clone();
+        if chosen_pos.len() < doc.candidates.len() {
+            truncated_windows = true;
+        }
+        chosen_pos.sort_unstable();
+        let mut windows = Vec::with_capacity(chosen_pos.len());
+        for (i, cand) in doc.candidates.into_iter().enumerate() {
+            if chosen_pos.binary_search(&i).is_ok() {
+                windows.push(cand.window);
+            }
+        }
+        windows.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then(a.start_line.cmp(&b.start_line))
+        });
+        total_selected += windows.len();
+        hits.push(SearchHit {
+            session_id: doc.session_id,
+            title: doc.title,
+            date: doc.date,
+            event_at: doc.event_at,
+            view_used: doc.view_used,
+            path: doc.path,
+            score: doc.hybrid_score,
+            windows,
+            matched_facts: doc.matched_facts,
+        });
+    }
+    if total_selected < total_available_windows && snippet_limit > 0 {
+        truncated_windows = true;
+    }
+    (hits, truncated_hits, truncated_windows)
+}
+
+fn build_chronology(hits: &[SearchHit]) -> Vec<ChronologyEntry> {
+    // Emit one compact chronology entry per hit (using the hit's latest matched window or
+    // session timestamp), keeping chronology concise and never bloating tool output.
+    let mut rows: Vec<(Option<chrono::DateTime<chrono::Utc>>, String, usize, ChronologyEntry)> =
+        Vec::with_capacity(hits.len());
+    for (h_idx, hit) in hits.iter().enumerate() {
+        let sess_ts = hit
+            .event_at
+            .as_deref()
+            .and_then(crate::storage::parse_flexible_timestamp)
+            .or_else(|| crate::storage::parse_flexible_timestamp(&hit.date));
+        let mut best_row: Option<(Option<chrono::DateTime<chrono::Utc>>, String, usize, String, &'static str)> = None;
+        for (w_idx, win) in hit.windows.iter().enumerate() {
+            let msg_ts = crate::storage::parse_flexible_timestamp(&win.timestamp);
+            let (ts, src, date_str) = if let Some(t) = msg_ts {
+                (Some(t), "message", win.timestamp.clone())
+            } else {
+                (
+                    sess_ts,
+                    "session",
+                    hit.event_at.clone().unwrap_or_else(|| hit.date.clone()),
+                )
+            };
+            let replace = best_row.as_ref().is_none_or(|cur| {
+                ts.cmp(&cur.0)
+                    .then_with(|| date_str.cmp(&cur.1))
+                    .is_gt()
+            });
+            if replace {
+                best_row = Some((ts, date_str, w_idx, win.block_id.clone(), src));
+            }
+        }
+        let (ts, date_str, w_idx, block_id, src) = best_row.unwrap_or_else(|| {
+            (
+                sess_ts,
+                hit.event_at.clone().unwrap_or_else(|| hit.date.clone()),
+                0,
+                String::new(),
+                "session",
+            )
+        });
+        rows.push((
+            ts,
+            date_str.clone(),
+            h_idx,
+            ChronologyEntry {
+                hit: h_idx,
+                window: w_idx,
+                session_id: hit.session_id.clone(),
+                block_id,
+                date: date_str,
+                time_source: src.into(),
+            },
+        ));
+    }
+    rows.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    rows.into_iter().map(|(_, _, _, entry)| entry).collect()
 }
 
 pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<SearchResult> {
@@ -923,10 +1584,11 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         .map(|s| s.session_id.clone())
         .collect();
     let mut documents = Vec::new();
-    let mut df = vec![0; query.terms.len()];
-    let mut total_length = 0;
-    let mut block_count = 0;
-    let mut block_length = 0;
+    let mut df = vec![0usize; query.terms.len()];
+    let mut block_df = vec![0usize; query.terms.len()];
+    let mut total_length = 0usize;
+    let mut block_count = 0usize;
+    let mut block_length = 0usize;
 
     for mut entry in meta
         .sessions
@@ -948,6 +1610,9 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
                 let end_line = span.line + block.content.lines().count();
                 block_count += 1;
                 block_length += terms.length;
+                for &id in terms.counts.keys() {
+                    block_df[id] += 1;
+                }
                 (block, terms, span.line, end_line)
             })
             .collect();
@@ -1009,77 +1674,163 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
     }
 
     let scanned = documents.len();
-    let idf: Vec<_> = df
+    let doc_idf: Vec<f64> = df
         .into_iter()
         .map(|n| (1.0 + (scanned as f64 - n as f64 + 0.5) / (n as f64 + 0.5)).ln())
         .collect();
+    let block_idf: Vec<f64> = block_df
+        .into_iter()
+        .map(|n| (1.0 + (block_count as f64 - n as f64 + 0.5) / (n as f64 + 0.5)).ln())
+        .collect();
     let average = total_length as f64 / scanned.max(1) as f64;
     let average_block = block_length as f64 / block_count.max(1) as f64;
-    let mut hits = Vec::new();
-    for doc in documents
-        .into_iter()
-        .filter(|doc| query.matches(doc.counts.len()))
-    {
-        let doc_score = score(doc.counts.into_iter(), doc.length, average, &idf) + doc.phrase_bonus;
-        let mut windows: Vec<_> = doc
+    let snippet_limit = request.snippet_chars.clamp(1, 60_000);
+    let q_len = query.terms.len().max(1) as f64;
+
+    let mut exact_scored = Vec::new();
+    let mut partial_scored = Vec::new();
+
+    for doc in documents {
+        let matched_distinct = doc.counts.len();
+        if matched_distinct == 0 {
+            continue;
+        }
+        let is_exact = query.matches(matched_distinct);
+        let doc_bm25 = score(doc.counts.iter().map(|(&id, &v)| (id, v)), doc.length, average, &doc_idf);
+
+        let mut candidates = Vec::new();
+        let mut has_rare_user_hit = false;
+        for (b_idx, (block, terms, start_line, end_line)) in doc.blocks.iter().enumerate() {
+            if terms.hits.is_empty() {
+                continue;
+            }
+            let w = weight(&request.role, &block.role);
+            let blk_bm25 = score(
+                terms.counts.iter().map(|(&id, &n)| (id, (n, n as f64 * w))),
+                terms.length,
+                average_block,
+                &block_idf,
+            );
+            let total_chars = block.content.chars().count();
+            let picked = pick_block_centers(&terms.hits, total_chars, &block_idf, snippet_limit);
+            for (center, term_ids) in picked {
+                let cov_ratio = term_ids.len() as f64 / q_len;
+                let win_score = blk_bm25 + cov_ratio * 2.0 * w + f64::from(terms.phrase) * w;
+                if block.role == "user"
+                    && (term_ids.len() >= 2
+                        || term_ids
+                            .iter()
+                            .any(|&t| block_idf.get(t).copied().unwrap_or(0.0) >= 1.0))
+                {
+                    has_rare_user_hit = true;
+                }
+                let anchor_offset = block.content[..center.byte_pos]
+                    .bytes()
+                    .filter(|&b| b == b'\n')
+                    .count();
+                let anchor_line = start_line + 1 + anchor_offset;
+                let excerpt = excerpt_at_char(&block.content, center.char_pos, snippet_limit);
+                candidates.push(CandidateWindow {
+                    window: SearchWindow {
+                        block_id: block.block_id.clone(),
+                        speaker_tag: speaker_tag(&block.role).into(),
+                        role: block.role.clone(),
+                        timestamp: block.timestamp.clone(),
+                        start_line: *start_line,
+                        end_line: *end_line,
+                        anchor_line,
+                        score: win_score,
+                        excerpt,
+                    },
+                    term_ids,
+                    block_idx: b_idx,
+                });
+            }
+        }
+        candidates.sort_by(|a, b| {
+            b.window
+                .score
+                .total_cmp(&a.window.score)
+                .then(a.window.start_line.cmp(&b.window.start_line))
+        });
+        let best_w = candidates.first().map_or(0.0, |c| c.window.score);
+        let second_w = candidates.get(1).map_or(0.0, |c| c.window.score);
+        let coverage_bonus = (matched_distinct as f64 / q_len) * 1.5;
+        let hybrid_score = best_w + 0.25 * second_w + 0.30 * doc_bm25 + doc.phrase_bonus + coverage_bonus;
+        let event_sort_ts = doc.entry.event_time();
+        let matched_facts: Vec<SessionFact> = doc
+            .facts
+            .into_iter()
+            .filter(|(_, terms)| terms.first.is_some())
+            .map(|(f, _)| f)
+            .collect();
+        let blocks_brief: Vec<(String, String, String)> = doc
             .blocks
             .into_iter()
-            .filter_map(|(block, terms, start_line, end_line)| {
-                let pos = terms.first?;
-                let weight = weight(&request.role, &block.role);
-                let score = score(
-                    terms
-                        .counts
-                        .into_iter()
-                        .map(|(id, n)| (id, (n, n as f64 * weight))),
-                    terms.length,
-                    average_block,
-                    &idf,
-                ) + f64::from(terms.phrase) * weight;
-                let snippet_limit = request.snippet_chars.clamp(1, 60_000);
-                let center = best_hit_pos(&terms.hits, pos, &idf, snippet_limit);
-                Some(SearchWindow {
-                    block_id: block.block_id,
-                    speaker_tag: speaker_tag(&block.role).into(),
-                    role: block.role,
-                    timestamp: block.timestamp,
-                    start_line,
-                    end_line,
-                    score,
-                    excerpt: excerpt(&block.content, center, snippet_limit),
-                })
-            })
+            .map(|(b, _, _, _)| (b.block_id, b.role, b.content))
             .collect();
-        windows.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then(a.start_line.cmp(&b.start_line))
-        });
-        windows.truncate(request.max_windows.min(8));
-        hits.push(SearchHit {
+
+        let sdoc = ScoredDoc {
             session_id: doc.entry.session_id,
             title: doc.entry.title,
             date: doc.entry.date,
             event_at: doc.entry.event_at,
+            event_sort_ts,
             view_used: view_used(&doc.path).into(),
             path: doc.path,
-            score: doc_score,
-            windows,
-            matched_facts: doc
-                .facts
-                .into_iter()
-                .filter(|(_, terms)| terms.first.is_some())
-                .map(|(f, _)| f)
-                .collect(),
-        });
+            hybrid_score,
+            matched_distinct_terms: matched_distinct,
+            has_rare_user_hit,
+            matched_facts,
+            blocks_brief,
+            candidates,
+        };
+        if is_exact {
+            exact_scored.push(sdoc);
+        } else if query.require_all {
+            partial_scored.push(sdoc);
+        }
     }
-    hits.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then(a.session_id.cmp(&b.session_id))
-    });
-    let total_matching_sessions = hits.len();
-    hits.truncate(request.limit.min(50));
+
+    let limit = request.limit.clamp(1, 50);
+    let max_windows = request.max_windows.clamp(1, 8);
+    let total_json_budget = if snippet_limit <= 1_500 && limit <= 12 {
+        14_400
+    } else {
+        14_400.max(snippet_limit + 2_000)
+    };
+    let total_matching_sessions = exact_scored.len();
+
+    let (hits, truncated_hits, mut truncated_windows) = assemble_ranked_hits(
+        exact_scored,
+        limit,
+        max_windows,
+        snippet_limit,
+        &block_idf,
+        total_json_budget,
+    );
+
+    let mut match_mode = "exact".to_string();
+    let mut partial_hits = Vec::new();
+    if hits.is_empty() && query.require_all && !partial_scored.is_empty() {
+        // Soft fallback for zero-hit `mode="all"` queries: return best partial matches without
+        // breaking strict `hits` / `total_matching_sessions` semantics.
+        for s in &mut partial_scored {
+            s.hybrid_score += (s.matched_distinct_terms as f64) * 3.0;
+        }
+        let (p_hits, _, p_tw) = assemble_ranked_hits(
+            partial_scored,
+            limit.min(5),
+            max_windows.min(2),
+            snippet_limit,
+            &block_idf,
+            total_json_budget.min(8_500),
+        );
+        partial_hits = p_hits;
+        truncated_windows |= p_tw;
+        match_mode = "partial_fallback".into();
+    }
+
     let mut matched_facts = Vec::new();
     for fact in hits.iter().flat_map(|hit| &hit.matched_facts) {
         if !matched_facts.contains(fact) {
@@ -1089,6 +1840,14 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
             }
         }
     }
+
+    let chronology = if !hits.is_empty() {
+        build_chronology(&hits)
+    } else if !partial_hits.is_empty() {
+        build_chronology(&partial_hits)
+    } else {
+        Vec::new()
+    };
 
     let mut matched_rules = Vec::new();
     let mut matched_pending = Vec::new();
@@ -1131,8 +1890,12 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         }
     }
     Ok(SearchResult {
-        truncated_hits: hits.len() < total_matching_sessions,
+        truncated_hits,
+        truncated_windows,
+        match_mode,
         hits,
+        partial_hits,
+        chronology,
         matched_facts,
         matched_rules,
         matched_pending,

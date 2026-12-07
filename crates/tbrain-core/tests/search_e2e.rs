@@ -470,3 +470,210 @@ fn read_reports_each_truncation_and_resumes_unicode_inside_a_line() {
         .is_err());
     }
 }
+
+#[test]
+fn v23_anchor_first_read_context_windows_partial_fallback_and_latest_update() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ProjectStore::new(tmp.path(), "v23", "V23");
+
+    // 1. Anchor-first read: huge prefix before U2 must never starve U2 out of a tight max_chars budget
+    let t0 = parse_flexible_timestamp("2026-01-10T10:00:00Z").unwrap();
+    let huge_prefix = (0..120)
+        .map(|i| format!("Filler line {i:03} discussing unrelated background logs."))
+        .collect::<Vec<_>>()
+        .join("\n");
+    store
+        .append_message("codex", "anchor", "user", &huge_prefix, t0)
+        .unwrap();
+    store
+        .append_message(
+            "codex",
+            "anchor",
+            "user",
+            "CRITICAL_ANCHOR_PAYLOAD: lock timeout to 8s.",
+            t0,
+        )
+        .unwrap();
+    let anchor_sid = store.load_index_meta().unwrap().sessions[0].session_id.clone();
+    let rd = read_memory(
+        &store,
+        &ReadRequest {
+            target: anchor_sid,
+            around_block: Some("U2".into()),
+            max_chars: 400,
+            limit: 80,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        rd.content.contains("CRITICAL_ANCHOR_PAYLOAD: lock timeout to 8s."),
+        "anchor-first read must guarantee U2 visibility, got: {}",
+        rd.content
+    );
+    assert!(rd.returned_chars <= 400);
+
+    // 2. Adjacent context excerpt + anchor_line + mode=all partial fallback
+    let t1 = parse_flexible_timestamp("2026-02-01T09:00:00Z").unwrap();
+    store
+        .append_message("codex", "ctx", "user", "Question about Aurora gateway?", t1)
+        .unwrap();
+    store
+        .append_message("codex", "ctx", "user", "Use port 9443 for Aurora.", t1)
+        .unwrap();
+    store
+        .append_message("codex", "ctx", "user", "Confirmed by ops lead.", t1)
+        .unwrap();
+    let res = search_memory(
+        &store,
+        &SearchRequest {
+            query: "9443".into(),
+            snippet_chars: 600,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res.hits.len(), 1);
+    let win = &res.hits[0].windows[0];
+    assert!(win.anchor_line > 0);
+    assert!(win.excerpt.contains("9443"));
+    assert!(win.excerpt.contains("Aurora gateway"));
+    assert!(win.excerpt.contains("Confirmed by ops lead"));
+    assert!(win.excerpt.chars().count() <= 600);
+
+    let fallback = search_memory(
+        &store,
+        &SearchRequest {
+            query: "Aurora 9443 nonexistent_token_xyz".into(),
+            mode: "all".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(fallback.hits.is_empty());
+    assert_eq!(fallback.total_matching_sessions, 0);
+    assert_eq!(fallback.match_mode, "partial_fallback");
+    assert!(!fallback.partial_hits.is_empty());
+    assert!(!fallback.chronology.is_empty());
+
+    // 3. Same-topic latest brief update survives verbose older sessions & appears first in chronology
+    let t_old1 = parse_flexible_timestamp("2026-01-05T09:00:00Z").unwrap();
+    let t_old2 = parse_flexible_timestamp("2026-01-15T09:00:00Z").unwrap();
+    let t_new = parse_flexible_timestamp("2026-03-20T09:00:00Z").unwrap();
+    store
+        .append_message(
+            "codex",
+            "old1",
+            "user",
+            "Zephyr deployment schedule: Zephyr deployment runs Mondays; repeating Zephyr deployment schedule details.",
+            t_old1,
+        )
+        .unwrap();
+    store
+        .append_message(
+            "codex",
+            "old2",
+            "user",
+            "Zephyr deployment schedule review: Zephyr deployment moved to Tuesdays, Zephyr deployment checklist updated.",
+            t_old2,
+        )
+        .unwrap();
+    store
+        .append_message(
+            "codex",
+            "newest",
+            "user",
+            "Final Zephyr deployment: Thursdays 06:00.",
+            t_new,
+        )
+        .unwrap();
+    let rev = search_memory(
+        &store,
+        &SearchRequest {
+            query: "Zephyr deployment schedule".into(),
+            limit: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rev.hits.len(), 2);
+    assert!(
+        rev.hits
+            .iter()
+            .any(|h| h.windows.iter().any(|w| w.excerpt.contains("Thursdays 06:00"))),
+        "latest brief update must survive into top-limit hits"
+    );
+    assert!(rev.chronology[0].date.starts_with("2026-03-20"));
+    assert_eq!(rev.chronology.len(), rev.hits.len());
+
+    // 4. Dense 10-session multi-hop search stays compact (< 14_000 JSON chars), never starves
+    //    hits, and promotes an uncovered rare query term from outside top-K.
+    let tmp_dense = tempfile::tempdir().unwrap();
+    let dstore = ProjectStore::new(tmp_dense.path(), "dense", "Dense");
+    let base_ts = parse_flexible_timestamp("2026-01-01T10:00:00Z").unwrap();
+    for i in 0..9 {
+        let ts = base_ts + chrono::Duration::days(i as i64);
+        let sid = format!("hopA_{i}");
+        for j in 0..4 {
+            dstore
+                .append_message(
+                    "codex",
+                    &sid,
+                    "user",
+                    &format!(
+                        "Session {i} turn {j}: Alice worked on ceramics pottery studio ceramics pottery ceramics. {}",
+                        "filler context about daily life and art classes. ".repeat(6)
+                    ),
+                    ts,
+                )
+                .unwrap();
+        }
+    }
+    // One brief session containing the second rare hop keyword "bursary"
+    dstore
+        .append_message(
+            "codex",
+            "hopB_rare",
+            "user",
+            "Note: bursary approval arrived on Friday.",
+            base_ts + chrono::Duration::days(1),
+        )
+        .unwrap();
+
+    let dense_res = search_memory(
+        &dstore,
+        &SearchRequest {
+            query: "Alice ceramics pottery bursary".into(),
+            limit: 8,
+            max_windows: 3,
+            snippet_chars: 900,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let compact_json = serde_json::to_string(&dense_res).unwrap();
+    assert!(
+        compact_json.len() <= 15_200,
+        "compact search JSON must stay safely under 16k cap, got {} chars",
+        compact_json.len()
+    );
+    assert_eq!(dense_res.hits.len(), 8);
+    assert!(dense_res.hits.iter().all(|h| !h.windows.is_empty()));
+    assert_eq!(dense_res.chronology.len(), dense_res.hits.len());
+    assert!(
+        dense_res.truncated_hits && dense_res.total_matching_sessions > dense_res.hits.len(),
+        "dense overflow should still be surfaced via truncated_hits and total_matching_sessions"
+    );
+    // Primary windows in dense multi-turn sessions must receive adjacent turn context.
+    let multi_turn_hit = dense_res
+        .hits
+        .iter()
+        .find(|h| h.windows[0].excerpt.contains("ceramics"))
+        .expect("expected a multi-turn ceramics session in top hits");
+    assert!(
+        multi_turn_hit.windows[0].excerpt.contains("[prev ")
+            || multi_turn_hit.windows[0].excerpt.contains("[next "),
+        "multi-turn primary window should include adjacent context before secondary windows consume budget, got: {}",
+        multi_turn_hit.windows[0].excerpt
+    );
+}

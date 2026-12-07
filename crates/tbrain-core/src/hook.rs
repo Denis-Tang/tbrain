@@ -175,7 +175,7 @@ pub fn build_startup_context(
         String::new()
     };
     lines.push(format!(
-        "- 会话目录：`tbrain list --project \"{id}\" --json`{facts_hint}\n- 搜索记忆：`tbrain search --project \"{id}\" --query \"<关键词>\" --role all|user|assistant --json`\n- 读取原话：`tbrain read --project \"{id}\" --target \"<path_or_session_id>\" --role all|user|assistant --json`\n请区分 [USER] 原话与 [ASSISTANT] 回复，助手估算不能作为用户事实。",
+        "- 会话目录：`tbrain list --project \"{id}\" --json`{facts_hint}\n- 搜索记忆：`tbrain search --project \"{id}\" --query \"<关键词>\" --role all|user|assistant --json`\n- 读取原话：`tbrain read --project \"{id}\" --target \"<path_or_session_id>\" [--around-block <U#>] --role all|user|assistant --json`\n请区分 [USER] 原话与 [ASSISTANT] 回复，助手估算不能作为用户事实。",
         id = project.id
     ));
 

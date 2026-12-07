@@ -3,14 +3,18 @@ use clap::{Parser, Subcommand};
 use serde_json::Value;
 use std::io::{self, Read};
 use std::path::PathBuf;
-use tbrain_core::config::{load_config, save_config};
+use tbrain_core::config::{config_path, load_config, save_config};
 use tbrain_core::contract::write_default_contract;
-use tbrain_core::dream::{run_dream_all, test_llm_connection, DreamOptions};
+use tbrain_core::dream::{run_dream_all, test_llm_connection, DreamMode, DreamOptions};
 use tbrain_core::flag::{record_flag, FlagRequest};
 use tbrain_core::hook::handle_hook;
 use tbrain_core::hosts::{connect_host, disconnect_host, status_all, ALL_HOSTS};
 use tbrain_core::rules::{render_rules_text, resolve_effective_rules};
 use tbrain_core::scheduler::{query_windows_schedule, sync_windows_schedule};
+use tbrain_core::search::{
+    list_facts, list_sessions, read_memory_batch, search_memory, FactsRequest, ListRequest,
+    ReadRequest, SearchRequest,
+};
 use tbrain_core::storage::{ChangeKind, ProjectStore};
 use tbrain_core::verify::{
     approve_ratchet, install_git_pre_commit, remove_git_pre_commit, resolve_project_and_repo,
@@ -18,7 +22,11 @@ use tbrain_core::verify::{
 };
 
 #[derive(Parser)]
-#[command(name = "tbrain", version, about = "Tbrain V2 · 纯 Rust 极简本地记忆外挂")]
+#[command(
+    name = "tbrain",
+    version,
+    about = "Tbrain V2 · 纯 Rust 极简本地记忆外挂"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -54,6 +62,12 @@ enum Commands {
         project: Option<String>,
         #[arg(long)]
         force: bool,
+        #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u32).range(1..))]
+        batch_size: u32,
+        #[arg(long, default_value_t = 0)]
+        max_batches: usize,
+        #[arg(long, default_value = "agent", value_parser = ["agent", "fast-batch"])]
+        mode: String,
         #[arg(long)]
         json: bool,
     },
@@ -81,6 +95,8 @@ enum Commands {
         api_key: Option<String>,
         #[arg(long)]
         model: Option<String>,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        timeout_secs: Option<u64>,
         #[arg(long)]
         test_llm: bool,
     },
@@ -96,6 +112,84 @@ enum Commands {
     /// 查看某项目的长期规则与待合并变更
     Inspect {
         project: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 按事件时间列出会话
+    List {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        until: Option<String>,
+        #[arg(long)]
+        with_preview: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 搜索会话、事实、长期规则和待合并变更
+    Search {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        query: String,
+        #[arg(long, default_value = "any", value_parser = ["any", "all"])]
+        mode: String,
+        #[arg(long, default_value = "all", value_parser = ["all", "user", "assistant"])]
+        role: String,
+        #[arg(long, default_value = "auto", value_parser = ["auto", "raw", "pruned"])]
+        view: String,
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        until: Option<String>,
+        #[arg(long, default_value_t = 12)]
+        limit: usize,
+        #[arg(long, default_value_t = 3)]
+        max_windows: usize,
+        #[arg(long, default_value_t = 1200)]
+        snippet_chars: usize,
+        #[arg(long)]
+        no_facts: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 读取索引或会话。--stdin-json 接收 JSON 请求数组
+    Read {
+        #[arg(long)]
+        project: String,
+        #[arg(long, required_unless_present = "stdin_json")]
+        target: Vec<String>,
+        #[arg(long, conflicts_with = "target")]
+        stdin_json: bool,
+        #[arg(long, default_value = "all", value_parser = ["all", "user", "assistant"])]
+        role: String,
+        #[arg(long, default_value = "auto", value_parser = ["auto", "raw", "pruned"])]
+        view: String,
+        #[arg(long, default_value_t = 1)]
+        start: usize,
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+        #[arg(long)]
+        around_line: Option<usize>,
+        #[arg(long)]
+        around_block: Option<String>,
+        #[arg(long, default_value_t = 14000)]
+        max_chars: usize,
+        #[arg(long, default_value_t = 0)]
+        start_char: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// 按时间线导出全部经 #U# 出处校验的用户原子事实与长期规则
+    Facts {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        until: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -186,15 +280,27 @@ fn main() {
     }
 }
 
+fn project_store(project: &str) -> Result<ProjectStore> {
+    let cfg = load_config()?;
+    let proj = cfg
+        .projects
+        .iter()
+        .find(|p| p.id == project || p.name.eq_ignore_ascii_case(project))
+        .ok_or_else(|| anyhow::anyhow!("未找到项目: {project}"))?;
+    Ok(ProjectStore::new(&cfg.memory_root, &proj.id, &proj.name))
+}
+
 fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Hook { host, event } => {
             let mut input = String::new();
             let _ = io::stdin().read_to_string(&mut input);
-            let payload: Value = serde_json::from_str(input.trim()).unwrap_or_else(|_| Value::Object(Default::default()));
+            let payload: Value = serde_json::from_str(input.trim())
+                .unwrap_or_else(|_| Value::Object(Default::default()));
             let cfg = load_config().unwrap_or_default();
-            let out = handle_hook(&cfg, &host, &event, &payload).unwrap_or_else(|_| serde_json::json!({}));
+            let out = handle_hook(&cfg, &host, &event, &payload)
+                .unwrap_or_else(|_| serde_json::json!({}));
             println!("{}", serde_json::to_string(&out)?);
         }
         Commands::Flag {
@@ -227,12 +333,22 @@ fn run() -> Result<()> {
         Commands::Dream {
             project,
             force,
+            batch_size,
+            max_batches,
+            mode,
             json,
         } => {
             let cfg = load_config()?;
             let opts = DreamOptions {
                 project_id: project,
                 force,
+                batch_size: batch_size as usize,
+                max_batches,
+                mode: if mode == "fast-batch" {
+                    DreamMode::FastBatch
+                } else {
+                    DreamMode::Agent
+                },
                 ..Default::default()
             };
             let reports = run_dream_all(&cfg, &opts, |ev| {
@@ -288,7 +404,11 @@ fn run() -> Result<()> {
                 println!("记忆根目录: {}", cfg.memory_root.display());
                 println!("定时整理: {}", sched.detail);
                 for h in hosts {
-                    let mark = if h.connected { "[已接通]" } else { "[已断开]" };
+                    let mark = if h.connected {
+                        "[已接通]"
+                    } else {
+                        "[已断开]"
+                    };
                     println!("  {} {} - {}", mark, h.display_name, h.detail);
                 }
             }
@@ -318,6 +438,7 @@ fn run() -> Result<()> {
             base_url,
             api_key,
             model,
+            timeout_secs,
             test_llm,
         } => {
             let mut cfg = load_config()?;
@@ -338,13 +459,22 @@ fn run() -> Result<()> {
                 cfg.llm.model = m;
                 changed = true;
             }
+            if let Some(seconds) = timeout_secs {
+                cfg.llm.timeout_secs = seconds;
+                changed = true;
+            }
             if changed {
+                let path = config_path();
+                if path.exists() {
+                    std::fs::copy(&path, path.with_extension("json.bak"))?;
+                }
                 save_config(&cfg)?;
             }
             if test_llm {
                 let msg = test_llm_connection(&cfg.llm)?;
                 println!("{}", serde_json::json!({ "ok": true, "message": msg }));
             } else {
+                cfg.llm.api_key.clear();
                 println!("{}", serde_json::to_string_pretty(&cfg)?);
             }
         }
@@ -385,12 +515,189 @@ fn run() -> Result<()> {
                         "project": proj,
                         "index_path": store.index_path(),
                         "rules": meta.rules,
+                        "retired_rules": meta.retired_rules,
                         "pending": pending,
                         "sessions": meta.sessions
                     }))?
                 );
             } else {
                 println!("{}", std::fs::read_to_string(store.index_path())?);
+            }
+        }
+        Commands::List {
+            project,
+            since,
+            until,
+            with_preview,
+            json,
+        } => {
+            let result = list_sessions(
+                &project_store(&project)?,
+                &ListRequest {
+                    since,
+                    until,
+                    with_preview,
+                },
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                for session in result.sessions {
+                    println!(
+                        "{}  {}  {} ({})",
+                        session.date, session.session_id, session.title, session.total_blocks
+                    );
+                    if let Some(preview) = session.user_preview {
+                        println!("  [USER] {preview}");
+                    }
+                }
+            }
+        }
+        Commands::Search {
+            project,
+            query,
+            mode,
+            role,
+            view,
+            since,
+            until,
+            limit,
+            max_windows,
+            snippet_chars,
+            no_facts,
+            json,
+        } => {
+            let result = search_memory(
+                &project_store(&project)?,
+                &SearchRequest {
+                    query,
+                    mode,
+                    role,
+                    view,
+                    since,
+                    until,
+                    limit,
+                    max_windows,
+                    snippet_chars,
+                    include_facts: !no_facts,
+                },
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                println!(
+                    "扫描 {} 场会话，命中 {} 场",
+                    result.total_sessions_scanned, result.total_matching_sessions
+                );
+                for hit in result.hits {
+                    println!("\n{}  {}  {}", hit.date, hit.title, hit.path);
+                    for window in hit.windows {
+                        println!(
+                            "{} {}  {}",
+                            window.speaker_tag, window.block_id, window.excerpt
+                        );
+                    }
+                }
+                for fact in result.matched_facts {
+                    println!("[USER] {} ({})", fact.text, fact.source_ref);
+                }
+                for rule in result.matched_rules {
+                    println!("[长期规则] {} ({})", rule.text, rule.source_ref);
+                }
+                for change in result.matched_pending {
+                    println!(
+                        "[待合并] {}#{} {}",
+                        change.session_rel_path,
+                        change.block_id,
+                        change.note.as_deref().unwrap_or("")
+                    );
+                }
+            }
+        }
+        Commands::Read {
+            project,
+            target,
+            stdin_json,
+            role,
+            view,
+            start,
+            limit,
+            around_line,
+            around_block,
+            max_chars,
+            start_char,
+            json,
+        } => {
+            let requests: Vec<ReadRequest> = if stdin_json {
+                let mut input = String::new();
+                io::stdin().read_to_string(&mut input)?;
+                serde_json::from_str(input.trim_start_matches('\u{feff}'))?
+            } else {
+                target
+                    .into_iter()
+                    .map(|target| ReadRequest {
+                        target,
+                        role: role.clone(),
+                        view: view.clone(),
+                        start,
+                        limit,
+                        around_line,
+                        around_block: around_block.clone(),
+                        max_chars,
+                        start_char,
+                    })
+                    .collect()
+            };
+            let results = read_memory_batch(&project_store(&project)?, &requests)?;
+            if json || stdin_json {
+                if !stdin_json && results.len() == 1 {
+                    println!("{}", serde_json::to_string_pretty(&results[0])?);
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&results)?);
+                }
+            } else {
+                for result in results {
+                    println!(
+                        "{} [{}] ({}–{}/{})",
+                        result.resolved_path,
+                        result.view_used,
+                        result.start,
+                        result.end,
+                        result.total_lines
+                    );
+                    println!("{}", result.content);
+                    if let Some(line) = result.next_start {
+                        println!(
+                            "下一页 --start {line} --start-char {}",
+                            result.next_start_char.unwrap_or(0)
+                        );
+                    }
+                }
+            }
+        }
+        Commands::Facts {
+            project,
+            since,
+            until,
+            json,
+        } => {
+            let result = list_facts(
+                &project_store(&project)?,
+                &FactsRequest { since, until },
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                println!(
+                    "共 {} 条已校验事实（覆盖 {} 场会话），{} 条活跃长期规则",
+                    result.total_facts,
+                    result.total_sessions_with_facts,
+                    result.rules.len()
+                );
+                for f in result.facts {
+                    let d = f.event_date.as_deref().unwrap_or(&f.session_date);
+                    println!("- [{} | rec:{}] {} ({})", d, f.session_date, f.text, f.source_ref);
+                }
             }
         }
         Commands::Rules { project, cwd, json } => {

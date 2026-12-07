@@ -289,6 +289,7 @@ fn start_dream(
             project_id,
             force,
             cancel,
+            ..Default::default()
         };
         let res = run_dream_all(&cfg, &opts, |ev| {
             let _ = app_clone.emit("dream-progress", &ev);

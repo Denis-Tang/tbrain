@@ -338,11 +338,17 @@ fn execute_check(repo_dir: &Path, spec: &CheckSpec) -> CheckOutcome {
     #[cfg(windows)]
     let output_res = {
         use std::os::windows::process::CommandExt;
-        Command::new("pwsh")
-            .args(["-NoProfile", "-Command", &spec.command])
-            .current_dir(repo_dir)
-            .creation_flags(0x0800_0000)
-            .output()
+        let run_shell = |exe: &str| {
+            Command::new(exe)
+                .args(["-NoProfile", "-Command", &spec.command])
+                .current_dir(repo_dir)
+                .creation_flags(0x0800_0000)
+                .output()
+        };
+        match run_shell("pwsh") {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => run_shell("powershell"),
+            other => other,
+        }
     };
 
     #[cfg(not(windows))]

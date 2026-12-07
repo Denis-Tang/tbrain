@@ -1,8 +1,8 @@
 use crate::config::{ProjectConfig, TbrainConfig};
 use crate::role::{detect_role, AgentRole};
-use crate::storage::ProjectStore;
+use crate::storage::{parse_flexible_timestamp, ProjectStore};
 use anyhow::Result;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
@@ -35,12 +35,13 @@ pub fn handle_hook(cfg: &TbrainConfig, host: &str, event: &str, payload: &Value)
     let store = ProjectStore::new(&cfg.memory_root, &project.id, &project.name);
     let _guard = store.lock()?;
     store.ensure_initialized()?;
-    let now = Utc::now();
+    let now = extract_event_timestamp(payload).unwrap_or_else(Utc::now);
 
     match event {
         "session_start" | "post_compact" => {
             let rec = store.get_or_create_session(host, &host_session_id, now)?;
-            let context = build_startup_context(&store, project, &rec.session_id, host, &host_session_id)?;
+            let context =
+                build_startup_context(&store, project, &rec.session_id, host, &host_session_id)?;
             Ok(wrap_host_output(host, event, &context))
         }
         "user_prompt" | "pre_invocation" => {
@@ -53,8 +54,13 @@ pub fn handle_hook(cfg: &TbrainConfig, host: &str, event: &str, payload: &Value)
             let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
             if let Some(rec) = state.by_host_key.get(&host_key) {
                 if rec.last_round == 1 && event == "pre_invocation" {
-                    let context =
-                        build_startup_context(&store, project, &rec.session_id, host, &host_session_id)?;
+                    let context = build_startup_context(
+                        &store,
+                        project,
+                        &rec.session_id,
+                        host,
+                        &host_session_id,
+                    )?;
                     return Ok(wrap_host_output(host, event, &context));
                 }
             }
@@ -81,6 +87,21 @@ pub fn handle_hook(cfg: &TbrainConfig, host: &str, event: &str, payload: &Value)
         }
         _ => Ok(json!({})),
     }
+}
+
+pub fn extract_event_timestamp(payload: &Value) -> Option<DateTime<Utc>> {
+    [
+        "timestamp",
+        "session_date",
+        "sessionDate",
+        "event_at",
+        "eventAt",
+        "created_at",
+        "createdAt",
+    ]
+    .iter()
+    .filter_map(|key| payload.get(key).and_then(Value::as_str))
+    .find_map(parse_flexible_timestamp)
 }
 
 pub fn build_startup_context(
@@ -137,12 +158,25 @@ pub fn build_startup_context(
             }
             lines.push(item);
         }
-        lines.push("读取记忆时，如涉及上述主题，请优先查看对应打标文档的具体轮次原话。".to_string());
+        lines
+            .push("读取记忆时，如涉及上述主题，请优先查看对应打标文档的具体轮次原话。".to_string());
     }
 
     lines.push(format!(
         "【确定性命令】\n- 查询当前已仲裁规则与功能地图：`tbrain rules --project \"{}\"`\n- 本轮决策与旧规则冲突/新增/撤销时打标：`tbrain flag --project \"{}\" --host-key \"{}\" --kind conflict|new|revoke`\n- 任务收尾必跑确定性门禁与棘轮验货：`tbrain verify --project \"{}\"`",
         project.id, project.id, host_key, project.id
+    ));
+    let total_facts: usize = meta.sessions.iter().map(|s| s.key_facts.len()).sum();
+    let facts_hint = if total_facts > 0 {
+        format!(
+            "\n- 已索引 {total_facts} 条历史事实摘要（通过 `search` 按需命中，关键细节请用 `read` 核对原话）"
+        )
+    } else {
+        String::new()
+    };
+    lines.push(format!(
+        "- 会话目录：`tbrain list --project \"{id}\" --json`{facts_hint}\n- 搜索记忆：`tbrain search --project \"{id}\" --query \"<关键词>\" --role all|user|assistant --json`\n- 读取原话：`tbrain read --project \"{id}\" --target \"<path_or_session_id>\" --role all|user|assistant --json`\n请区分 [USER] 原话与 [ASSISTANT] 回复，助手估算不能作为用户事实。",
+        id = project.id
     ));
 
     Ok(lines.join("\n"))
@@ -214,9 +248,8 @@ fn extract_session_id(payload: &Value, cwd: &str) -> String {
 fn extract_prompt(payload: &Value) -> String {
     for key in ["prompt", "lastUserInput", "user_prompt", "message"] {
         if let Some(s) = payload.get(key).and_then(|v| v.as_str()) {
-            let t = s.trim();
-            if !t.is_empty() {
-                return t.to_string();
+            if !s.trim().is_empty() {
+                return s.to_string();
             }
         }
     }
@@ -232,9 +265,8 @@ fn extract_assistant_reply(payload: &Value) -> String {
         "response",
     ] {
         if let Some(s) = payload.get(key).and_then(|v| v.as_str()) {
-            let t = s.trim();
-            if !t.is_empty() {
-                return t.to_string();
+            if !s.trim().is_empty() {
+                return s.to_string();
             }
         }
     }

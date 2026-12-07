@@ -1,6 +1,6 @@
 use crate::config::atomic_write;
 use anyhow::{anyhow, Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
@@ -50,6 +50,26 @@ pub struct LongTermRule {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetiredRule {
+    pub id: String,
+    pub text: String,
+    pub source_ref: String,
+    pub retired_at: String,
+    #[serde(default)]
+    pub superseded_by: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionFact {
+    pub text: String,
+    pub source_ref: String,
+    #[serde(default)]
+    pub event_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionIndexEntry {
     pub session_id: String,
     pub date: String,
@@ -58,6 +78,25 @@ pub struct SessionIndexEntry {
     #[serde(default)]
     pub pruned_rel_path: Option<String>,
     pub host: String,
+    #[serde(default)]
+    pub event_at: Option<String>,
+    #[serde(default)]
+    pub recorded_at: Option<String>,
+    #[serde(default)]
+    pub dreamed_at: Option<String>,
+    #[serde(default)]
+    pub key_facts: Vec<SessionFact>,
+    #[serde(default)]
+    pub entities: Vec<String>,
+}
+
+impl SessionIndexEntry {
+    pub(crate) fn event_time(&self) -> Option<DateTime<Utc>> {
+        self.event_at
+            .as_deref()
+            .and_then(parse_flexible_timestamp)
+            .or_else(|| parse_flexible_timestamp(&self.date))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,7 +131,7 @@ pub struct MessageBlock {
     pub content: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParsedSession {
     pub session_id: String,
     pub host: String,
@@ -101,6 +140,8 @@ pub struct ParsedSession {
     pub title: String,
     pub change_lines: Vec<String>,
     pub blocks: Vec<MessageBlock>,
+    #[serde(skip)]
+    original: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -188,9 +229,12 @@ impl ProjectStore {
     }
 
     pub fn write_index_and_meta(&self, meta: &IndexMeta) -> Result<()> {
-        let meta_json = serde_json::to_string_pretty(meta)?;
+        let mut meta = meta.clone();
+        meta.sessions
+            .sort_by_cached_key(|s| std::cmp::Reverse((s.event_time(), s.session_id.clone())));
+        let meta_json = serde_json::to_string_pretty(&meta)?;
         atomic_write(&self.index_meta_path(), meta_json.as_bytes())?;
-        let md = render_index_markdown(&self.project_name, meta);
+        let md = render_index_markdown(&self.project_name, &meta);
         atomic_write(&self.index_path(), md.as_bytes())?;
         Ok(())
     }
@@ -236,7 +280,7 @@ impl ProjectStore {
         let mut state = self.load_active_state()?;
         let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
         if let Some(rec) = state.by_host_key.get_mut(&host_key) {
-            rec.last_activity_at = now.to_rfc3339();
+            rec.last_activity_at = Utc::now().to_rfc3339();
             let cloned = rec.clone();
             state.latest_host_key = Some(host_key);
             self.save_active_state(&state)?;
@@ -260,6 +304,7 @@ impl ProjectStore {
             title: format!("{} 会话 ({})", host, now.format("%m-%d %H:%M")),
             change_lines: Vec::new(),
             blocks: Vec::new(),
+            original: None,
         };
         atomic_write(&abs_path, render_session_markdown(&parsed).as_bytes())?;
 
@@ -274,6 +319,11 @@ impl ProjectStore {
                 raw_rel_path: rel_path.clone(),
                 pruned_rel_path: None,
                 host: host.to_string(),
+                event_at: Some(now.to_rfc3339()),
+                recorded_at: Some(Utc::now().to_rfc3339()),
+                dreamed_at: None,
+                key_facts: Vec::new(),
+                entities: Vec::new(),
             },
         );
         self.write_index_and_meta(&meta)?;
@@ -287,7 +337,7 @@ impl ProjectStore {
             last_round: 0,
             last_user_block_id: None,
             last_user_timestamp: None,
-            last_activity_at: now.to_rfc3339(),
+            last_activity_at: Utc::now().to_rfc3339(),
             transcript_cursor: 0,
         };
         state.by_host_key.insert(host_key.clone(), rec.clone());
@@ -310,7 +360,8 @@ impl ProjectStore {
         }
         let mut rec = self.get_or_create_session(host, host_session_id, timestamp)?;
         let abs_path = self.root.join(&rec.session_rel_path);
-        let mut parsed = read_and_parse_session(&abs_path)?;
+        let mut raw = fs::read_to_string(&abs_path)?;
+        let parsed = parse_session_markdown(&raw)?;
 
         // Idempotent dedup: skip if exact same role + content was just recorded.
         if let Some(last) = parsed.blocks.last() {
@@ -342,10 +393,48 @@ impl ProjectStore {
             role: role.to_string(),
             round,
             timestamp: timestamp.to_rfc3339(),
-            content: trimmed.to_string(),
+            content: content.to_string(),
         };
-        parsed.blocks.push(block.clone());
-        atomic_write(&abs_path, render_session_markdown(&parsed).as_bytes())?;
+        let new_title = (role == "user"
+            && !parsed.blocks.iter().any(|b| b.role == "user")
+            && is_default_session_title(&parsed.title))
+        .then(|| derive_auto_title(content, 48))
+        .filter(|title| !title.is_empty());
+        if let Some(title) = &new_title {
+            if let Some(end) = raw.find('\n') {
+                let end = end - usize::from(raw[..end].ends_with('\r'));
+                raw.replace_range(..end, &format!("# {title}"));
+            }
+        }
+        if !raw.ends_with("\n\n") && !raw.ends_with("\r\n\r\n") {
+            if !raw.ends_with('\n') {
+                raw.push('\n');
+            }
+            raw.push('\n');
+        }
+        raw.push_str(&format!(
+            "### {} [{}]\n{}\n\n",
+            block.block_id, block.timestamp, block.content
+        ));
+        atomic_write(&abs_path, raw.as_bytes())?;
+        let mut meta = self.load_index_meta()?;
+        if let Some(entry) = meta
+            .sessions
+            .iter_mut()
+            .find(|s| s.session_id == rec.session_id)
+        {
+            let mut index_changed =
+                entry.dreamed_at.take().is_some() | entry.pruned_rel_path.take().is_some();
+            if let Some(title) = new_title {
+                if is_default_session_title(&entry.title) {
+                    entry.title = title;
+                    index_changed = true;
+                }
+            }
+            if index_changed {
+                self.write_index_and_meta(&meta)?;
+            }
+        }
 
         // Update active state
         let mut state = self.load_active_state()?;
@@ -355,7 +444,7 @@ impl ProjectStore {
             rec.last_user_block_id = Some(block_id);
             rec.last_user_timestamp = Some(timestamp.to_rfc3339());
         }
-        rec.last_activity_at = timestamp.to_rfc3339();
+        rec.last_activity_at = Utc::now().to_rfc3339();
         state.by_host_key.insert(host_key.clone(), rec);
         state.latest_host_key = Some(host_key);
         self.save_active_state(&state)?;
@@ -369,7 +458,8 @@ impl ProjectStore {
         change: &PendingChange,
     ) -> Result<()> {
         let abs_path = self.root.join(session_rel_path);
-        let mut parsed = read_and_parse_session(&abs_path)?;
+        let mut raw = fs::read_to_string(&abs_path)?;
+        let (transcript, _) = transcript_layout(&raw);
         let mut line = format!(
             "- [PENDING | {} | {} | id:{}] 第 {} 轮 ({})",
             change.kind.label(),
@@ -388,21 +478,103 @@ impl ProjectStore {
                 line.push_str(&format!(" | 备注: {}", note.trim()));
             }
         }
-        parsed.change_lines.push(line);
-        atomic_write(&abs_path, render_session_markdown(&parsed).as_bytes())?;
+        let transcript = transcript.ok_or_else(|| anyhow!("会话缺少原话区"))?;
+        let changes = raw[..transcript].rfind("\n## 变更区").unwrap_or(0);
+        if let Some(blank) = raw[changes..transcript].find("\n（无）") {
+            let start = changes + blank + 1;
+            raw.replace_range(start..start + "（无）".len(), &line);
+        } else {
+            raw.insert_str(transcript, &format!("{line}\n\n"));
+        }
+        atomic_write(&abs_path, raw.as_bytes())?;
         Ok(())
+    }
+
+    pub fn validate_source_ref(
+        &self,
+        source_ref: &str,
+        require_user_block: bool,
+    ) -> std::result::Result<(String, String), String> {
+        let normalized = source_ref.trim().replace('\\', "/");
+        let (path, id) = normalized.split_once('#').ok_or("来源缺少 #block_id")?;
+        if !path.starts_with("sessions/")
+            || !path.ends_with(".md")
+            || path.contains("..")
+            || !is_block_id(id)
+        {
+            return Err(format!("无效的会话来源: {source_ref}"));
+        }
+        let absolute = self
+            .resolve_memory_file(path)
+            .map_err(|err| err.to_string())?;
+        let parsed = read_and_parse_session(&absolute).map_err(|err| err.to_string())?;
+        let block = parsed
+            .blocks
+            .iter()
+            .find(|block| block.block_id == id)
+            .ok_or_else(|| format!("来源块不存在: {source_ref}"))?;
+        if require_user_block && block.role != "user" {
+            return Err(format!("来源必须是用户块: {source_ref}"));
+        }
+        Ok((path.to_string(), id.to_string()))
+    }
+
+    pub(crate) fn resolve_memory_file(&self, relative: &str) -> Result<PathBuf> {
+        if !is_safe_relative_path(relative) {
+            return Err(anyhow!("无效的记忆路径: {relative}"));
+        }
+        let root = self.root.canonicalize()?;
+        let base = match relative.split_once('/') {
+            Some((kind @ ("sessions" | "pruned"), _)) => root.join(kind),
+            None if relative == "INDEX.md" => root,
+            _ => return Err(anyhow!("无效的记忆路径: {relative}")),
+        };
+        let path = self
+            .root
+            .join(relative)
+            .canonicalize()
+            .with_context(|| format!("记忆文件不存在: {relative}"))?;
+        if !path.starts_with(base) || !path.is_file() {
+            return Err(anyhow!("无效的记忆文件: {relative}"));
+        }
+        Ok(path)
+    }
+
+    pub fn mark_session_dreamed(&self, session_id: &str, at: DateTime<Utc>) -> Result<()> {
+        let mut meta = self.load_index_meta()?;
+        let entry = meta
+            .sessions
+            .iter_mut()
+            .find(|s| s.session_id == session_id)
+            .ok_or_else(|| anyhow!("找不到会话索引: {session_id}"))?;
+        entry.dreamed_at = Some(at.to_rfc3339());
+        self.write_index_and_meta(&meta)
     }
 
     pub fn protected_blocks_for_session(&self, session_id: &str) -> Result<BTreeSet<String>> {
         let mut protected = BTreeSet::new();
         // 1. Referenced by any long-term rule in INDEX.md
         let meta = self.load_index_meta()?;
-        for rule in &meta.rules {
-            if rule.source_ref.contains(session_id) {
-                if let Some((_, frag)) = rule.source_ref.split_once('#') {
-                    let bid = frag.split_whitespace().next().unwrap_or(frag).trim();
-                    if !bid.is_empty() {
-                        protected.insert(bid.to_string());
+        let entry = meta.sessions.iter().find(|s| s.session_id == session_id);
+        if let Some(entry) = entry {
+            let raw_path = entry.raw_rel_path.replace('\\', "/");
+            let sources = meta
+                .rules
+                .iter()
+                .map(|r| &r.source_ref)
+                .chain(meta.retired_rules.iter().map(|r| &r.source_ref))
+                .chain(
+                    meta.sessions
+                        .iter()
+                        .flat_map(|s| s.key_facts.iter())
+                        .map(|f| &f.source_ref),
+                );
+            for source in sources {
+                let normalized = source.trim().replace('\\', "/");
+                if let Some((path, id)) = normalized.split_once('#') {
+                    let id = id.split_whitespace().next().unwrap_or("");
+                    if path == raw_path && is_block_id(id) {
+                        protected.insert(id.to_string());
                     }
                 }
             }
@@ -414,16 +586,24 @@ impl ProjectStore {
             }
         }
         // 3. Referenced in session's own 变更区
-        if let Some(entry) = meta.sessions.iter().find(|s| s.session_id == session_id) {
+        if let Some(entry) = entry {
             let abs = self.root.join(&entry.raw_rel_path);
             if abs.exists() {
                 let parsed = read_and_parse_session(&abs)?;
                 for line in &parsed.change_lines {
-                    if let Some(start) = line.find('(') {
-                        if let Some(end) = line[start + 1..].find(')') {
-                            let bid = line[start + 1..start + 1 + end].trim();
-                            if bid.starts_with('U') || bid.starts_with('A') {
-                                protected.insert(bid.to_string());
+                    for reference in line.split('#').skip(1) {
+                        let id = reference
+                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                            .next()
+                            .unwrap_or("");
+                        if is_block_id(id) {
+                            protected.insert(id.to_string());
+                        }
+                    }
+                    for part in line.split('(').skip(1) {
+                        if let Some((id, _)) = part.split_once(')') {
+                            if is_block_id(id.trim()) {
+                                protected.insert(id.trim().to_string());
                             }
                         }
                     }
@@ -449,7 +629,12 @@ impl ProjectStore {
             .cloned()
             .ok_or_else(|| anyhow!("找不到会话索引: {}", session_id))?;
 
-        let raw_abs = self.root.join(&entry.raw_rel_path);
+        let raw_rel = entry.raw_rel_path.replace('\\', "/");
+        let raw_suffix = raw_rel
+            .strip_prefix("sessions/")
+            .filter(|_| is_safe_relative_path(&raw_rel))
+            .ok_or_else(|| anyhow!("无效的原话路径: {raw_rel}"))?;
+        let raw_abs = self.resolve_memory_file(&raw_rel)?;
         let parsed = read_and_parse_session(&raw_abs)?;
         let protected = self.protected_blocks_for_session(session_id)?;
 
@@ -465,20 +650,21 @@ impl ProjectStore {
         let mut skipped_protected = Vec::new();
 
         for r in ranges {
-            let Some(&s_idx) = id_to_idx.get(r.start_block.as_str()) else {
-                continue;
-            };
-            let Some(&e_idx) = id_to_idx.get(r.end_block.as_str()) else {
-                continue;
-            };
+            let &s_idx = id_to_idx
+                .get(r.start_block.as_str())
+                .ok_or_else(|| anyhow!("剪辑起始块不存在: {}", r.start_block))?;
+            let &e_idx = id_to_idx
+                .get(r.end_block.as_str())
+                .ok_or_else(|| anyhow!("剪辑结束块不存在: {}", r.end_block))?;
             let (lo, hi) = if s_idx <= e_idx {
                 (s_idx, e_idx)
             } else {
                 (e_idx, s_idx)
             };
             for idx in lo..=hi {
-                let bid = &parsed.blocks[idx].block_id;
-                if protected.contains(bid) {
+                let block = &parsed.blocks[idx];
+                let bid = &block.block_id;
+                if protected.contains(bid) || block.role == "user" {
                     if !skipped_protected.contains(bid) {
                         skipped_protected.push(bid.clone());
                     }
@@ -513,7 +699,10 @@ impl ProjectStore {
         while i < parsed.blocks.len() {
             if !deleted_mask[i] {
                 let b = &parsed.blocks[i];
-                out.push_str(&format!("### {} [{}]\n{}\n\n", b.block_id, b.timestamp, b.content));
+                out.push_str(&format!(
+                    "### {} [{}]\n{}\n\n",
+                    b.block_id, b.timestamp, b.content
+                ));
                 last_kept_id = Some(b.block_id.clone());
                 i += 1;
             } else {
@@ -544,13 +733,32 @@ impl ProjectStore {
             }
         }
 
-        let pruned_rel = entry.raw_rel_path.replacen("sessions/", "pruned/", 1);
+        let pruned_rel = format!("pruned/{raw_suffix}");
         let pruned_abs = self.root.join(&pruned_rel);
+        let pruned_root = self.root.join("pruned");
+        fs::create_dir_all(&pruned_root)?;
+        let expected_root = self.root.canonicalize()?.join("pruned");
+        let parent = pruned_abs
+            .parent()
+            .ok_or_else(|| anyhow!("无效的精简版路径"))?;
+        if pruned_root.canonicalize()? != expected_root {
+            return Err(anyhow!("精简版目录指向项目外部"));
+        }
+        if let Some(existing) = parent.ancestors().find(|dir| dir.exists()) {
+            if !existing.canonicalize()?.starts_with(&expected_root) {
+                return Err(anyhow!("精简版路径越界: {pruned_rel}"));
+            }
+        }
         atomic_write(&pruned_abs, out.as_bytes())?;
 
         // Update index metadata with pruned path
-        if let Some(item) = meta.sessions.iter_mut().find(|s| s.session_id == session_id) {
+        if let Some(item) = meta
+            .sessions
+            .iter_mut()
+            .find(|s| s.session_id == session_id)
+        {
             item.pruned_rel_path = Some(pruned_rel.clone());
+            item.dreamed_at = Some(Utc::now().to_rfc3339());
         }
         self.write_index_and_meta(&meta)?;
 
@@ -568,6 +776,8 @@ pub struct IndexMeta {
     pub rules: Vec<LongTermRule>,
     #[serde(default)]
     pub sessions: Vec<SessionIndexEntry>,
+    #[serde(default)]
+    pub retired_rules: Vec<RetiredRule>,
 }
 
 pub fn sort_pending_newest_first(items: &mut [PendingChange]) {
@@ -599,22 +809,44 @@ pub fn render_index_markdown(project_name: &str, meta: &IndexMeta) -> String {
         out.push_str("（暂无会话记录）\n");
     } else {
         for s in &meta.sessions {
+            out.push_str(&format!("- {} | [{}] {}", s.date, s.host, s.title));
+            if !s.key_facts.is_empty() {
+                out.push_str(&format!(" | {} 条事实", s.key_facts.len()));
+            }
             match &s.pruned_rel_path {
                 Some(pruned) => out.push_str(&format!(
-                    "- {} | [{}] {} | [精简版]({}) | [原话]({})\n",
-                    s.date, s.host, s.title, pruned, s.raw_rel_path
+                    " | [精简版]({}) | [原话]({})\n",
+                    pruned, s.raw_rel_path
                 )),
-                None => out.push_str(&format!(
-                    "- {} | [{}] {} | [原话]({})\n",
-                    s.date, s.host, s.title, s.raw_rel_path
-                )),
+                None => out.push_str(&format!(" | [原话]({})\n", s.raw_rel_path)),
             }
+        }
+    }
+    if !meta.retired_rules.is_empty() {
+        out.push_str("\n## 已退役旧规则\n\n");
+        for rule in &meta.retired_rules {
+            out.push_str(&format!(
+                "- **{}** {} `[来源: {} | 退役: {}]`",
+                rule.id, rule.text, rule.source_ref, rule.retired_at
+            ));
+            if let Some(id) = &rule.superseded_by {
+                out.push_str(&format!(" | 替代: {id}"));
+            }
+            if let Some(reason) = &rule.reason {
+                out.push_str(&format!(" | 原因: {reason}"));
+            }
+            out.push('\n');
         }
     }
     out
 }
 
 pub fn render_session_markdown(session: &ParsedSession) -> String {
+    if let Some(raw) = &session.original {
+        if parse_session(raw) == *session {
+            return raw.clone();
+        }
+    }
     let mut out = String::new();
     out.push_str(&format!("# {}\n\n", session.title));
     out.push_str(&format!(
@@ -633,7 +865,10 @@ pub fn render_session_markdown(session: &ParsedSession) -> String {
     }
     out.push_str("## 会话原话\n\n");
     for b in &session.blocks {
-        out.push_str(&format!("### {} [{}]\n{}\n\n", b.block_id, b.timestamp, b.content));
+        out.push_str(&format!(
+            "### {} [{}]\n{}\n\n",
+            b.block_id, b.timestamp, b.content
+        ));
     }
     out
 }
@@ -645,98 +880,134 @@ pub fn read_and_parse_session(path: &Path) -> Result<ParsedSession> {
 }
 
 pub fn parse_session_markdown(raw: &str) -> Result<ParsedSession> {
+    Ok(parse_session(raw))
+}
+
+fn parse_session(raw: &str) -> ParsedSession {
     let mut title = String::new();
     let mut session_id = String::new();
     let mut host = String::new();
     let mut host_session_id = String::new();
     let mut started_at = String::new();
     let mut change_lines = Vec::new();
-    let mut blocks = Vec::new();
-
-    enum Section {
-        Header,
-        Changes,
-        Transcript,
-    }
-    let mut section = Section::Header;
-    let mut cur_block: Option<MessageBlock> = None;
-
-    for line in raw.lines() {
-        if line.starts_with("# ") && title.is_empty() {
-            title = line[2..].trim().to_string();
-            continue;
-        }
+    let (transcript, layout) = transcript_layout(raw);
+    let mut changes = false;
+    for line in raw[..transcript.unwrap_or(raw.len())].lines() {
         if line.trim() == "## 变更区" {
-            section = Section::Changes;
+            changes = true;
             continue;
         }
-        if line.trim() == "## 会话原话" {
-            section = Section::Transcript;
-            continue;
-        }
-
-        match section {
-            Section::Header => {
-                if let Some(val) = extract_meta(line, "session_id") {
-                    session_id = val;
-                } else if let Some(val) = extract_meta(line, "host") {
-                    host = val;
-                } else if let Some(val) = extract_meta(line, "host_session_id") {
-                    host_session_id = val;
-                } else if let Some(val) = extract_meta(line, "started_at") {
-                    started_at = val;
-                }
+        if changes {
+            if line.trim().starts_with("- ") {
+                change_lines.push(line.trim().to_string());
             }
-            Section::Changes => {
-                let t = line.trim();
-                if t.starts_with("- ") {
-                    change_lines.push(t.to_string());
-                }
-            }
-            Section::Transcript => {
-                if let Some(rest) = line.strip_prefix("### ") {
-                    if let Some(mut b) = cur_block.take() {
-                        b.content = b.content.trim().to_string();
-                        blocks.push(b);
-                    }
-                    if let Some((bid, ts)) = parse_block_header(rest) {
-                        let role = if bid.starts_with('U') {
-                            "user"
-                        } else {
-                            "assistant"
-                        };
-                        let round = parse_round_from_block_id(&bid);
-                        cur_block = Some(MessageBlock {
-                            block_id: bid,
-                            role: role.to_string(),
-                            round,
-                            timestamp: ts,
-                            content: String::new(),
-                        });
-                    }
-                } else if let Some(b) = cur_block.as_mut() {
-                    if !b.content.is_empty() {
-                        b.content.push('\n');
-                    }
-                    b.content.push_str(line);
-                }
-            }
+        } else if line.starts_with("# ") && title.is_empty() {
+            title = line[2..].trim().to_string();
+        } else if let Some(val) = extract_meta(line, "session_id") {
+            session_id = val;
+        } else if let Some(val) = extract_meta(line, "host") {
+            host = val;
+        } else if let Some(val) = extract_meta(line, "host_session_id") {
+            host_session_id = val;
+        } else if let Some(val) = extract_meta(line, "started_at") {
+            started_at = val;
         }
     }
-    if let Some(mut b) = cur_block.take() {
-        b.content = b.content.trim().to_string();
-        blocks.push(b);
-    }
 
-    Ok(ParsedSession {
+    ParsedSession {
         session_id,
         host,
         host_session_id,
         started_at,
         title,
         change_lines,
-        blocks,
-    })
+        blocks: layout
+            .into_iter()
+            .map(|span| {
+                let role = if span.id.starts_with('U') {
+                    "user"
+                } else {
+                    "assistant"
+                };
+                let body = &raw[span.body..span.end];
+                // Writers add two line endings after each block. Preserve all body whitespace.
+                let content = body
+                    .strip_suffix("\n\n")
+                    .or_else(|| body.strip_suffix("\r\n\r\n"))
+                    .unwrap_or(body);
+                MessageBlock {
+                    round: parse_round_from_block_id(&span.id),
+                    block_id: span.id,
+                    timestamp: span.timestamp,
+                    role: role.to_string(),
+                    content: content.to_string(),
+                }
+            })
+            .collect(),
+        original: Some(raw.to_string()),
+    }
+}
+
+pub(crate) struct BlockSpan {
+    pub id: String,
+    pub timestamp: String,
+    pub header: usize,
+    pub body: usize,
+    pub end: usize,
+    pub line: usize,
+}
+
+pub(crate) fn transcript_layout(raw: &str) -> (Option<usize>, Vec<BlockSpan>) {
+    let mut transcript = None;
+    let mut pruned = false;
+    let mut blocks: Vec<BlockSpan> = Vec::new();
+    let mut offset = 0;
+    for (index, chunk) in raw.split_inclusive('\n').enumerate() {
+        let start = offset;
+        offset += chunk.len();
+        let line = chunk.trim_end_matches(['\r', '\n']);
+        if transcript.is_none() {
+            match line.trim() {
+                "## 会话原话" => transcript = Some(start),
+                "## 会话原话（只删不改精简版）" => {
+                    transcript = Some(start);
+                    pruned = true;
+                }
+                _ => {}
+            }
+        } else if let Some((id, timestamp)) = line.strip_prefix("### ").and_then(parse_block_header)
+        {
+            if let Some(previous) = blocks.last_mut() {
+                previous.end = previous.end.min(start);
+            }
+            blocks.push(BlockSpan {
+                id,
+                timestamp,
+                header: start,
+                body: offset,
+                end: raw.len(),
+                line: index + 1,
+            });
+        } else if pruned
+            && line.starts_with("> [已省略：")
+            && line.ends_with(']')
+            && (raw[..start].ends_with("\n\n") || raw[..start].ends_with("\r\n\r\n"))
+            && raw[offset..]
+                .trim_start_matches(['\r', '\n'])
+                .lines()
+                .next()
+                .is_none_or(|next| {
+                    next.strip_prefix("### ")
+                        .and_then(parse_block_header)
+                        .is_some()
+                })
+        {
+            if let Some(previous) = blocks.last_mut() {
+                previous.end = previous.end.min(start);
+            }
+        }
+    }
+    (transcript, blocks)
 }
 
 fn extract_meta(line: &str, key: &str) -> Option<String> {
@@ -746,15 +1017,115 @@ fn extract_meta(line: &str, key: &str) -> Option<String> {
 }
 
 fn parse_block_header(rest: &str) -> Option<(String, String)> {
-    let lb = rest.find('[')?;
-    let rb = rest[lb + 1..].find(']')?;
-    let bid = rest[..lb].trim().to_string();
-    let ts = rest[lb + 1..lb + 1 + rb].trim().to_string();
-    if bid.is_empty() {
-        None
+    let (id, tail) = rest.split_once(char::is_whitespace)?;
+    let timestamp = tail
+        .trim_start()
+        .strip_prefix('[')?
+        .trim_end()
+        .strip_suffix(']')?;
+    let bytes = timestamp.as_bytes();
+    (is_block_id(id)
+        && bytes.len() >= 10
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && bytes[4] == b'-'
+        && !timestamp.contains([']', '\r', '\n'])
+        && parse_flexible_timestamp(timestamp).is_some())
+    .then(|| (id.to_string(), timestamp.to_string()))
+}
+
+fn is_block_id(id: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if let Some(user) = id.strip_prefix('U') {
+        digits(user)
+    } else if let Some(assistant) = id.strip_prefix('A') {
+        assistant
+            .split_once('-')
+            .map_or_else(|| digits(assistant), |(a, b)| digits(a) && digits(b))
     } else {
-        Some((bid, ts))
+        false
     }
+}
+
+pub(crate) fn is_safe_relative_path(path: &str) -> bool {
+    !path.contains([':', '\\', '\0'])
+        && path.split('/').all(|part| {
+            !part.is_empty() && part != "." && part != ".." && !part.ends_with(['.', ' '])
+        })
+}
+
+pub fn parse_flexible_timestamp(raw: &str) -> Option<DateTime<Utc>> {
+    let raw = raw.trim();
+    if let Ok(timestamp) = DateTime::parse_from_rfc3339(raw) {
+        return Some(timestamp.with_timezone(&Utc));
+    }
+    let (date, rest) = raw.split_once(' ').unwrap_or((raw, ""));
+    let date_format = if date.contains('/') {
+        "%Y/%m/%d"
+    } else {
+        "%Y-%m-%d"
+    };
+    let date = NaiveDate::parse_from_str(date, date_format).ok()?;
+    let mut time = rest.trim();
+    if let Some(day) = time.strip_prefix('(') {
+        let (day, tail) = day.split_once(')')?;
+        if date_format != "%Y/%m/%d"
+            || !["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].contains(&day)
+            || !tail.starts_with(' ')
+        {
+            return None;
+        }
+        time = tail.trim();
+        if time.is_empty() {
+            return None;
+        }
+    }
+    if time.is_empty() {
+        return Some(date.and_hms_opt(0, 0, 0)?.and_utc());
+    }
+    let time = ["%H:%M:%S", "%H:%M"]
+        .iter()
+        .find_map(|format| chrono::NaiveTime::parse_from_str(time, format).ok())?;
+    Some(NaiveDateTime::new(date, time).and_utc())
+}
+
+pub fn is_default_session_title(title: &str) -> bool {
+    let title = title.trim();
+    title.is_empty()
+        || title.rsplit_once(" 会话 (").is_some_and(|(host, date)| {
+            !host.is_empty()
+                && date.strip_suffix(')').is_some_and(|t| {
+                    NaiveDateTime::parse_from_str(&format!("2000-{t}"), "%Y-%m-%d %H:%M").is_ok()
+                })
+        })
+}
+
+pub fn derive_auto_title(first_user_msg: &str, max_chars: usize) -> String {
+    let compact = first_user_msg
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let Some((end, _)) = compact.char_indices().nth(max_chars) else {
+        return compact;
+    };
+    let prefix = &compact[..end];
+    let boundary = prefix
+        .char_indices()
+        .skip(max_chars * 2 / 3)
+        .filter_map(|(i, c)| {
+            if c.is_whitespace() {
+                Some(i)
+            } else if matches!(
+                c,
+                ',' | '.' | ':' | ';' | '!' | '?' | '，' | '。' | '：' | '；' | '！' | '？' | '、'
+            ) {
+                Some(i + c.len_utf8())
+            } else {
+                None
+            }
+        })
+        .last()
+        .unwrap_or(end);
+    prefix[..boundary].trim_end().to_string()
 }
 
 fn parse_round_from_block_id(bid: &str) -> u32 {
@@ -779,11 +1150,21 @@ mod tests {
         let t2 = Utc.with_ymd_and_hms(2026, 12, 6, 10, 1, 0).unwrap();
         let t3 = Utc.with_ymd_and_hms(2026, 12, 6, 10, 2, 0).unwrap();
 
-        store.append_message("antigravity", "conv-1", "user", "第一轮重要需求", t1).unwrap();
-        store.append_message("antigravity", "conv-1", "assistant", "第一轮回复", t1).unwrap();
-        store.append_message("antigravity", "conv-1", "user", "第二轮报错试错", t2).unwrap();
-        store.append_message("antigravity", "conv-1", "assistant", "第二轮试错回复", t2).unwrap();
-        store.append_message("antigravity", "conv-1", "user", "第三轮最终定稿规则", t3).unwrap();
+        store
+            .append_message("antigravity", "conv-1", "user", "第一轮重要需求", t1)
+            .unwrap();
+        store
+            .append_message("antigravity", "conv-1", "assistant", "第一轮回复", t1)
+            .unwrap();
+        store
+            .append_message("antigravity", "conv-1", "user", "第二轮报错试错", t2)
+            .unwrap();
+        store
+            .append_message("antigravity", "conv-1", "assistant", "第二轮试错回复", t2)
+            .unwrap();
+        store
+            .append_message("antigravity", "conv-1", "user", "第三轮最终定稿规则", t3)
+            .unwrap();
 
         let state = store.load_active_state().unwrap();
         let rec = state.by_host_key.get("antigravity:conv-1").unwrap();
@@ -811,14 +1192,18 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(res.removed_blocks, 3); // A1, U2, A2
-        assert_eq!(res.skipped_protected, vec!["U3".to_string()]);
+        assert_eq!(res.removed_blocks, 2); // A1, A2 (all user blocks U2, U3 are protected!)
+        assert_eq!(
+            res.skipped_protected,
+            vec!["U2".to_string(), "U3".to_string()]
+        );
 
         let pruned_text = fs::read_to_string(store.root.join(&res.pruned_rel_path)).unwrap();
         assert!(pruned_text.contains("第一轮重要需求"));
-        assert!(pruned_text.contains("> [已省略：A1 ~ A2（共 3 段），接续自 U1]"));
+        assert!(pruned_text.contains("第二轮报错试错"));
         assert!(pruned_text.contains("第三轮最终定稿规则"));
-        assert!(!pruned_text.contains("第二轮报错试错"));
+        assert!(!pruned_text.contains("第一轮回复"));
+        assert!(!pruned_text.contains("第二轮试错回复"));
 
         // Raw file must remain 100% untouched!
         let raw_text = fs::read_to_string(store.root.join(&rec.session_rel_path)).unwrap();

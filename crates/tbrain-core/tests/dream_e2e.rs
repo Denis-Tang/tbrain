@@ -169,7 +169,7 @@ fn built_in_tiny_dreaming_agent_full_closed_loop() {
     .unwrap();
 
     assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].pruned_blocks, 2); // A1 and U2
+    assert_eq!(reports[0].pruned_blocks, 1); // Only A1 pruned; user block U2 is strictly protected
     assert_eq!(reports[0].rules_count, 1);
     assert_eq!(reports[0].pending_cleared, 1);
     assert!(progress_events.iter().any(|e| e.done && e.percent == 100));
@@ -185,7 +185,8 @@ fn built_in_tiny_dreaming_agent_full_closed_loop() {
 
     let pruned_rel = rec.session_rel_path.replacen("sessions/", "pruned/", 1);
     let pruned_md = fs::read_to_string(store.root.join(&pruned_rel)).unwrap();
-    assert!(pruned_md.contains("> [已省略：A1 ~ U2（共 2 段），接续自 U1]"));
+    assert!(pruned_md.contains("> [已省略：A1（共 1 段），接续自 U1]"));
+    assert!(pruned_md.contains("再试一次还是报错"));
     assert!(pruned_md.contains("定死规矩：导出放宽到 10 分钟，超时仅告警"));
     assert!(!pruned_md.contains("这是一段冗长的报错排查"));
 

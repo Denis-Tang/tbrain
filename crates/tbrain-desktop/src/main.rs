@@ -5,19 +5,22 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_updater::UpdaterExt;
+use tbrain_core::contract::{contract_path, write_default_contract};
 use tbrain_core::config::{load_config, save_config, ProjectConfig, TbrainConfig};
 use tbrain_core::dream::{
-    run_dream_all, test_llm_connection, DreamOptions, DreamProgressEvent, DreamProjectReport,
+    dreaming_enabled, ensure_dreaming_enabled, run_dream_all, test_llm_connection, DreamOptions, DreamProgressEvent, DreamProjectReport,
 };
 use tbrain_core::hosts::{
     connect_host, disconnect_host, status_all, HostActionResult, HostStatus, ALL_HOSTS,
 };
-use tbrain_core::rules::{resolve_effective_rules, EffectiveRulesReport};
+use tbrain_core::rules::{resolve_effective_rules, review_candidate_rule, EffectiveRulesReport};
 use tbrain_core::scheduler::{query_windows_schedule, sync_windows_schedule, ScheduleStatus};
 use tbrain_core::storage::{LongTermRule, PendingChange, ProjectStore, SessionIndexEntry};
 use tbrain_core::verify::{
-    approve_ratchet, load_latest_verify, run_verify, RatchetState, VerificationArtifact,
+    approve_ratchet, load_latest_verify, resolve_project_and_repo, run_verify, RatchetState,
+    VerificationArtifact,
 };
 
 struct AppState {
@@ -43,6 +46,7 @@ struct OverviewPayload {
     config: TbrainConfig,
     hosts: Vec<HostStatus>,
     dream_running: bool,
+    dreaming_enabled: bool,
     last_reports: Vec<DreamProjectReport>,
 }
 
@@ -84,6 +88,7 @@ fn build_overview_fast(
         config: cfg,
         hosts,
         dream_running,
+        dreaming_enabled: dreaming_enabled(),
         last_reports,
     })
 }
@@ -135,6 +140,97 @@ async fn disconnect_all_hosts() -> Result<Vec<HostActionResult>, String> {
     .map_err(|e| e.to_string())?
 }
 
+/// Re-point hooks of connected-but-stale hosts at the current tbrain.exe
+/// (needed after Tbrain is installed to a new location).
+#[tauri::command]
+async fn repair_hosts() -> Result<Vec<HostActionResult>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let exe = resolve_cli_exe();
+        let mut results = Vec::new();
+        for st in status_all(&exe) {
+            if st.status == "stale" {
+                results.push(connect_host(&st.host, &exe).map_err(|e| e.to_string())?);
+            }
+        }
+        Ok(results)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Create `.tbrain/contract.toml` template in the project's repo (no-op if it exists).
+#[tauri::command]
+async fn init_contract(project_id: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config().map_err(|e| e.to_string())?;
+        let (proj, repo_dir) =
+            resolve_project_and_repo(&cfg, &project_id, None).map_err(|e| e.to_string())?;
+        if !repo_dir.is_dir() {
+            return Err(format!(
+                "工作目录不存在：{}，请先在项目里改成真实的仓库路径",
+                repo_dir.display()
+            ));
+        }
+        if contract_path(&repo_dir).exists() {
+            return Ok(contract_path(&repo_dir).display().to_string());
+        }
+        write_default_contract(&repo_dir, &proj.name)
+            .map(|p| p.display().to_string())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct UpdateInfo {
+    current_version: String,
+    version: String,
+    notes: Option<String>,
+    date: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct UpdateProgress {
+    downloaded: u64,
+    total: Option<u64>,
+}
+
+#[tauri::command]
+async fn check_update(app: AppHandle) -> Result<Option<UpdateInfo>, String> {
+    let updater = app.updater().map_err(|e| e.to_string())?;
+    let update = updater.check().await.map_err(|e| format!("检查更新失败：{e}"))?;
+    Ok(update.map(|u| UpdateInfo {
+        current_version: u.current_version.clone(),
+        version: u.version.clone(),
+        notes: u.body.clone(),
+        date: u.date.map(|d| d.to_string()),
+    }))
+}
+
+/// Download, verify signature, run the installer (which closes this app on
+/// Windows and relaunches the new version).
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<(), String> {
+    let updater = app.updater().map_err(|e| e.to_string())?;
+    let Some(update) = updater.check().await.map_err(|e| format!("检查更新失败：{e}"))? else {
+        return Err("已经是最新版本".into());
+    };
+    let emitter = app.clone();
+    let mut downloaded: u64 = 0;
+    update
+        .download_and_install(
+            move |chunk, total| {
+                downloaded += chunk as u64;
+                let _ = emitter.emit("update-progress", UpdateProgress { downloaded, total });
+            },
+            || {},
+        )
+        .await
+        .map_err(|e| format!("安装更新失败：{e}"))?;
+    app.restart();
+}
+
 #[tauri::command]
 async fn get_project_memory(project_id: String) -> Result<ProjectMemoryView, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -182,6 +278,21 @@ async fn approve_project_ratchet(project_id: String) -> Result<RatchetState, Str
     tauri::async_runtime::spawn_blocking(move || {
         let cfg = load_config().map_err(|e| e.to_string())?;
         approve_ratchet(&cfg, &project_id, None).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn review_candidate(
+    project_id: String,
+    candidate_id: String,
+    approve: bool,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cfg = load_config().map_err(|e| e.to_string())?;
+        review_candidate_rule(&cfg, &project_id, None, &candidate_id, approve)
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -244,6 +355,9 @@ async fn sync_schedule(
     run_on_boot: bool,
 ) -> Result<ScheduleStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        if enabled {
+            ensure_dreaming_enabled().map_err(|e| e.to_string())?;
+        }
         let mut cfg = load_config().map_err(|e| e.to_string())?;
         cfg.dream_schedule.enabled = enabled;
         cfg.dream_schedule.time = time;
@@ -262,6 +376,7 @@ fn start_dream(
     project_id: Option<String>,
     force: bool,
 ) -> Result<(), String> {
+    ensure_dreaming_enabled().map_err(|e| e.to_string())?;
     if state
         .dream_running
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -405,15 +520,29 @@ async fn open_path(path: String) -> Result<(), String> {
 
 fn main() {
     tauri::Builder::default()
+        // Must be registered first: a second launch focuses the existing window and exits.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.show();
+                let _ = win.unminimize();
+                let _ = win.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             get_overview,
             get_schedule_status,
             toggle_host,
             disconnect_all_hosts,
+            repair_hosts,
+            init_contract,
+            check_update,
+            install_update,
             get_project_memory,
             run_project_verify,
             approve_project_ratchet,
+            review_candidate,
             save_settings,
             add_project,
             remove_project,

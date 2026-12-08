@@ -81,8 +81,38 @@ pub fn normalize_host_name(raw: &str) -> Result<&'static str> {
 pub fn status_all(exe_path: &Path) -> Vec<HostStatus> {
     ALL_HOSTS
         .iter()
-        .map(|h| status_host(h, exe_path))
+        .map(|h| mark_stale_exe(status_host(h, exe_path), exe_path))
         .collect()
+}
+
+/// A connected host whose hook config no longer references `exe_path`
+/// (e.g. Tbrain was reinstalled or moved) is reported as `stale`.
+fn mark_stale_exe(mut st: HostStatus, exe_path: &Path) -> HostStatus {
+    if !st.connected || !exe_path.is_file() {
+        return st;
+    }
+    let raw = exe_path.display().to_string();
+    let needles: Vec<String> = [
+        raw.clone(),
+        raw.replace('\\', "\\\\"),
+        raw.replace('\\', "/"),
+    ]
+    .into_iter()
+    .map(|s| s.to_lowercase())
+    .collect();
+    let references_current = st.config_paths.iter().any(|p| {
+        fs::read_to_string(p)
+            .map(|text| {
+                let text = text.to_lowercase();
+                needles.iter().any(|n| text.contains(n.as_str()))
+            })
+            .unwrap_or(false)
+    });
+    if !references_current {
+        st.status = "stale".into();
+        st.detail = format!("钩子仍指向旧位置的 tbrain.exe，需要重新接通到 {}", raw);
+    }
+    st
 }
 
 pub fn status_host(host: &str, _exe_path: &Path) -> HostStatus {

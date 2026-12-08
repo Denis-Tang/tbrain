@@ -1,7 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Tbrain",
-  "version": "2.0.0",
   "identifier": "dev.denis.tbrain.v2",
   "build": {
     "frontendDist": "./ui"
@@ -10,6 +9,7 @@
     "withGlobalTauri": true,
     "windows": [
       {
+        "label": "main",
         "title": "Tbrain",
         "width": 1080,
         "height": 720,
@@ -27,10 +27,34 @@
     }
   },
   "bundle": {
-    "active": false,
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "Denis Tang",
+    "shortDescription": "Tbrain 本地记忆外挂与桌面工作台",
+    "copyright": "Apache-2.0",
+    "createUpdaterArtifacts": true,
     "icon": [
       "icons/icon.png",
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["SimpChinese"],
+        "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDNBNDNDRjUyMDQyOEU2QzEKUldUQjVpZ0VVczlET3VXTFYzWHVqMzJtdjBMUXNMdWNVZUhMV29rcnplNTRGQlU1cHlhTGJUQlYK",
+      "endpoints": [
+        "https://github.com/Denis-Tang/tbrain/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

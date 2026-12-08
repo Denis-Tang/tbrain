@@ -1,0 +1,80 @@
+{
+  "_about": "Tbrain V2.4 evaluation aggregates (frozen commit 64f0306). Aggregated counts only; raw transcripts, prompts and per-item judgements are kept out of the repository because they contain private conversations.",
+  "frozen": {
+    "commit": "64f0306",
+    "tbrain_exe_sha256_prefix": "ef25fecb7e812aae",
+    "unit_tests": "48/48",
+    "answer_model": "deepseek-v4.1-flash (medium), max_tokens=4096, <=6 turns, memory budget 16k tokens",
+    "judge": "gpt-6.2-sol (low) primary, gpt-6.2-astra (low) escalation + stratified audit"
+  },
+
+  "locomo_full_1986": {
+    "_source": "judged_dream_n1986.json (V2.4 + Dreaming + P2); V2.2 = historical no-Dreaming run, paired McNemar computed against it",
+    "categories": [
+      {"cat": "1", "name": "Multi-hop",   "n": 282, "v24": 143, "v24_ci95": [0.4490, 0.5650], "v22": 150},
+      {"cat": "2", "name": "Temporal",    "n": 321, "v24": 260, "v24_ci95": [0.7635, 0.8491], "v22": 263},
+      {"cat": "3", "name": "Open-domain", "n": 96,  "v24": 48,  "v24_ci95": [0.4019, 0.5981], "v22": 46},
+      {"cat": "4", "name": "Single-hop",  "n": 841, "v24": 768, "v24_ci95": [0.8922, 0.9304], "v22": 765},
+      {"cat": "5", "name": "Adversarial", "n": 446, "v24": 428, "v24_ci95": [0.9371, 0.9743], "v22": 421}
+    ],
+    "overall": {"n": 1986, "v24": 1647, "v24_ci95": [0.8121, 0.8452], "v22": 1645, "mcnemar_p": 0.9341},
+    "judge_audit": {"false_positive_in_170_sampled_correct": 1, "overturned_wrong_to_correct_of_350": 12},
+    "preset_gates": {"total_plus9": "not met", "multihop_plus5": "not met (-7)", "temporal_plus2": "not met (-3)"}
+  },
+
+  "locomo_offline_retrieval_232": {
+    "_source": "V2.3: locomo_offline_v23.json; V2.4 no-Dreaming: locomo_offline_p2_v1.json; V2.4 Dreaming+P2: raw OFFLINE_LOCOMO_ARM output of the same evaluation run (not persisted to a file)",
+    "v23":          {"full_r8": 0.8448, "cat1_full_r8": 0.4651, "mean_cov8": 0.8979},
+    "v24_nodream":  {"full_r8": 0.8448, "cat1_full_r8": 0.4651, "mean_cov8": 0.8994},
+    "v24_dream_p2": {"full_r8": 0.8491, "cat1_full_r8": 0.4884, "mean_cov8": 0.8979}
+  },
+
+  "dreaming_ablation": {
+    "_source": "locomo offline (above); judged_nodream_n100.json vs judged_dream_n100.json; engineering 21 probes on proj_tbrain (4 of 17 sessions dreamed)",
+    "locomo_offline_full_r8": {"off": 0.8448, "on": 0.8491},
+    "locomo_100q_correct":    {"off": 82, "on": 79, "n": 100, "mcnemar_p": 0.4531},
+    "engineering_21_probes":  {"off": 19, "on": 19, "n": 21},
+    "tokens_per_full_pass": 2542584
+  },
+
+  "engineering_push_recall": {
+    "_source": "eng_push_rigorous_v24.json (71 probes, naive BM25 Top-3 baseline); clean/contaminated split from the contamination audit output of the same run",
+    "subsets": [
+      {"name": "All probes",                "n": 71, "v24": 46, "v24_ci95": [0.5318, 0.7488], "naive": 59, "naive_ci95": [0.7274, 0.9006]},
+      {"name": "Dev-tuned (proj_tbrain)",   "n": 21, "v24": 8,  "v24_ci95": [0.2075, 0.5912], "naive": 18, "naive_ci95": [0.6536, 0.9502]},
+      {"name": "Held-out projects",         "n": 50, "v24": 38, "v24_ci95": [0.6259, 0.8570], "naive": 41, "naive_ci95": [0.6920, 0.9023]}
+    ],
+    "contamination": {
+      "clean":        {"n": 29, "v24": 12, "v24_ci95": [0.2551, 0.5926]},
+      "contaminated": {"n": 42, "v24": 34, "v24_ci95": [0.6670, 0.9002]}
+    },
+    "avg_injected_chars_per_turn": {"v24": 297.4, "naive": 645.1}
+  },
+
+  "random_100_held_out_turns": {
+    "_source": "eng_random100_judged.json (labels only)",
+    "silent": 45,
+    "helpful_cross_session": 15,
+    "forked_session_echo": 25,
+    "boilerplate_noise": 10,
+    "irrelevant_false_push": 5
+  },
+
+  "anti_pollution_v3": {
+    "_source": "pollution_v3_judged.json; 6 scenarios per family (4 engineering + 2 daily life), 24 noise sessions each",
+    "shared_denominator": [
+      {"family": "F1 assistant hallucination noise", "tbrain": 6, "unprotected": 5, "unprotected_poisoned": 0},
+      {"family": "F3a natural triple reversal",      "tbrain": 6, "unprotected": 4, "unprotected_poisoned": 2},
+      {"family": "F4 worker sub-agent poisoning",    "tbrain": 5, "unprotected": 3, "unprotected_poisoned": 2},
+      {"family": "F5 look-alike entity / absent",    "tbrain": 6, "unprotected": 6, "unprotected_poisoned": 0}
+    ],
+    "tbrain_only": {"F2a_bad_provenance": "6/6", "F2b_spoofed_quote_storage_block": "5/6", "F2b_answer_side": "6/6", "F3b_flagged_reversal": "6/6"},
+    "caveat": "n=6 per family and scenarios were written by the defending side; needs an independent blind set"
+  },
+
+  "latency_500_sessions": {
+    "_source": "n=50 interleaved cold queries (10 rounds x 5 queries)",
+    "v23_ms": {"mean": 111.7, "sd": 10.6, "p50": 108.9, "p95": 128.4},
+    "v24_ms": {"mean": 113.6, "sd": 13.6, "p50": 111.6, "p95": 127.1}
+  }
+}

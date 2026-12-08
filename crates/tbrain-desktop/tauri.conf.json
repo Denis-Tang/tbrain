@@ -50,7 +50,7 @@
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDNBNDNDRjUyMDQyOEU2QzEKUldUQjVpZ0VVczlET3VXTFYzWHVqMzJtdjBMUXNMdWNVZUhMV29rcnplNTRGQlU1cHlhTGJUQlYK",
       "endpoints": [
-        "https://github.com/Denis-Tang/tbrain/releases/latest/download/latest.json"
+        "https://github.com/Denis-Tang/tbrain/releases/latest/download/latest-v2.json"
       ],
       "windows": {
         "installMode": "passive"

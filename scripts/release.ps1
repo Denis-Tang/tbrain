@@ -1,13 +1,16 @@
 <#
 .SYNOPSIS
-  构建 Tbrain 安装包（NSIS，含 tbrain.exe 命令行工具）与自动更新清单 latest.json。
+  构建 Tbrain 安装包（NSIS，含 tbrain.exe 命令行工具）与自动更新清单 latest-v2.json。
 
 .DESCRIPTION
   1. 跑测试（可用 -SkipTests 跳过）
   2. 构建 tbrain.exe 并放到 Tauri sidecar 位置
   3. 用更新签名私钥构建并签名安装包
-  4. 生成 latest.json，产物统一放到 dist\release\v<版本>\
+  4. 生成 latest-v2.json，产物统一放到 dist\release\v<版本>\
   5. 加 -Publish 时用 gh 创建 GitHub Release 并上传（默认只构建不发布）
+
+  latest-v2.json 与旧版 0.7.x 使用的 latest.json 刻意区分：两者同在 GitHub 的
+  “最新 Release” 下，旧版客户端读不到 V2 清单，只会提示尚未提供更新信息。
 
   版本号只在根目录 Cargo.toml 的 [workspace.package] version 里改一处。
   私钥默认读取 %USERPROFILE%\.tauri\tbrain-updater.key，可用 -KeyPath 指定。
@@ -79,7 +82,7 @@ New-Item -ItemType Directory -Force $out | Out-Null
 $outFull = (Resolve-Path $out).Path
 if ($outFull -match '[^\x00-\x7F]') {
   Write-Warning ("产物路径含非英文字符：$outFull`n" +
-    "  系统开启了“Beta: 使用 Unicode UTF-8 提供全球语言支持”时，NSIS 安装包放在这类路径下运行会报" +
+    "  系统开启了 [Beta: 使用 Unicode UTF-8 提供全球语言支持] 时，NSIS 安装包放在这类路径下运行会报" +
     " `"Error writing temporary file`"。本机测试请把安装包复制到纯英文路径，或用 -OutDir 指定英文目录。")
 }
 Copy-Item $setup.FullName $out -Force
@@ -98,7 +101,7 @@ $manifest = [ordered]@{
   }
 }
 $json = $manifest | ConvertTo-Json -Depth 5
-[System.IO.File]::WriteAllText((Join-Path (Resolve-Path $out) "latest.json"), $json, (New-Object System.Text.UTF8Encoding $false))
+[System.IO.File]::WriteAllText((Join-Path (Resolve-Path $out) "latest-v2.json"), $json, (New-Object System.Text.UTF8Encoding $false))
 
 Write-Host ""
 Write-Host "==> 产物：$out" -ForegroundColor Green
@@ -107,10 +110,10 @@ Get-ChildItem $out | ForEach-Object { Write-Host "    $($_.Name)  ($([math]::Rou
 if ($Publish) {
   Write-Host "==> 发布到 GitHub Release $tag" -ForegroundColor Cyan
   $noteArg = if ($Notes) { $Notes } else { "Tbrain $version" }
-  gh release create $tag "$out\$assetName" "$out\latest.json" --repo $Repo --title "Tbrain $version" --notes $noteArg
+  gh release create $tag "$out\$assetName" "$out\latest-v2.json" --repo $Repo --title "Tbrain $version" --notes $noteArg
   if ($LASTEXITCODE -ne 0) { throw "发布失败" }
 } else {
   Write-Host ""
   Write-Host "未发布。确认无误后可执行：" -ForegroundColor Yellow
-  Write-Host "  gh release create $tag `"$out\$assetName`" `"$out\latest.json`" --repo $Repo --title `"Tbrain $version`" --notes `"...`""
+  Write-Host "  gh release create $tag `"$out\$assetName`" `"$out\latest-v2.json`" --repo $Repo --title `"Tbrain $version`" --notes `"...`""
 }

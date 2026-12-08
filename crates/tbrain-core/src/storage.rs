@@ -1840,7 +1840,7 @@ mod tests {
     }
     #[test]
     fn extracts_engineering_entities_in_first_seen_order() {
-        let text = r#"检查 D:\仓库集合\src\QueueStore.RS、D:/仓库集合/src/queuestore.rs、
+        let text = r#"检查 D:\工作区\src\QueueStore.RS、D:/工作区/src/queuestore.rs、
             src\retry_policy.toml、wire_queue WireQueue retry-window ERR_QUEUE_FULL E0609。
             HTTP 429, error:502, code 418; tbrain read, cargo check, GIT switch, npm ci, pytest collect.
             https://api.example.com/v2 mirror.example.net 8080 5432 16k 220ms 24h 1.5s.
@@ -1851,7 +1851,7 @@ mod tests {
         assert_eq!(
             extract_engineering_entities(text),
             [
-                "D:/仓库集合/src/QueueStore.RS",
+                "D:/工作区/src/QueueStore.RS",
                 "src/retry_policy.toml",
                 "wire_queue",
                 "WireQueue",

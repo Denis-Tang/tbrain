@@ -5,7 +5,9 @@ use std::io::{self, Read};
 use std::path::PathBuf;
 use tbrain_core::config::{config_path, load_config, save_config};
 use tbrain_core::contract::write_default_contract;
-use tbrain_core::dream::{run_dream_all, test_llm_connection, DreamMode, DreamOptions};
+use tbrain_core::dream::{
+    ensure_dreaming_enabled, run_dream_all, test_llm_connection, DreamMode, DreamOptions,
+};
 use tbrain_core::flag::{record_flag, FlagRequest};
 use tbrain_core::hook::handle_hook;
 use tbrain_core::hosts::{connect_host, disconnect_host, status_all, ALL_HOSTS};
@@ -56,7 +58,8 @@ enum Commands {
         #[arg(long)]
         note: Option<String>,
     },
-    /// 手动或定时触发统一 Dreaming 整理管线（默认单轮结构化提炼 + 遇未解 pending 按需升级工具循环；fast-batch 仅跑单轮提炼）
+    /// [已冻结] 手动或定时触发统一 Dreaming 整理管线（默认单轮结构化提炼 + 遇未解 pending 按需升级工具循环；fast-batch 仅跑单轮提炼）
+    #[command(hide = true)]
     Dream {
         #[arg(long)]
         project: Option<String>,
@@ -100,7 +103,8 @@ enum Commands {
         #[arg(long)]
         test_llm: bool,
     },
-    /// 同步或查询 Windows 夜间定时整理任务
+    /// [已冻结] 同步或查询 Windows 夜间定时整理任务（冻结期间仅允许关闭）
+    #[command(hide = true)]
     Schedule {
         #[arg(long)]
         enable: Option<bool>,
@@ -346,6 +350,7 @@ fn run() -> Result<()> {
             mode,
             json,
         } => {
+            ensure_dreaming_enabled()?;
             let cfg = load_config()?;
             let opts = DreamOptions {
                 project_id: project,
@@ -494,6 +499,10 @@ fn run() -> Result<()> {
             let mut cfg = load_config()?;
             if let Some(e) = enable {
                 cfg.dream_schedule.enabled = e;
+            }
+            if cfg.dream_schedule.enabled {
+                // 冻结期间只允许关闭定时任务
+                ensure_dreaming_enabled()?;
             }
             if let Some(t) = time {
                 cfg.dream_schedule.time = t;

@@ -18,6 +18,33 @@ use std::sync::Arc;
 #[cfg(test)]
 mod tests;
 
+/// Dreaming 暂时冻结：V2.4 评测（LoCoMo 离线检索 +0.43%、100 题配对 82→79、
+/// 工程 21 探针持平）未证明净收益，且单轮全量约耗 254 万 tokens。
+/// 代码与测试保留以便后续打磨；CLI 与桌面端入口在冻结时拒绝运行。
+/// 解冻：改为 `false`，或临时设置环境变量 `TBRAIN_ENABLE_DREAMING=1` 做实验。
+pub const DREAMING_FROZEN: bool = true;
+pub const ENABLE_DREAMING_ENV: &str = "TBRAIN_ENABLE_DREAMING";
+
+pub fn dreaming_enabled() -> bool {
+    !DREAMING_FROZEN
+        || std::env::var(ENABLE_DREAMING_ENV)
+            .map(|v| v.trim() == "1")
+            .unwrap_or(false)
+}
+
+pub fn ensure_dreaming_enabled() -> Result<()> {
+    if dreaming_enabled() {
+        Ok(())
+    } else {
+        bail!(
+            "Dreaming 已冻结（V2.4 评测未证明净收益，待后续打磨）。\
+             flag 产生的待合并变更仍会按最新优先生效。\
+             如需临时实验，请设置环境变量 {}=1",
+            ENABLE_DREAMING_ENV
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DreamProgressEvent {
     pub stage: String,

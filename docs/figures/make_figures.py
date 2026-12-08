@@ -87,67 +87,76 @@ def add_footnote(fig, text: str) -> None:
     fig.text(0.01, -0.02, text, fontsize=8.2, color=NEUTRAL_DARK, ha="left", va="top")
 
 
-# ── 1. LoCoMo 1,986 by category ─────────────────────────────────────────────
+# ── 1. LoCoMo 1,986 by category (Capability Profile, no internal V2.2) ───────
 def fig_locomo() -> None:
     d = DATA["locomo_full_1986"]
-    cats = d["categories"]
-    zh = {
-        "Multi-hop": "多跳推理",
-        "Temporal": "时间推理",
-        "Open-domain": "开放推断",
-        "Single-hop": "单跳检索",
-        "Adversarial": "对抗拒答",
+    ab = DATA["dreaming_ablation"]["locomo_100q_correct"]
+    zh_meta = {
+        "Adversarial": ("对抗拒答", "不胡编未提及事实", BLUE_MAIN),
+        "Single-hop": ("单跳检索", "找回单条历史原话", BLUE_MAIN),
+        "Temporal": ("时间推理", "按先后顺序判断", BLUE_SOFT),
+        "Multi-hop": ("多跳推理", "跨多场拼合线索", "#64748B"),
+        "Open-domain": ("开放推断", "结合上下文联想", "#64748B"),
     }
+    order = ["Adversarial", "Single-hop", "Temporal", "Multi-hop", "Open-domain"]
+    cat_map = {c["name"]: c for c in d["categories"]}
+    cats = [cat_map[name] for name in order]
 
-    fig, ax = plt.subplots(figsize=(8.6, 4.6))
-    fig.subplots_adjust(top=0.80, bottom=0.14, left=0.09, right=0.98)
+    fig, ax = plt.subplots(figsize=(9.2, 4.7))
+    fig.subplots_adjust(top=0.79, bottom=0.18, left=0.08, right=0.98)
 
-    w = 0.35
+    o = d["overall"]
+    overall_pct = o["v24"] / o["n"] * 100
+    ax.axhline(overall_pct, color=AMBER_MAIN, linestyle="--", linewidth=1.35, zorder=2)
+    ax.text(
+        len(cats) - 0.52, overall_pct + 2.0,
+        f"全量总分 {overall_pct:.2f}% ({o['v24']:,}/{o['n']:,})",
+        ha="right", va="bottom", fontsize=8.8, fontweight="bold", color="#9A5B13",
+        bbox={"boxstyle": "round,pad=0.22", "fc": "#FFFBEB", "ec": AMBER_MAIN, "lw": 0.8},
+        zorder=6,
+    )
+
+    w = 0.52
     for i, c in enumerate(cats):
+        title_zh, desc_zh, col = zh_meta[c["name"]]
         p = c["v24"] / c["n"]
-        q = c["v22"] / c["n"]
         ci_hi = c["v24_ci95"][1] * 100
 
         ax.bar(
-            i - w / 2, p * 100, w,
-            color=BLUE_MAIN, edgecolor=BLUE_MAIN, linewidth=0.8, zorder=3,
-            yerr=pct_err(p, c["v24_ci95"]), ecolor=INK, capsize=3.5,
-            error_kw={"lw": 1.0, "capthick": 1.0, "zorder": 4},
-        )
-        ax.bar(
-            i + w / 2, q * 100, w,
-            color=BLUE_TINT, edgecolor=BLUE_SOFT, linewidth=1.0, zorder=3,
-        )
-
-        ax.text(
-            i - w / 2, ci_hi + 2.0, f"{p * 100:.1f}%",
-            ha="center", va="bottom", color=BLUE_MAIN, fontsize=8.6, fontweight="bold", zorder=5,
+            i, p * 100, w,
+            color=col, edgecolor=col, linewidth=0.8, zorder=3,
+            yerr=pct_err(p, c["v24_ci95"]), ecolor=INK, capsize=4.0,
+            error_kw={"lw": 1.05, "capthick": 1.05, "zorder": 4},
         )
         ax.text(
-            i + w / 2, q * 100 + 2.0, f"{q * 100:.1f}%",
-            ha="center", va="bottom", color=BLUE_SOFT, fontsize=8.4, zorder=5,
+            i, ci_hi + 2.2, f"{p * 100:.1f}%",
+            ha="center", va="bottom", color=col, fontsize=9.6, fontweight="bold", zorder=5,
         )
 
-    ax.set_xticks(range(len(cats)), [f"{zh[c['name']]}\n(n={c['n']})" for c in cats], fontsize=9.5)
+    ax.set_xticks(
+        range(len(cats)),
+        [f"{zh_meta[c['name']][0]}\n{zh_meta[c['name']][1]}\n(n={c['n']})" for c in cats],
+        fontsize=8.8,
+    )
     ax.set_ylim(0, 112)
     ax.set_yticks(range(0, 101, 20))
     ax.set_ylabel("盲判准确率 (%)", fontsize=10, labelpad=6)
 
-    o = d["overall"]
     add_header(
         fig,
-        f"LoCoMo 全量 {o['n']:,} 题分题型准确率",
-        f"总分 {o['v24']/o['n']*100:.2f}%（V2.4 + Dreaming + P2）vs {o['v22']/o['n']*100:.2f}%（V2.2 无 Dreaming）· McNemar p = {o['mcnemar_p']}（未检出显著差异）",
+        f"LoCoMo 公开长记忆基准（全量 {o['n']:,} 题）分能力表现",
+        f"V2.4 + Dreaming + P2 全量总分 {overall_pct:.2f}% · 默认关闭 Dreaming 的 {ab['n']} 题配对抽测为 {ab['off']}%（开启 {ab['on']}%）",
         y_title=0.98, y_sub=0.915,
     )
     ax.legend(
         handles=[
-            Patch(facecolor=BLUE_MAIN, edgecolor=BLUE_MAIN, label="V2.4 + Dreaming + P2（误差线：Wilson 95% CI）"),
-            Patch(facecolor=BLUE_TINT, edgecolor=BLUE_SOFT, linewidth=1.0, label="V2.2 历史基线（无 Dreaming）"),
+            Patch(facecolor=BLUE_MAIN, edgecolor=BLUE_MAIN, label="强项：拒答 / 单跳检索（>90%）"),
+            Patch(facecolor=BLUE_SOFT, edgecolor=BLUE_SOFT, label="较强：时间顺序推理（81%）"),
+            Patch(facecolor="#64748B", edgecolor="#64748B", label="已知短板：跨会话多跳与开放推断（~50%）"),
         ],
-        loc="upper left", bbox_to_anchor=(0.0, 1.09), ncol=2, fontsize=8.8,
+        loc="upper left", bbox_to_anchor=(0.0, 1.09), ncol=3, fontsize=8.4,
     )
-    add_footnote(fig, "注：该对比同时改变了版本与 Dreaming 开关，差异不可单独归因；立项预设的三项晋级门槛（总分 +9 / 多跳 +5 / 时间 +2）均未达标。")
+    add_footnote(fig, "注：误差线为 Wilson 95% 置信区间；模型、提示词与判分口径与公开论文不同，不跨口径硬比论文数字。")
     save(fig, "locomo_by_category")
 
 
@@ -603,9 +612,154 @@ def fig_architecture() -> None:
     save(fig, "architecture")
 
 
+# ── 7. Comparison Matrix with Common Approaches ────────────────────────────
+def fig_comparison_matrix() -> None:
+    fig, ax = plt.subplots(figsize=(11.6, 5.4))
+    ax.set_xlim(0, 100)
+    ax.set_ylim(0, 52)
+    ax.axis("off")
+
+    # Title band
+    ax.text(1.0, 50.6, "Tbrain 与常见记忆方案的机制对比", fontsize=14.0, fontweight="bold", color=INK, ha="left", va="top")
+    ax.text(
+        1.0, 47.2,
+        "聚焦编程 Agent 长期协作的 6 项工程机制 · 对照常见简化方案的典型默认形态",
+        fontsize=9.3, color=NEUTRAL_DARK, ha="left", va="top",
+    )
+
+    # Column geometry: [Feature label, Tbrain V2.4, Manual Rules, LLM Summary Plugins, Plain Search]
+    col_x = [1.0, 26.5, 45.0, 63.0, 81.5]
+    col_w = [24.8, 17.8, 17.3, 17.8, 17.5]
+    headers = [
+        ("对比维度", "#F1F5F9", "#334155"),
+        ("Tbrain V2.4", BLUE_MAIN, WHITE),
+        ("手写规则文件\n(如 CLAUDE.md)", "#F1F5F9", "#334155"),
+        ("典型云端 LLM\n摘要记忆插件", "#F1F5F9", "#334155"),
+        ("朴素全文 / 向量\n检索方案", "#F1F5F9", "#334155"),
+    ]
+
+    # Highlight background for Tbrain column
+    tb_bg = FancyBboxPatch(
+        (col_x[1] - 0.35, 5.2), col_w[1] + 0.7, 39.2,
+        boxstyle="round,pad=0.1,rounding_size=1.0",
+        facecolor="#EFF6FF", edgecolor=BLUE_SOFT, linewidth=1.2, zorder=1,
+    )
+    ax.add_patch(tb_bg)
+
+    # Header row
+    hy, hh = 38.2, 5.6
+    for cx, cw, (label, bg, fg) in zip(col_x, col_w, headers):
+        box = FancyBboxPatch(
+            (cx, hy), cw, hh, boxstyle="round,pad=0.1,rounding_size=0.8",
+            facecolor=bg, edgecolor=bg if bg == BLUE_MAIN else "#CBD5E1", linewidth=0.9, zorder=3,
+        )
+        ax.add_patch(box)
+        ax.text(cx + cw / 2, hy + hh / 2, label, fontsize=9.1, fontweight="bold", color=fg, ha="center", va="center", zorder=4)
+
+    # Status styles: good (green), warn (amber), bad (red), neutral (gray)
+    STYLES = {
+        "good": ("#E6F4EA", "#2E8B57", "#166534"),
+        "warn": ("#FEF3C7", "#D9822B", "#92400E"),
+        "bad":  ("#FEE2E2", "#B64342", "#991B1B"),
+        "none": ("#F1F5F9", "#94A3B8", "#475569"),
+    }
+
+    rows = [
+        (
+            "默认零 LLM 依赖\n纯本地、无需密钥",
+            ("✓ 默认纯 Rust 本地", "good"),
+            ("✓ 纯本地文件", "good"),
+            ("✕ 默认调用外部 LLM", "bad"),
+            ("△ 向量需嵌入模型", "warn"),
+        ),
+        (
+            "原话块只存不改\n避免二手摘要失真",
+            ("✓ 原话块不修改", "good"),
+            ("— 无会话存档", "none"),
+            ("✕ 仅存摘要易丢细节", "bad"),
+            ("✓ 保留原始文本", "good"),
+        ),
+        (
+            "长期规则带出处\n规则可回溯至原话",
+            ("✓ 校验 #U / #A+U", "good"),
+            ("△ 依赖人工维护", "warn"),
+            ("✕ 多无强制出处校验", "bad"),
+            ("— 无规则沉淀层", "none"),
+        ),
+        (
+            "子任务写入隔离\nHook 入口识别 Worker",
+            ("✓ Hook 跳过归档", "good"),
+            ("— 不涉及写入", "none"),
+            ("✕ 多无进程级隔离", "bad"),
+            ("✕ 多无进程级隔离", "bad"),
+        ),
+        (
+            "冲突最新优先\n打标记录、下轮优先提示",
+            ("✓ tbrain flag 队列", "good"),
+            ("△ 需手动改文件", "warn"),
+            ("✕ 旧摘要易回流", "bad"),
+            ("✕ 新旧片段混排", "bad"),
+        ),
+        (
+            "项目检查防缩水\n配置数量与命中上限校验",
+            ("✓ contract.toml", "good"),
+            ("— 无内置检查", "none"),
+            ("— 无内置检查", "none"),
+            ("— 无内置检查", "none"),
+        ),
+    ]
+
+    row_h = 4.9
+    gap = 0.45
+    start_y = 32.2
+
+    for r_idx, (dim_label, *cells) in enumerate(rows):
+        ry = start_y - r_idx * (row_h + gap)
+        # Subtle zebra line for readability
+        if r_idx % 2 == 1:
+            ax.add_patch(FancyBboxPatch(
+                (1.0, ry - 0.1), 98.0, row_h + 0.2,
+                boxstyle="round,pad=0.05,rounding_size=0.4",
+                facecolor="#F8FAFC", edgecolor="none", zorder=0,
+            ))
+
+        # Dimension label cell
+        ax.text(
+            col_x[0] + 0.8, ry + row_h / 2, dim_label,
+            fontsize=8.5, fontweight="bold", color=INK, ha="left", va="center", zorder=4,
+        )
+
+        # Status pills
+        for c_idx, (txt, kind) in enumerate(cells, start=1):
+            fc, ec, tc = STYLES[kind]
+            cx, cw = col_x[c_idx], col_w[c_idx]
+            pad_x, pad_y = 0.7, 0.75
+            pill = FancyBboxPatch(
+                (cx + pad_x, ry + pad_y), cw - 2 * pad_x, row_h - 2 * pad_y,
+                boxstyle="round,pad=0.08,rounding_size=0.7",
+                facecolor=fc, edgecolor=ec, linewidth=0.95 if c_idx == 1 else 0.75, zorder=3,
+            )
+            ax.add_patch(pill)
+            ax.text(
+                cx + cw / 2, ry + row_h / 2, txt,
+                fontsize=8.2, fontweight="bold" if c_idx == 1 else "normal",
+                color=tc, ha="center", va="center", zorder=4,
+            )
+
+    # Bottom footnote
+    ax.text(
+        1.0, 2.2,
+        "注：对照常见简化方案的典型默认形态；实测（防污染 23/24 vs 无保护记忆 18/24、LoCoMo V2.4+Dreaming+P2 82.93%）见下文，不跨口径硬比论文跑分。",
+        fontsize=8.1, color=NEUTRAL_DARK, ha="left", va="center",
+    )
+
+    save(fig, "comparison_matrix")
+
+
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
     fig_architecture()
+    fig_comparison_matrix()
     fig_locomo()
     fig_push()
     fig_random100()

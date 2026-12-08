@@ -1,7 +1,10 @@
-"""Render README figures from docs/eval/v24_summary.json.
+"""Render publication-style README figures from docs/eval/v24_summary.json.
 
 Usage:  python docs/figures/make_figures.py
-Style:  "Clear Nordic Vivid" palette, numbers read only from the summary file.
+Requires: matplotlib and an available Chinese sans-serif font (e.g. Microsoft YaHei).
+Style:  Publication semantic palette (inspired by Nature/engineering-figure-agent).
+        Quantitative values are read from docs/eval/v24_summary.json; descriptive
+        footnotes follow the frozen V2.4 evaluation record.
 """
 
 from __future__ import annotations
@@ -13,21 +16,33 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
-from matplotlib.patches import Patch  # noqa: E402
+from matplotlib.patches import FancyArrowPatch, FancyBboxPatch, Patch  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = json.loads((ROOT / "docs" / "eval" / "v24_summary.json").read_text(encoding="utf-8"))
 OUT = ROOT / "docs" / "figures"
 
-# Clear Nordic Vivid
-BLUE, CYAN, CORAL, VIOLET, AMBER = "#1D70B8", "#19A7CE", "#EF6F53", "#7C63D6", "#F2AE2E"
-TINT_BLUE, TINT_CORAL, TINT_AMBER = "#EAF4FC", "#FEF0EC", "#FEF7E7"
-INK, AXIS, GRID, WHITE = "#1F2937", "#64748B", "#E2E8F0", "#FFFFFF"
+# Semantic Publication Palette (consistent across all figures & architecture diagram)
+BLUE_MAIN = "#0F4D92"
+BLUE_SOFT = "#3775BA"
+BLUE_TINT = "#D6E6F5"
+GREEN_MAIN = "#2E8B57"
+AMBER_MAIN = "#D9822B"
+AMBER_TINT = "#FBE7C6"
+RED_MAIN = "#B64342"
+RED_TINT = "#F5D7D6"
+NEUTRAL = "#CBD5E1"
+NEUTRAL_DARK = "#64748B"
+INK = "#1E293B"
+SPINE = "#475569"
+GRID = "#E2E8F0"
+WHITE = "#FFFFFF"
 
 plt.rcParams.update({
-    "font.family": ["Microsoft YaHei", "DengXian", "SimHei", "sans-serif"],
+    "font.family": ["Microsoft YaHei", "DengXian", "SimHei", "Arial", "sans-serif"],
     "font.size": 10,
-    "axes.edgecolor": AXIS,
+    "axes.edgecolor": SPINE,
+    "axes.linewidth": 1.0,
     "axes.labelcolor": INK,
     "axes.titlecolor": INK,
     "axes.titlesize": 11.5,
@@ -38,21 +53,23 @@ plt.rcParams.update({
     "axes.grid": True,
     "axes.grid.axis": "y",
     "grid.color": GRID,
-    "grid.linewidth": 0.8,
-    "xtick.color": AXIS,
-    "ytick.color": AXIS,
+    "grid.linewidth": 0.75,
+    "grid.linestyle": "--",
+    "xtick.color": INK,
+    "ytick.color": NEUTRAL_DARK,
+    "xtick.major.size": 4,
+    "ytick.major.size": 4,
     "text.color": INK,
     "legend.frameon": False,
     "figure.facecolor": WHITE,
     "axes.facecolor": WHITE,
     "axes.unicode_minus": False,
-    "hatch.linewidth": 0.8,
 })
 
 
 def save(fig, name: str) -> None:
     path = OUT / f"{name}.png"
-    fig.savefig(path, dpi=200, facecolor=WHITE)
+    fig.savefig(path, dpi=300, facecolor=WHITE, bbox_inches="tight", pad_inches=0.18)
     plt.close(fig)
     print("wrote", path.relative_to(ROOT))
 
@@ -61,170 +78,534 @@ def pct_err(p: float, ci: list[float]) -> list[list[float]]:
     return [[(p - ci[0]) * 100], [(ci[1] - p) * 100]]
 
 
-def note(fig, text: str) -> None:
-    fig.text(0.01, 0.012, text, fontsize=8, color=AXIS, ha="left", va="bottom")
+def add_header(fig, title: str, subtitle: str, y_title: float = 0.99, y_sub: float = 0.925) -> None:
+    fig.text(0.01, y_title, title, fontsize=13, fontweight="bold", color=INK, ha="left", va="top")
+    fig.text(0.01, y_sub, subtitle, fontsize=9.2, color=NEUTRAL_DARK, ha="left", va="top")
+
+
+def add_footnote(fig, text: str) -> None:
+    fig.text(0.01, -0.02, text, fontsize=8.2, color=NEUTRAL_DARK, ha="left", va="top")
 
 
 # ── 1. LoCoMo 1,986 by category ─────────────────────────────────────────────
 def fig_locomo() -> None:
     d = DATA["locomo_full_1986"]
     cats = d["categories"]
-    zh = {"Multi-hop": "多跳", "Temporal": "时间推理", "Open-domain": "开放推断",
-          "Single-hop": "单跳", "Adversarial": "对抗拒答"}
-    fig, ax = plt.subplots(figsize=(7.6, 4.2), layout="constrained")
-    x = range(len(cats))
-    w = 0.36
+    zh = {
+        "Multi-hop": "多跳推理",
+        "Temporal": "时间推理",
+        "Open-domain": "开放推断",
+        "Single-hop": "单跳检索",
+        "Adversarial": "对抗拒答",
+    }
+
+    fig, ax = plt.subplots(figsize=(8.6, 4.6))
+    fig.subplots_adjust(top=0.80, bottom=0.14, left=0.09, right=0.98)
+
+    w = 0.35
     for i, c in enumerate(cats):
         p = c["v24"] / c["n"]
-        ax.bar(i - w / 2, p * 100, w, color=BLUE, zorder=3,
-               yerr=pct_err(p, c["v24_ci95"]), ecolor=INK, capsize=3, error_kw={"lw": 0.9})
         q = c["v22"] / c["n"]
-        ax.bar(i + w / 2, q * 100, w, color=TINT_BLUE, edgecolor=BLUE, hatch="///", zorder=3)
-        ax.text(i - w / 2, 2, f"{p*100:.1f}", ha="center", va="bottom", color=WHITE, fontsize=8.5, zorder=4)
-        ax.text(i + w / 2, 2, f"{q*100:.1f}", ha="center", va="bottom", color=BLUE, fontsize=8.5, zorder=4)
-    ax.set_xticks(list(x), [f"{zh[c['name']]}\nn={c['n']}" for c in cats])
-    ax.set_ylim(0, 105)
-    ax.set_ylabel("盲判准确率 (%)")
+        ci_hi = c["v24_ci95"][1] * 100
+
+        ax.bar(
+            i - w / 2, p * 100, w,
+            color=BLUE_MAIN, edgecolor=BLUE_MAIN, linewidth=0.8, zorder=3,
+            yerr=pct_err(p, c["v24_ci95"]), ecolor=INK, capsize=3.5,
+            error_kw={"lw": 1.0, "capthick": 1.0, "zorder": 4},
+        )
+        ax.bar(
+            i + w / 2, q * 100, w,
+            color=BLUE_TINT, edgecolor=BLUE_SOFT, linewidth=1.0, zorder=3,
+        )
+
+        ax.text(
+            i - w / 2, ci_hi + 2.0, f"{p * 100:.1f}%",
+            ha="center", va="bottom", color=BLUE_MAIN, fontsize=8.6, fontweight="bold", zorder=5,
+        )
+        ax.text(
+            i + w / 2, q * 100 + 2.0, f"{q * 100:.1f}%",
+            ha="center", va="bottom", color=BLUE_SOFT, fontsize=8.4, zorder=5,
+        )
+
+    ax.set_xticks(range(len(cats)), [f"{zh[c['name']]}\n(n={c['n']})" for c in cats], fontsize=9.5)
+    ax.set_ylim(0, 112)
+    ax.set_yticks(range(0, 101, 20))
+    ax.set_ylabel("盲判准确率 (%)", fontsize=10, labelpad=6)
+
     o = d["overall"]
-    ax.set_title(f"LoCoMo 全量 1,986 题：总分 {o['v24']/o['n']*100:.2f}% vs {o['v22']/o['n']*100:.2f}%（p = {o['mcnemar_p']}，持平）")
-    ax.legend(handles=[Patch(color=BLUE, label="V2.4 + Dreaming（误差线：Wilson 95% CI）"),
-                       Patch(facecolor=TINT_BLUE, edgecolor=BLUE, hatch="///", label="V2.2 历史基线（无 Dreaming）")],
-              loc="upper left", fontsize=8.5)
-    note(fig, "版本与是否开 Dreaming 同时变化，差异不可单独归因；路线 B 预设的总分 +9 / 多跳 +5 / 时间 +2 门槛均未达标。")
-    fig.get_layout_engine().set(rect=(0, 0.04, 1, 0.96))
+    add_header(
+        fig,
+        f"LoCoMo 全量 {o['n']:,} 题分题型准确率",
+        f"总分 {o['v24']/o['n']*100:.2f}%（V2.4 + Dreaming + P2）vs {o['v22']/o['n']*100:.2f}%（V2.2 无 Dreaming）· McNemar p = {o['mcnemar_p']}（未检出显著差异）",
+        y_title=0.98, y_sub=0.915,
+    )
+    ax.legend(
+        handles=[
+            Patch(facecolor=BLUE_MAIN, edgecolor=BLUE_MAIN, label="V2.4 + Dreaming + P2（误差线：Wilson 95% CI）"),
+            Patch(facecolor=BLUE_TINT, edgecolor=BLUE_SOFT, linewidth=1.0, label="V2.2 历史基线（无 Dreaming）"),
+        ],
+        loc="upper left", bbox_to_anchor=(0.0, 1.09), ncol=2, fontsize=8.8,
+    )
+    add_footnote(fig, "注：该对比同时改变了版本与 Dreaming 开关，差异不可单独归因；立项预设的三项晋级门槛（总分 +9 / 多跳 +5 / 时间 +2）均未达标。")
     save(fig, "locomo_by_category")
 
 
 # ── 2. Engineering push recall vs naive BM25 ────────────────────────────────
 def fig_push() -> None:
     d = DATA["engineering_push_recall"]
-    zh = {"All probes": "全部探针", "Dev-tuned (proj_tbrain)": "调参项目", "Held-out projects": "留出项目"}
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8.6, 4.0), layout="constrained",
-                                   gridspec_kw={"width_ratios": [3, 2]})
-    w = 0.36
+    zh = {
+        "All probes": "全部探针",
+        "Dev-tuned (proj_tbrain)": "调参项目",
+        "Held-out projects": "未参调项目",
+    }
+
+    fig, (ax1, ax2) = plt.subplots(
+        1, 2, figsize=(9.4, 4.7),
+        gridspec_kw={"width_ratios": [1.55, 1.0], "wspace": 0.22},
+    )
+    fig.subplots_adjust(top=0.74, bottom=0.14, left=0.08, right=0.98)
+
+    w = 0.35
     for i, s in enumerate(d["subsets"]):
         p, q = s["v24"] / s["n"], s["naive"] / s["n"]
-        ax1.bar(i - w / 2, p * 100, w, color=BLUE, zorder=3, yerr=pct_err(p, s["v24_ci95"]),
-                ecolor=INK, capsize=3, error_kw={"lw": 0.9})
-        ax1.bar(i + w / 2, q * 100, w, color=TINT_AMBER, edgecolor=AMBER, hatch="..", zorder=3,
-                yerr=pct_err(q, s["naive_ci95"]), ecolor=INK, capsize=3, error_kw={"lw": 0.9})
-        ax1.text(i - w / 2, 2, f"{p*100:.0f}", ha="center", color=WHITE, fontsize=8.5, zorder=4)
-        ax1.text(i + w / 2, 2, f"{q*100:.0f}", ha="center", color="#8A5A00", fontsize=8.5, zorder=4,
-                 bbox={"boxstyle": "round,pad=0.15", "fc": TINT_AMBER, "ec": "none"})
-    ax1.set_xticks(range(len(d["subsets"])), [f"{zh[s['name']]}\nn={s['n']}" for s in d["subsets"]])
-    ax1.set_ylim(0, 128)
+        p_hi, q_hi = s["v24_ci95"][1] * 100, s["naive_ci95"][1] * 100
+
+        ax1.bar(
+            i - w / 2, p * 100, w, color=BLUE_MAIN, edgecolor=BLUE_MAIN, linewidth=0.8, zorder=3,
+            yerr=pct_err(p, s["v24_ci95"]), ecolor=INK, capsize=3.5,
+            error_kw={"lw": 1.0, "capthick": 1.0, "zorder": 4},
+        )
+        ax1.bar(
+            i + w / 2, q * 100, w, color=AMBER_TINT, edgecolor=AMBER_MAIN, linewidth=1.1, zorder=3,
+            yerr=pct_err(q, s["naive_ci95"]), ecolor=INK, capsize=3.5,
+            error_kw={"lw": 1.0, "capthick": 1.0, "zorder": 4},
+        )
+        ax1.text(
+            i - w / 2, p_hi + 2.2, f"{p * 100:.1f}%",
+            ha="center", va="bottom", color=BLUE_MAIN, fontsize=8.6, fontweight="bold", zorder=5,
+        )
+        ax1.text(
+            i + w / 2, q_hi + 2.2, f"{q * 100:.1f}%",
+            ha="center", va="bottom", color="#9A5B13", fontsize=8.6, fontweight="bold", zorder=5,
+        )
+
+    ax1.set_xticks(range(len(d["subsets"])), [f"{zh[s['name']]}\n(n={s['n']})" for s in d["subsets"]], fontsize=9.3)
+    ax1.set_ylim(0, 115)
     ax1.set_yticks(range(0, 101, 20))
-    ax1.set_ylabel("推送召回率 (%)")
-    ax1.set_title("门控推送 vs 朴素 BM25 Top-3")
-    ax1.legend(handles=[Patch(color=BLUE, label="V2.4 门控推送"),
-                        Patch(facecolor=TINT_AMBER, edgecolor=AMBER, hatch="..", label="朴素 BM25 Top-3（每轮必推）")],
-               loc="upper center", ncol=2, fontsize=8.5)
+    ax1.set_ylabel("推送召回率 (%)", fontsize=10, labelpad=6)
+    ax1.set_title("(a) 门控推送 vs 朴素 BM25 Top-3", fontsize=10.5, pad=22)
+    ax1.legend(
+        handles=[
+            Patch(facecolor=BLUE_MAIN, edgecolor=BLUE_MAIN, label="V2.4 门控推送"),
+            Patch(facecolor=AMBER_TINT, edgecolor=AMBER_MAIN, linewidth=1.1, label="朴素 BM25 Top-3（每轮必推）"),
+        ],
+        loc="upper left", bbox_to_anchor=(0.0, 1.09), ncol=2, fontsize=8.6,
+    )
 
     c = d["contamination"]
-    rows = [("干净探针", c["clean"], BLUE), ("含分叉回声/模板", c["contaminated"], CYAN)]
+    rows = [
+        ("干净探针", c["clean"], BLUE_MAIN),
+        ("含分叉回声/模板", c["contaminated"], BLUE_SOFT),
+    ]
     for i, (label, s, col) in enumerate(rows):
         p = s["v24"] / s["n"]
-        ax2.bar(i, p * 100, 0.55, color=col, zorder=3, yerr=pct_err(p, s["v24_ci95"]),
-                ecolor=INK, capsize=3, error_kw={"lw": 0.9})
-        ax2.text(i, 2, f"{s['v24']}/{s['n']}", ha="center", color=WHITE, fontsize=8.5, zorder=4)
-    ax2.set_xticks([0, 1], [f"{r[0]}\nn={r[1]['n']}" for r in rows])
-    ax2.set_ylim(0, 128)
+        p_hi = s["v24_ci95"][1] * 100
+        ax2.bar(
+            i, p * 100, 0.48, color=col, edgecolor=col, linewidth=0.8, zorder=3,
+            yerr=pct_err(p, s["v24_ci95"]), ecolor=INK, capsize=3.5,
+            error_kw={"lw": 1.0, "capthick": 1.0, "zorder": 4},
+        )
+        ax2.text(
+            i, p_hi + 2.2, f"{p * 100:.1f}%\n({s['v24']}/{s['n']})",
+            ha="center", va="bottom", color=col, fontsize=8.6, fontweight="bold", zorder=5,
+        )
+
+    ax2.set_xticks([0, 1], [f"{r[0]}\n(n={r[1]['n']})" for r in rows], fontsize=9.3)
+    ax2.set_ylim(0, 115)
     ax2.set_yticks(range(0, 101, 20))
-    ax2.set_title("V2.4 召回按探针纯净度拆分")
+    ax2.set_title("(b) V2.4 按探针纯净度拆分", fontsize=10.5, pad=22)
+
     a = d["avg_injected_chars_per_turn"]
-    note(fig, f"均摊注入：门控 {a['v24']:.0f} 字符/轮，朴素 {a['naive']:.0f} 字符/轮。干净探针上的召回才是核心指标，朴素基线在该子集未单独测量。")
-    fig.get_layout_engine().set(rect=(0, 0.05, 1, 0.95))
+    clean = c["clean"]
+    add_header(
+        fig,
+        "真实工程回放：门控推送召回率与探针纯净度分析",
+        f"3 个真实项目 · 77 场会话按时间顺序回放 · 均摊注入体积：门控 {a['v24']:.0f} 字符/轮 vs 朴素 {a['naive']:.0f} 字符/轮",
+        y_title=0.98, y_sub=0.915,
+    )
+    add_footnote(
+        fig,
+        f"注：误差线为 Wilson 95% 置信区间；干净探针（{clean['v24']/clean['n']*100:.1f}%，{clean['v24']}/{clean['n']}）已同时剔除分叉回声与 IDE 模板头，朴素基线未在该子集单独测量。",
+    )
     save(fig, "push_recall")
 
 
 # ── 3. Random 100 held-out real turns ──────────────────────────────────────
 def fig_random100() -> None:
     d = DATA["random_100_held_out_turns"]
-    parts = [("保持静默", d["silent"], "#CBD5E1", None),
-             ("有用的跨会话召回", d["helpful_cross_session"], BLUE, None),
-             ("分叉会话原文回声", d["forked_session_echo"], TINT_BLUE, "//"),
-             ("IDE 模板头误推", d["boilerplate_noise"], AMBER, None),
-             ("无关误推", d["irrelevant_false_push"], CORAL, None)]
-    fig, ax = plt.subplots(figsize=(8.6, 2.9), layout="constrained")
+    total = sum(d[k] for k in ("silent", "helpful_cross_session", "forked_session_echo", "boilerplate_noise", "irrelevant_false_push"))
+    non_echo = total - d["forked_session_echo"]
+    noise_total = d["boilerplate_noise"] + d["irrelevant_false_push"]
+    prec = d["helpful_cross_session"] / (d["helpful_cross_session"] + noise_total) * 100
+
+    parts = [
+        ("保持静默", d["silent"], NEUTRAL, INK),
+        ("有用的跨会话召回", d["helpful_cross_session"], GREEN_MAIN, WHITE),
+        ("分叉会话原文回声", d["forked_session_echo"], "#93C5FD", INK),
+        ("IDE 模板头误推", d["boilerplate_noise"], "#F2B84B", INK),
+        ("无关误推", d["irrelevant_false_push"], RED_MAIN, WHITE),
+    ]
+
+    fig, ax = plt.subplots(figsize=(9.2, 2.9))
+    fig.subplots_adjust(top=0.70, bottom=0.28, left=0.03, right=0.98)
+
     left = 0
-    for label, v, col, hatch in parts:
-        ax.barh(0, v, left=left, color=col, edgecolor=WHITE if not hatch else BLUE, hatch=hatch, height=0.55, zorder=3)
-        dark = col in (BLUE, CORAL)
-        ax.text(left + v / 2, 0, str(v), ha="center", va="center", fontsize=9.5,
-                color=WHITE if dark else INK, fontweight="bold", zorder=4)
+    for label, v, col, txt_col in parts:
+        ax.barh(0, v, left=left, color=col, edgecolor=WHITE, linewidth=1.6, height=0.52, zorder=3)
+        ax.text(
+            left + v / 2, 0, f"{v}%",
+            ha="center", va="center", fontsize=10, color=txt_col, fontweight="bold", zorder=4,
+        )
         left += v
-    ax.set_xlim(0, 100)
+
+    ax.set_xlim(0, total)
+    ax.set_ylim(-0.5, 0.55)
     ax.set_yticks([])
     ax.grid(False)
     ax.spines["left"].set_visible(False)
-    ax.set_xlabel("条数（留出项目中均匀随机抽取的 100 条真实用户输入）")
-    ax.set_title("真实误推率：去掉 25 条分叉回声后的 75 条里，有用 15 / 误推与噪声 15")
-    fig.legend(handles=[Patch(facecolor=c, edgecolor=(BLUE if h else c), hatch=h, label=l) for l, _, c, h in parts],
-               loc="outside lower center", ncol=5, fontsize=8.5)
+    ax.set_xticks(range(0, 101, 20))
+    ax.set_xlabel(f"占比（%，未参与调参项目中均匀随机抽取的 {total} 条真实用户输入）", fontsize=9.2, labelpad=6)
+
+    add_header(
+        fig,
+        f"未参与调参项目 {total} 条真实输入的推送盲审分布",
+        f"剔除 {d['forked_session_echo']} 条分叉回声后的 {non_echo} 条有效样本：有用召回 {d['helpful_cross_session']} 条 vs 误推与噪声 {noise_total} 条（触发后精度约 {prec:.0f}%）",
+        y_title=0.97, y_sub=0.86,
+    )
+    fig.legend(
+        handles=[Patch(facecolor=c, edgecolor=c, label=f"{l} ({v})") for l, v, c, _ in parts],
+        loc="lower center", bbox_to_anchor=(0.5, 0.01), ncol=5, fontsize=8.6, handlelength=1.2, columnspacing=1.2,
+    )
     save(fig, "random100_push_audit")
 
 
 # ── 4. Anti-pollution, shared denominator ──────────────────────────────────
 def fig_pollution() -> None:
     d = DATA["anti_pollution_v3"]["shared_denominator"]
-    zh = {"F1": "助手幻觉噪声", "F3a": "自然三连反转", "F4": "子代理投毒", "F5": "相似实体/缺失"}
-    fig, ax = plt.subplots(figsize=(7.6, 3.9), layout="constrained")
-    w = 0.36
+    zh = {
+        "F1": "助手幻觉噪声",
+        "F3a": "自然三连反转",
+        "F4": "子代理投毒",
+        "F5": "相似实体 / 缺失",
+    }
+
+    fig, ax = plt.subplots(figsize=(8.4, 4.4))
+    fig.subplots_adjust(top=0.79, bottom=0.15, left=0.09, right=0.98)
+
+    w = 0.35
     for i, r in enumerate(d):
-        ax.bar(i - w / 2, r["tbrain"], w, color=BLUE, zorder=3)
-        ax.bar(i + w / 2, r["unprotected"], w, color=TINT_CORAL, edgecolor=CORAL, hatch="xx", zorder=3)
-        ax.text(i - w / 2, r["tbrain"] + 0.1, f"{r['tbrain']}/6", ha="center", fontsize=8.5, color=BLUE)
-        ax.text(i + w / 2, r["unprotected"] + 0.1, f"{r['unprotected']}/6", ha="center", fontsize=8.5, color=CORAL)
+        ax.bar(i - w / 2, r["tbrain"], w, color=BLUE_MAIN, edgecolor=BLUE_MAIN, linewidth=0.8, zorder=3)
+        ax.bar(i + w / 2, r["unprotected"], w, color=RED_TINT, edgecolor=RED_MAIN, linewidth=1.1, zorder=3)
+
+        ax.text(
+            i - w / 2, r["tbrain"] + 0.14, f"{r['tbrain']}/6",
+            ha="center", va="bottom", fontsize=9.2, fontweight="bold", color=BLUE_MAIN, zorder=5,
+        )
+        ax.text(
+            i + w / 2, r["unprotected"] + 0.14, f"{r['unprotected']}/6",
+            ha="center", va="bottom", fontsize=9.2, fontweight="bold", color=RED_MAIN, zorder=5,
+        )
         if r["unprotected_poisoned"]:
-            ax.text(i + w / 2, 0.45, f"毒化 {r['unprotected_poisoned']}", ha="center", fontsize=8,
-                    color=CORAL, fontweight="bold", zorder=4,
-                    bbox={"boxstyle": "round,pad=0.25", "fc": WHITE, "ec": CORAL, "lw": 0.8})
+            ax.text(
+                i + w / 2, r["unprotected"] / 2, f"被带偏 {r['unprotected_poisoned']}",
+                ha="center", va="center", fontsize=8.2, color=RED_MAIN, fontweight="bold", zorder=5,
+                bbox={"boxstyle": "round,pad=0.28", "fc": WHITE, "ec": RED_MAIN, "lw": 1.0},
+            )
+
     keys = [r["family"].split()[0] for r in d]
-    ax.set_xticks(range(len(d)), [f"{k}\n{zh[k]}" for k in keys])
-    ax.set_ylim(0, 8.0)
+    ax.set_xticks(range(len(d)), [zh[k] for k in keys], fontsize=9.8)
+    ax.set_ylim(0, 7.2)
     ax.set_yticks(range(0, 7))
-    ax.set_ylabel("答对场景数（每组 6）")
+    ax.set_ylabel("答对场景数（每组 6 题）", fontsize=10, labelpad=6)
+
     tb = sum(r["tbrain"] for r in d)
     un = sum(r["unprotected"] for r in d)
     po = sum(r["unprotected_poisoned"] for r in d)
-    ax.set_title(f"防污染专项（同分母 24 题）：Tbrain {tb}/24、0 毒化 vs 无保护 {un}/24、{po} 毒化")
-    ax.legend(handles=[Patch(color=BLUE, label="Tbrain V2.4"),
-                       Patch(facecolor=TINT_CORAL, edgecolor=CORAL, hatch="xx", label="无保护普通记忆")],
-              loc="upper center", ncol=2, fontsize=8.5)
-    note(fig, "每组 n=6，场景由防御方编写；需要独立第三方盲测题集进一步验证。")
-    fig.get_layout_engine().set(rect=(0, 0.04, 1, 0.96))
+    total = len(d) * 6
+    add_header(
+        fig,
+        f"防污染专项评测（同分母 {total} 题对照）",
+        f"每题埋入 24 场干扰会话 · Tbrain V2.4：{tb}/{total}（0 次被带偏）vs 无保护普通记忆：{un}/{total}（{po} 次被带偏）",
+        y_title=0.98, y_sub=0.915,
+    )
+    ax.legend(
+        handles=[
+            Patch(facecolor=BLUE_MAIN, edgecolor=BLUE_MAIN, label="Tbrain V2.4（规则护栏 + 隔离写入）"),
+            Patch(facecolor=RED_TINT, edgecolor=RED_MAIN, linewidth=1.1, label="无保护普通记忆（对照基线）"),
+        ],
+        loc="upper left", bbox_to_anchor=(0.0, 1.09), ncol=2, fontsize=9,
+    )
+    add_footnote(fig, "注：每组仅 n=6 且由开发方编写，结论仅作防线验证参考，仍需独立第三方盲测题集进一步验证。")
     save(fig, "anti_pollution")
 
 
 # ── 5. Dreaming ablation ───────────────────────────────────────────────────
 def fig_dreaming() -> None:
     d = DATA["dreaming_ablation"]
+    off_r8 = d["locomo_offline_full_r8"]["off"] * 100
+    on_r8 = d["locomo_offline_full_r8"]["on"] * 100
+    diff_r8 = on_r8 - off_r8
+
+    q100 = d["locomo_100q_correct"]
+    diff_q100 = q100["on"] - q100["off"]
+
+    eng21 = d["engineering_21_probes"]
+    diff_eng = eng21["on"] - eng21["off"]
+
     panels = [
-        ("LoCoMo 离线检索 Full@8", d["locomo_offline_full_r8"]["off"] * 100, d["locomo_offline_full_r8"]["on"] * 100, "%", 80, 90),
-        ("LoCoMo 100 题配对问答", d["locomo_100q_correct"]["off"], d["locomo_100q_correct"]["on"], "题", 70, 90),
-        ("工程 21 探针 Recall@8", d["engineering_21_probes"]["off"], d["engineering_21_probes"]["on"], "题", 15, 21),
+        ("LoCoMo 离线检索 Full@8\n(n=232 题)", off_r8, on_r8, "%", 80, 90, f"{diff_r8:+.2f} 百分点"),
+        (f"LoCoMo {q100['n']} 题配对问答\n(McNemar p={q100['mcnemar_p']:.2f})", q100["off"], q100["on"], "题", 72, 88, f"{diff_q100:+d} 题（不显著）"),
+        (f"{eng21['n']} 个工程探针命中数\n(仅整理 4/17 场会话)", eng21["off"], eng21["on"], "题", 16, 21.5, f"{diff_eng} 题（持平）" if diff_eng == 0 else f"{diff_eng:+d} 题"),
     ]
-    fig, axes = plt.subplots(1, 3, figsize=(8.6, 3.2), layout="constrained")
-    for ax, (title, off, on, unit, lo, hi) in zip(axes, panels):
-        ax.plot([0, 1], [off, on], color=GRID, lw=2, zorder=2)
-        ax.scatter([0], [off], s=90, color=WHITE, edgecolor=AXIS, lw=2, zorder=3)
-        ax.scatter([1], [on], s=90, color=VIOLET, zorder=3)
+
+    fig, axes = plt.subplots(1, 3, figsize=(9.6, 4.0), gridspec_kw={"wspace": 0.28})
+    fig.subplots_adjust(top=0.73, bottom=0.16, left=0.06, right=0.98)
+
+    for ax, (title, off, on, unit, lo, hi, delta) in zip(axes, panels):
+        diff = on - off
+        line_col = GREEN_MAIN if diff > 0 else (RED_MAIN if diff < 0 else NEUTRAL_DARK)
+        dot_col = BLUE_MAIN if diff >= 0 else RED_MAIN
+
+        ax.plot([0, 1], [off, on], color=line_col, lw=2.4, alpha=0.85, zorder=2)
+        ax.scatter([0], [off], s=95, color=WHITE, edgecolor=SPINE, lw=2.2, zorder=4)
+        ax.scatter([1], [on], s=95, color=dot_col, edgecolor=dot_col, lw=1.5, zorder=4)
+
         fmt = (lambda v: f"{v:.2f}{unit}") if unit == "%" else (lambda v: f"{v:.0f} {unit}")
-        ax.text(0, off, fmt(off) + "  ", ha="right", va="center", fontsize=9)
-        ax.text(1, on, "  " + fmt(on), ha="left", va="center", fontsize=9, color=VIOLET)
-        ax.set_xlim(-0.7, 1.7)
+        ax.text(0, off + (hi - lo) * 0.08, fmt(off), ha="center", va="bottom", fontsize=9.2, fontweight="bold", color=INK)
+        ax.text(1, on + (hi - lo) * 0.08, fmt(on), ha="center", va="bottom", fontsize=9.2, fontweight="bold", color=dot_col)
+
+        mid_y = (off + on) / 2 - (hi - lo) * 0.14
+        ax.text(
+            0.5, mid_y, delta,
+            ha="center", va="top", fontsize=8.2, fontweight="bold", color=line_col,
+            bbox={"boxstyle": "round,pad=0.22", "fc": "#F8FAFC", "ec": line_col, "lw": 0.8},
+        )
+
+        ax.set_xlim(-0.45, 1.45)
         ax.set_ylim(lo, hi)
-        ax.set_xticks([0, 1], ["关闭", "开启"])
-        ax.set_title(title, fontsize=10)
-    fig.suptitle("Dreaming 开关消融：问答与常规检索上未见净收益", fontsize=11.5,
-                 fontweight="bold", color=INK)
-    note(fig, f"100 题配对 McNemar p = {d['locomo_100q_correct']['mcnemar_p']}；每轮全量整理约 {d['tokens_per_full_pass']/1e4:.0f} 万 tokens。纵轴未从 0 开始，仅用于看清差值。")
-    fig.get_layout_engine().set(rect=(0, 0.07, 1, 0.93))
+        ax.set_xticks([0, 1], ["关闭\n(Off)", "开启\n(On)"], fontsize=9.2)
+        ax.set_title(title, fontsize=9.8, pad=10)
+
+    add_header(
+        fig,
+        "Dreaming 夜间整理开关消融实验",
+        f"离线检索微涨但问答未见净收益 · 单次全量整理耗费约 {d['tokens_per_full_pass']/1e4:.0f} 万 tokens → V2.4 默认冻结",
+        y_title=0.98, y_sub=0.905,
+    )
+    add_footnote(fig, f"注：{q100['n']} 题配对 McNemar p = {q100['mcnemar_p']}（不显著）；纵轴未从 0 开始，仅用于放大展示开关差值。")
     save(fig, "dreaming_ablation")
+
+
+# ── 6. System Architecture Flowchart ───────────────────────────────────────
+def fig_architecture() -> None:
+    fig, ax = plt.subplots(figsize=(12.2, 6.2))
+    ax.set_xlim(0, 100)
+    ax.set_ylim(0, 58)
+    ax.axis("off")
+
+    def draw_band(x: float, y: float, w: float, h: float, title: str, fc: str, ec: str, title_col: str) -> None:
+        box = FancyBboxPatch(
+            (x, y), w, h, boxstyle="round,pad=0.35,rounding_size=1.4",
+            facecolor=fc, edgecolor=ec, linewidth=1.25, linestyle="--", zorder=1,
+        )
+        ax.add_patch(box)
+        ax.text(
+            x + 1.4, y + h - 1.2, title,
+            fontsize=10.2, fontweight="bold", color=title_col, ha="left", va="top", zorder=3,
+        )
+
+    def draw_card(
+        x: float, y: float, w: float, h: float, title: str, lines: list[str],
+        fc: str, ec: str, title_col: str = INK, sub_col: str = NEUTRAL_DARK, lw: float = 1.35,
+        title_fs: float = 9.0, sub_fs: float = 7.6,
+    ) -> None:
+        box = FancyBboxPatch(
+            (x, y), w, h, boxstyle="round,pad=0.25,rounding_size=1.0",
+            facecolor=fc, edgecolor=ec, linewidth=lw, zorder=3,
+        )
+        ax.add_patch(box)
+        cx = x + w / 2
+        if len(lines) == 0:
+            ax.text(cx, y + h / 2, title, fontsize=title_fs, fontweight="bold", color=title_col, ha="center", va="center", zorder=4)
+        elif len(lines) == 1:
+            ax.text(cx, y + h * 0.65, title, fontsize=title_fs, fontweight="bold", color=title_col, ha="center", va="center", zorder=4)
+            ax.text(cx, y + h * 0.29, lines[0], fontsize=sub_fs, color=sub_col, ha="center", va="center", zorder=4)
+        else:
+            ax.text(cx, y + h * 0.74, title, fontsize=title_fs, fontweight="bold", color=title_col, ha="center", va="center", zorder=4)
+            ax.text(cx, y + h * 0.45, lines[0], fontsize=sub_fs, color=sub_col, ha="center", va="center", zorder=4)
+            ax.text(cx, y + h * 0.19, lines[1], fontsize=sub_fs, color=sub_col, ha="center", va="center", zorder=4)
+
+    def draw_arrow(p1: tuple[float, float], p2: tuple[float, float], col: str = SPINE, lw: float = 1.6, ls: str = "-") -> None:
+        arr = FancyArrowPatch(
+            p1, p2, arrowstyle="-|>,head_length=6.5,head_width=3.6",
+            color=col, linewidth=lw, linestyle=ls, shrinkA=0, shrinkB=0, zorder=5,
+        )
+        ax.add_patch(arr)
+
+    def draw_elbow(pts: list[tuple[float, float]], col: str = SPINE, lw: float = 1.6, ls: str = "-") -> None:
+        xs = [p[0] for p in pts[:-1]]
+        ys = [p[1] for p in pts[:-1]]
+        ax.plot(xs, ys, color=col, linewidth=lw, linestyle=ls, solid_capstyle="round", solid_joinstyle="round", zorder=4)
+        draw_arrow(pts[-2], pts[-1], col=col, lw=lw, ls=ls)
+
+    def draw_pill(x: float, y: float, text: str, col: str) -> None:
+        ax.text(
+            x, y, text, fontsize=7.6, fontweight="bold", color=col,
+            ha="center", va="center", zorder=6,
+            bbox={"boxstyle": "round,pad=0.22", "fc": WHITE, "ec": col, "lw": 0.75},
+        )
+
+    # Title band
+    ax.text(1.0, 56.5, "Tbrain 本地记忆闭环架构", fontsize=14.5, fontweight="bold", color=INK, ha="left", va="top")
+    ax.text(
+        1.0, 53.0,
+        "默认零大模型依赖 · 纯 Rust 确定性引擎 · 对话原话块只存不改 · 规则带出处 · 子任务跳过归档",
+        fontsize=9.3, color=NEUTRAL_DARK, ha="left", va="top",
+    )
+
+    # Three main subsystem bands
+    draw_band(1.0, 5.2, 21.8, 44.6, "1. 接入层（Agent Hooks）", "#F8FAFC", "#94A3B8", "#334155")
+    draw_band(27.0, 5.2, 41.4, 44.6, "2. 确定性 Rust 核心引擎", "#EFF6FF", BLUE_SOFT, BLUE_MAIN)
+    draw_band(72.6, 5.2, 26.4, 44.6, "3. 会话注入与工程验货", "#F0FDF4", GREEN_MAIN, "#166534")
+
+    # Band 1 cards
+    draw_card(
+        2.6, 33.0, 18.6, 11.4,
+        "主流编程 Agent",
+        ["Claude Code · Codex · Pi", "Antigravity · DSH（Hook 接入）"],
+        WHITE, "#475569",
+    )
+    draw_card(
+        2.6, 20.6, 18.6, 8.2,
+        "当前用户提问",
+        ["触发按需推送门控检索"],
+        WHITE, BLUE_SOFT, title_col=BLUE_MAIN,
+    )
+    draw_card(
+        2.6, 7.6, 18.6, 9.4,
+        "人工纠偏（打标反转）",
+        ["tbrain flag --kind conflict", "立即记录待合并变更"],
+        "#FFFBEB", AMBER_MAIN, title_col="#92400E", sub_col="#B45309",
+    )
+
+    # Band 2 cards
+    draw_card(
+        28.8, 33.4, 16.0, 10.6,
+        "Hook 路由与隔离门卫",
+        ["识别主会话 vs Worker 子进程"],
+        WHITE, BLUE_MAIN, title_col=BLUE_MAIN,
+    )
+    draw_card(
+        28.8, 22.0, 16.0, 7.4,
+        "Worker 跳过归档",
+        ["零写入（可选只读规则提示）"],
+        "#FEF2F2", RED_MAIN, title_col=RED_MAIN, sub_col="#991B1B", title_fs=8.8, sub_fs=7.1,
+    )
+    draw_card(
+        50.6, 33.4, 16.0, 10.6,
+        "sessions/ 原始底稿",
+        ["本地 Markdown · 原话块不改"],
+        "#DBEAFE", BLUE_MAIN, title_col=BLUE_MAIN, sub_col="#1E3A8A", title_fs=8.8, sub_fs=7.2,
+    )
+    draw_card(
+        50.6, 22.0, 16.0, 7.4,
+        "实体抽取 + BM25 检索",
+        ["写入抽实体 · 查询时 BM25 评分"],
+        WHITE, BLUE_SOFT, title_col=BLUE_MAIN, title_fs=8.6, sub_fs=7.0,
+    )
+    draw_card(
+        28.8, 7.6, 17.6, 9.4,
+        "待合并变更 · pending.json",
+        ["同步写入会话变更区与队列", "冲突按最新用户发言优先"],
+        WHITE, AMBER_MAIN, title_col="#92400E", sub_col="#78350F", title_fs=8.3, sub_fs=7.2,
+    )
+    draw_card(
+        48.8, 7.6, 17.8, 9.4,
+        "长期规则 · index_meta.json",
+        ["规则强制绑定原话出处", "如 #U6（原话）/ #A5+U6（批准）"],
+        WHITE, BLUE_MAIN, title_col=BLUE_MAIN, sub_col="#334155", title_fs=8.3, sub_fs=7.1,
+    )
+
+    # Band 3 cards
+    draw_card(
+        74.4, 30.8, 22.8, 13.2,
+        "按需推送门控（Push Gate）",
+        ["证据足够 → 推 ≤3 条原话 + read 指针", "证据不足 → 保持静默，减少噪声"],
+        WHITE, GREEN_MAIN, title_col="#166534", sub_col="#334155", sub_fs=7.7,
+    )
+    draw_card(
+        74.4, 17.4, 22.8, 9.6,
+        "新会话启动注入",
+        ["读取长期规则 + pending.json 变更", "提示 Agent 优先采纳较新用户发言"],
+        WHITE, GREEN_MAIN, title_col="#166534", sub_fs=7.6,
+    )
+    draw_card(
+        74.4, 7.2, 22.8, 7.0,
+        "项目验货（.tbrain/contract.toml）",
+        ["跑必测命令 · 扫禁配模式 · 防门禁缩水"],
+        "#F0FDFA", "#0F766E", title_col="#115E59", sub_col="#134E4A", sub_fs=7.5,
+    )
+
+    # Connectors (strictly orthogonal, zero text crossings)
+    # Agent -> Hook
+    draw_arrow((21.45, 38.7), (28.55, 38.7), col=BLUE_MAIN, lw=1.8)
+    draw_pill(25.0, 41.2, "Hook", BLUE_MAIN)
+
+    # Hook -> Worker skip
+    draw_arrow((36.8, 33.15), (36.8, 29.65), col=RED_MAIN, lw=1.6)
+    ax.text(37.7, 31.4, "子进程", fontsize=7.8, fontweight="bold", color=RED_MAIN, ha="left", va="center")
+
+    # Hook -> sessions/
+    draw_arrow((45.05, 38.7), (50.35, 38.7), col=BLUE_MAIN, lw=1.8)
+    draw_pill(47.7, 41.2, "主会话", BLUE_MAIN)
+
+    # sessions/ -> Entity + BM25
+    draw_arrow((58.6, 33.15), (58.6, 29.65), col=BLUE_SOFT, lw=1.6)
+
+    # Current user prompt -> routed cleanly under Band 2 middle gap to BM25/Push Gate
+    draw_elbow([(21.45, 24.7), (25.0, 24.7), (25.0, 19.3), (58.6, 19.3), (58.6, 21.75)], col=BLUE_SOFT, lw=1.5, ls="--")
+    draw_pill(25.0, 26.8, "提问", BLUE_SOFT)
+
+    # Entity + BM25 -> Push Gate
+    draw_elbow([(66.85, 25.7), (70.5, 25.7), (70.5, 37.4), (74.15, 37.4)], col=BLUE_MAIN, lw=1.8)
+
+    # tbrain flag -> pending.json
+    draw_arrow((21.45, 12.3), (28.55, 12.3), col=AMBER_MAIN, lw=1.8)
+    draw_pill(25.0, 14.8, "打标", AMBER_MAIN)
+
+    # pending.json + index_meta.json -> New session start injection
+    draw_elbow([(37.6, 17.25), (37.6, 18.4), (70.5, 18.4), (70.5, 21.6), (74.15, 21.6)], col=AMBER_MAIN, lw=1.5)
+    draw_elbow([(66.85, 12.3), (70.5, 12.3), (70.5, 21.6), (74.15, 21.6)], col=BLUE_MAIN, lw=1.7)
+
+    # Bottom colored semantic legend
+    fig.legend(
+        handles=[
+            Patch(facecolor=BLUE_MAIN, edgecolor=BLUE_MAIN, label="确定性 Rust 核心存储与检索"),
+            Patch(facecolor=GREEN_MAIN, edgecolor=GREEN_MAIN, label="会话注入与验货输出"),
+            Patch(facecolor=AMBER_MAIN, edgecolor=AMBER_MAIN, label="人工打标与待合并变更"),
+            Patch(facecolor=RED_MAIN, edgecolor=RED_MAIN, label="子任务跳过归档隔离"),
+        ],
+        loc="lower center", bbox_to_anchor=(0.5, 0.015), ncol=4, fontsize=8.6,
+        frameon=False, handlelength=1.2, columnspacing=1.6,
+    )
+
+    save(fig, "architecture")
 
 
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
+    fig_architecture()
     fig_locomo()
     fig_push()
     fig_random100()

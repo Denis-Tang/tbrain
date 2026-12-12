@@ -328,6 +328,11 @@ fn backup(store: &ProjectStore, relative: &str, report: &mut Report) -> Result<(
 }
 
 pub fn reindex(store: &ProjectStore, mode: Mode) -> Result<Report> {
+    reindex_with(store, mode, false)
+}
+
+/// `force` lets `--write` overwrite a readable pending.json that still differs from Markdown.
+pub fn reindex_with(store: &ProjectStore, mode: Mode, force: bool) -> Result<Report> {
     let _guard = if mode == Mode::Check {
         None
     } else {
@@ -371,12 +376,12 @@ pub fn reindex(store: &ProjectStore, mode: Mode) -> Result<Report> {
         md.migrate(store, &old, pending_json_ok, &mut report)?;
     }
     md.compare_pending(old, &mut report);
-    if mode == Mode::Write
-        && pending_json_ok
-        && report.differences.iter().any(|d| d.starts_with("仅 Markdown 待合并"))
-    {
+    // A readable pending.json may hold facts Markdown lacks (legacy supersedes, or changes that
+    // an old version resolved without a status record). Overwriting it would silently lose them.
+    if mode == Mode::Write && pending_json_ok && !force && !report.differences.is_empty() {
         bail!(
-            "Markdown 中有 pending.json 未列出的待合并变更（多为旧版已处理但未留状态记录），             直接重建会让它们重新生效。请先运行 `tbrain reindex --migrate` 补录，再 --check 确认后 --write。"
+            "pending.json 与 Markdown 有 {} 处差异，直接写回会丢失 pending.json 独有的信息。请先运行 `tbrain reindex --migrate` 把它们补录进 Markdown，--check 无差异后再 --write；确认要以 Markdown 为准覆盖时加 --force（仍会备份）。",
+            report.differences.len()
         );
     }
     let pending_diffs = report.differences.len();

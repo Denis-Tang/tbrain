@@ -85,6 +85,9 @@ enum Commands {
         /// 备份会话并从旧 pending.json 追加缺失字段
         #[arg(long)]
         migrate: bool,
+        /// 与 --write 同用：pending.json 与 Markdown 有差异时仍以 Markdown 为准覆盖（会先备份）
+        #[arg(long, requires = "write")]
+        force: bool,
         #[arg(long)]
         json: bool,
     },
@@ -379,11 +382,11 @@ fn run() -> Result<()> {
                 .unwrap_or_else(|_| serde_json::json!({}));
             println!("{}", serde_json::to_string(&out)?);
         }
-        Commands::Reindex { project, write, migrate, json, .. } => {
-            use tbrain_core::reindex::{reindex, Mode};
+        Commands::Reindex { project, write, migrate, force, json, .. } => {
+            use tbrain_core::reindex::{reindex_with, Mode};
             let store = project_store(&load_config()?, &project)?;
             let mode = if write { Mode::Write } else if migrate { Mode::Migrate } else { Mode::Check };
-            let report = reindex(&store, mode)?;
+            let report = reindex_with(&store, mode, force)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {

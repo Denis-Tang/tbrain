@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 use tbrain_core::config::TbrainConfig;
 use tbrain_core::flag::{pending_statuses, record_flag, FlagRequest};
-use tbrain_core::reindex::{reindex, Mode};
+use tbrain_core::reindex::{reindex, reindex_with, Mode};
 use tbrain_core::rules::review_candidate_rule;
 use tbrain_core::storage::{CandidateRule, ChangeKind, LongTermRule, PendingChange, ProjectStore};
 
@@ -259,4 +259,34 @@ fn legacy_resolved_pending_lines_are_not_resurrected_by_write() {
     reindex(&store, Mode::Write).unwrap();
     let ids: Vec<_> = store.load_pending().unwrap().into_iter().map(|p| p.id).collect();
     assert_eq!(ids, vec![still_pending.id]);
+}
+
+#[test]
+fn write_refuses_to_drop_fields_only_pending_json_knows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, store) = fixture(tmp.path());
+    let at = Utc.with_ymd_and_hms(2026, 3, 1, 12, 0, 0).unwrap();
+    store.append_message("test", "s1", "user", "队列并发 4", at).unwrap();
+    let first = flag(&cfg, ChangeKind::NewRule, None, None, Some("4".into()));
+    store.append_message("test", "s1", "user", "队列并发改为 8", at).unwrap();
+    let second = flag(&cfg, ChangeKind::Conflict, None, None, Some("8".into()));
+    // Legacy shape: the chain exists only in pending.json.
+    let mut pending = store.load_pending().unwrap();
+    for p in &mut pending {
+        if p.id == second.id {
+            p.supersedes = Some(first.id.clone());
+        }
+    }
+    store.save_pending(&mut pending).unwrap();
+
+    assert!(reindex_with(&store, Mode::Write, false).is_err());
+    let kept = store.load_pending().unwrap();
+    assert!(kept.iter().any(|p| p.supersedes.as_deref() == Some(first.id.as_str())));
+
+    reindex(&store, Mode::Migrate).unwrap();
+    assert!(reindex(&store, Mode::Check).unwrap().differences.is_empty());
+    fs::remove_file(store.pending_path()).unwrap();
+    reindex(&store, Mode::Write).unwrap();
+    let rebuilt = store.load_pending().unwrap();
+    assert!(rebuilt.iter().any(|p| p.id == second.id && p.supersedes.as_deref() == Some(first.id.as_str())));
 }

@@ -25,8 +25,18 @@ pub struct Report {
     pub pending_count: usize,
     pub decisions: Vec<String>,
     pub differences: Vec<String>,
+    pub lossy_differences: Vec<String>,
+    pub additive_differences: Vec<String>,
     pub migrated: usize,
     pub backups: Vec<String>,
+}
+
+impl Report {
+    /// Index and parse diagnostics precede the two pending groups in the combined report.
+    pub fn other_differences(&self) -> &[String] {
+        let pending = self.lossy_differences.len() + self.additive_differences.len();
+        &self.differences[..self.differences.len() - pending]
+    }
 }
 
 #[derive(Default)]
@@ -143,21 +153,25 @@ impl Markdown {
         &mut self,
         store: &ProjectStore,
         old: &[PendingChange],
-        pending_json_ok: bool,
+        resolve_legacy: Option<&[String]>,
         report: &mut Report,
     ) -> Result<()> {
         let mut by_path = BTreeMap::<String, Vec<String>>::new();
-        // Legacy libraries: older versions removed merged/withdrawn changes from pending.json
-        // without leaving a status record in Markdown. When pending.json is readable, it is the
-        // authority for those: a PENDING line it no longer lists was already resolved.
-        if pending_json_ok {
+        // A crash between flag's Markdown and JSON writes looks like a legacy resolution.
+        if let Some(ids) = resolve_legacy {
             let listed: BTreeSet<&str> = old.iter().map(|p| p.id.as_str()).collect();
             let at = Utc::now().to_rfc3339();
-            for p in self.pending.values().filter(|p| !listed.contains(p.id.as_str())) {
+            for p in self.pending.values() {
+                if listed.contains(p.id.as_str()) || (!ids.is_empty() && !ids.contains(&p.id)) {
+                    continue;
+                }
                 by_path
                     .entry(p.session_rel_path.clone())
                     .or_default()
-                    .push(format!("- [MERGED | {} | {at}] 旧版已处理（迁移补录）", p.id));
+                    .push(format!(
+                        "- [MERGED | {} | {at}] 旧版已处理（按用户确认补录）",
+                        p.id
+                    ));
             }
         }
         for item in old {
@@ -173,7 +187,9 @@ impl Markdown {
                 supersedes: item.supersedes.clone().filter(|_| p.supersedes.is_none()),
                 target_rule: item.target_rule.clone().filter(|_| p.target_rule.is_none()),
                 note: item.note.clone().filter(|_| p.note.is_none()),
-                created_at: (p.created_at == p.user_timestamp && p.created_at != item.created_at)
+                created_at: (!item.created_at.is_empty()
+                    && p.created_at == p.user_timestamp
+                    && p.created_at != item.created_at)
                     .then(|| item.created_at.clone()),
             };
             let json = serde_json::to_string(&extra)?;
@@ -201,16 +217,15 @@ impl Markdown {
             let id = item.id.clone();
             if !seen.insert(id.clone()) {
                 report
-                    .differences
+                    .lossy_differences
                     .push(format!("pending.json 重复 ID {id}"));
             }
             let Some(expected) = self.pending.get(&id) else {
                 report
-                    .differences
+                    .lossy_differences
                     .push(format!("仅 pending.json 待合并 {id}"));
                 continue;
             };
-            item.created_at.clone_from(&expected.created_at);
             item.session_rel_path = item.session_rel_path.replace('\\', "/");
             if item.user_timestamp != expected.user_timestamp
                 && parse_flexible_timestamp(&item.user_timestamp)
@@ -229,7 +244,13 @@ impl Markdown {
                     .collect::<BTreeSet<_>>()
                 {
                     if before[key] != after[key] {
-                        report.differences.push(format!(
+                        // A missing optional field (including omitted supersedes) indexes as null.
+                        let changes = if before[key].is_null() || before[key] == "" {
+                            &mut report.additive_differences
+                        } else {
+                            &mut report.lossy_differences
+                        };
+                        changes.push(format!(
                             "{id}.{key} pending.json={} Markdown={}",
                             before[key], after[key]
                         ));
@@ -238,7 +259,9 @@ impl Markdown {
             }
         }
         for id in self.pending.keys().filter(|id| !seen.contains(*id)) {
-            report.differences.push(format!("仅 Markdown 待合并 {id}"));
+            report.lossy_differences.push(format!(
+                "歧义：仅 Markdown 待合并（可能是旧版已处理，也可能是写入中断） {id}"
+            ));
         }
     }
 
@@ -331,8 +354,21 @@ pub fn reindex(store: &ProjectStore, mode: Mode) -> Result<Report> {
     reindex_with(store, mode, false)
 }
 
-/// `force` lets `--write` overwrite a readable pending.json that still differs from Markdown.
+/// `force` permits lossy writes after backup.
 pub fn reindex_with(store: &ProjectStore, mode: Mode, force: bool) -> Result<Report> {
+    reindex_with_resolution(store, mode, force, None)
+}
+
+/// Only an explicit `--resolve-legacy` supplies IDs. An empty slice confirms all ambiguous IDs.
+pub fn reindex_with_resolution(
+    store: &ProjectStore,
+    mode: Mode,
+    force: bool,
+    resolve_legacy: Option<&[String]>,
+) -> Result<Report> {
+    if resolve_legacy.is_some() && mode != Mode::Migrate {
+        bail!("--resolve-legacy 仅可与 --migrate 同用");
+    }
     let _guard = if mode == Mode::Check {
         None
     } else {
@@ -344,6 +380,8 @@ pub fn reindex_with(store: &ProjectStore, mode: Mode, force: bool) -> Result<Rep
         pending_count: md.pending.len(),
         decisions: vec![],
         differences: vec![],
+        lossy_differences: vec![],
+        additive_differences: vec![],
         migrated: 0,
         backups: vec![],
     };
@@ -373,30 +411,45 @@ pub fn reindex_with(store: &ProjectStore, mode: Mode, force: bool) -> Result<Rep
         IndexMeta::default()
     };
     if mode == Mode::Migrate {
-        md.migrate(store, &old, pending_json_ok, &mut report)?;
+        if resolve_legacy.is_some() && !pending_json_ok {
+            bail!("缺少 pending.json，无法确认旧版已处理的变更");
+        }
+        md.migrate(store, &old, resolve_legacy, &mut report)?;
+        report.pending_count = md.pending.len();
     }
     md.compare_pending(old, &mut report);
-    // A readable pending.json may hold facts Markdown lacks (legacy supersedes, or changes that
-    // an old version resolved without a status record). Overwriting it would silently lose them.
-    if mode == Mode::Write && pending_json_ok && !force && !report.differences.is_empty() {
+    if mode == Mode::Write && pending_json_ok && !force && !report.lossy_differences.is_empty() {
         bail!(
-            "pending.json 与 Markdown 有 {} 处差异，直接写回会丢失 pending.json 独有的信息。请先运行 `tbrain reindex --migrate` 把它们补录进 Markdown，--check 无差异后再 --write；确认要以 Markdown 为准覆盖时加 --force（仍会备份）。",
-            report.differences.len()
+            "存在 {} 处有损差异，已拒绝写回。请用 --check 核对，--migrate 可补录缺失字段。仅对确认已处理的歧义项使用 --migrate --resolve-legacy <chg_id,...>。确认以 Markdown 为准时用 --write --force（仍会备份）。",
+            report.lossy_differences.len()
         );
     }
-    let pending_diffs = report.differences.len();
+    let before_projection = report.differences.len();
     md.project(&mut meta, &mut report);
     if mode == Mode::Write {
+        let write_index = report.differences.len() != before_projection
+            || (!md.decisions.is_empty()
+                && (!store.index_path().try_exists()? || !store.index_meta_path().try_exists()?));
         if store.pending_path().try_exists()? {
             backup(store, "pending.json", &mut report)?;
         }
+        if write_index {
+            for path in ["INDEX.md", "state/index_meta.json"] {
+                if store.root.join(path).try_exists()? {
+                    backup(store, path, &mut report)?;
+                }
+            }
+        }
         store.save_pending(&mut md.pending.into_values().collect())?;
-        if report.differences.len() != pending_diffs
-            || (!md.decisions.is_empty()
-                && (!store.index_path().try_exists()? || !store.index_meta_path().try_exists()?))
-        {
+        if write_index {
             store.write_index_and_meta(&meta)?;
         }
     }
+    report
+        .differences
+        .extend_from_slice(&report.lossy_differences);
+    report
+        .differences
+        .extend_from_slice(&report.additive_differences);
     Ok(report)
 }

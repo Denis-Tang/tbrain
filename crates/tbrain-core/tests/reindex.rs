@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 use tbrain_core::config::TbrainConfig;
 use tbrain_core::flag::{pending_statuses, record_flag, FlagRequest};
-use tbrain_core::reindex::{reindex, reindex_with, Mode};
+use tbrain_core::reindex::{reindex, reindex_with, reindex_with_resolution, Mode};
 use tbrain_core::rules::review_candidate_rule;
 use tbrain_core::storage::{CandidateRule, ChangeKind, LongTermRule, PendingChange, ProjectStore};
 
@@ -103,8 +103,9 @@ fn legacy_migration_only_appends_and_backs_up_once() {
     let (cfg, store) = fixture(tmp.path());
     assert!(reindex(&store, Mode::Check).unwrap().differences.is_empty());
     assert!(!store.root.exists());
+    let at = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap();
     store
-        .append_message("test", "s", "user", "old", Utc::now())
+        .append_message("test", "s", "user", "old", at)
         .unwrap();
     let first = flag(&cfg, ChangeKind::NewRule, None, None, None);
     let last = flag(
@@ -130,11 +131,16 @@ fn legacy_migration_only_appends_and_backs_up_once() {
     let pending = fs::read(store.pending_path()).unwrap();
     fs::remove_file(store.root.join(".tbrain.lock")).unwrap();
     let diff = reindex(&store, Mode::Check).unwrap().differences;
-    assert_eq!(diff.len(), 1);
-    assert!(diff[0].contains("supersedes") && diff[0].contains(&last.id));
+    // Legacy lines fall back to the user's message time, losing both flag creation times.
+    assert_eq!(diff.len(), 3);
+    assert_eq!(diff.iter().filter(|d| d.contains(".created_at")).count(), 2);
+    assert!(diff
+        .iter()
+        .any(|d| d.contains("supersedes") && d.contains(&last.id)));
     assert!(!store.root.join(".tbrain.lock").exists());
     assert_eq!(fs::read_to_string(&path).unwrap(), old);
     let migrated = reindex(&store, Mode::Migrate).unwrap();
+    assert!(migrated.differences.is_empty());
     assert_eq!(migrated.backups.len(), 1);
     assert_eq!(
         fs::read_to_string(store.root.join(&migrated.backups[0])).unwrap(),
@@ -158,7 +164,6 @@ fn legacy_migration_only_appends_and_backs_up_once() {
     assert!(store.load_pending().unwrap().contains(&last));
     let mut reordered = store.load_pending().unwrap();
     reordered.reverse();
-    reordered[0].created_at = "2025-01-01".into();
     reordered[0].session_rel_path = reordered[0].session_rel_path.replace('/', "\\");
     reordered[0].user_timestamp = reordered[0].user_timestamp.replace("+00:00", "Z");
     fs::write(
@@ -167,6 +172,29 @@ fn legacy_migration_only_appends_and_backs_up_once() {
     )
     .unwrap();
     assert!(reindex(&store, Mode::Check).unwrap().differences.is_empty());
+}
+
+#[test]
+fn differing_creation_time_blocks_write_even_when_user_timestamp_matches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, store) = fixture(tmp.path());
+    let at = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap();
+    store
+        .append_message("test", "s", "user", "决定", at)
+        .unwrap();
+    let mut change = flag(&cfg, ChangeKind::NewRule, None, None, None);
+    // created_at is an independent fact. Both sides already have an explicit flag time.
+    change.created_at = "2025-01-01T00:00:00Z".into();
+    store.save_pending(&mut vec![change.clone()]).unwrap();
+    for mode in [Mode::Check, Mode::Migrate] {
+        let report = reindex(&store, mode).unwrap();
+        assert_eq!(report.differences, report.lossy_differences);
+        assert_eq!(report.differences.len(), 1);
+        assert!(report.differences[0].contains(".created_at"));
+        assert!(report.differences[0].contains(&change.created_at));
+    }
+    assert!(reindex(&store, Mode::Write).is_err());
+    assert_eq!(store.load_pending().unwrap(), [change]);
 }
 
 #[test]
@@ -254,11 +282,154 @@ fn legacy_resolved_pending_lines_are_not_resurrected_by_write() {
     assert!(err.contains("--migrate"), "{err}");
     assert_eq!(store.load_pending().unwrap().len(), 1, "refused write must not touch pending.json");
 
-    reindex(&store, Mode::Migrate).unwrap();
+    let resolved = reindex_with_resolution(&store, Mode::Migrate, false, Some(&[])).unwrap();
+    assert_eq!(resolved.migrated, 1);
+    assert_eq!(resolved.pending_count, 1);
+    assert!(
+        fs::read_to_string(store.root.join(&merged_long_ago.session_rel_path))
+            .unwrap()
+            .contains("按用户确认补录")
+    );
     assert!(reindex(&store, Mode::Check).unwrap().differences.is_empty());
     reindex(&store, Mode::Write).unwrap();
     let ids: Vec<_> = store.load_pending().unwrap().into_iter().map(|p| p.id).collect();
     assert_eq!(ids, vec![still_pending.id]);
+}
+
+#[test]
+fn interrupted_flag_survives_migration_and_selective_legacy_resolution() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, store) = fixture(tmp.path());
+    store
+        .append_message("test", "s", "user", "决定", Utc::now())
+        .unwrap();
+    let legacy = flag(&cfg, ChangeKind::NewRule, None, None, None);
+    store.save_pending(&mut vec![]).unwrap();
+    let before = fs::read(store.pending_path()).unwrap();
+    let interrupted = flag(&cfg, ChangeKind::Conflict, None, None, None);
+    // Restore the JSON snapshot from just before flag's second write.
+    fs::write(store.pending_path(), &before).unwrap();
+    let path = store.root.join(&interrupted.session_rel_path);
+    let session = fs::read(&path).unwrap();
+    let report = reindex(&store, Mode::Migrate).unwrap();
+    assert_eq!(report.migrated, 0);
+    assert!(report.backups.is_empty());
+    assert_eq!(fs::read(&path).unwrap(), session);
+    assert_eq!(report.lossy_differences.len(), 2);
+    assert!(report
+        .lossy_differences
+        .iter()
+        .all(|d| d.contains("歧义：仅 Markdown 待合并")));
+
+    let report = reindex_with_resolution(&store, Mode::Migrate, false, Some(&[legacy.id])).unwrap();
+    assert_eq!(report.migrated, 1);
+    assert_eq!(report.lossy_differences.len(), 1);
+    assert!(report.lossy_differences[0].contains(&interrupted.id));
+    assert_eq!(
+        fs::read(store.root.join(&report.backups[0])).unwrap(),
+        session
+    );
+    assert!(reindex(&store, Mode::Write).is_err());
+    let forced = reindex_with(&store, Mode::Write, true).unwrap();
+    assert_eq!(
+        fs::read(store.root.join(&forced.backups[0])).unwrap(),
+        before
+    );
+    assert_eq!(store.load_pending().unwrap(), [interrupted]);
+}
+
+#[test]
+fn write_restores_supersedes_dropped_by_legacy_json_writer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, store) = fixture(tmp.path());
+    store
+        .append_message("test", "s", "user", "决定", Utc::now())
+        .unwrap();
+    let first = flag(&cfg, ChangeKind::NewRule, None, None, None);
+    let second = flag(
+        &cfg,
+        ChangeKind::Conflict,
+        Some(first.id.clone()),
+        None,
+        None,
+    );
+    let mut legacy = second.clone();
+    legacy.supersedes = None;
+    store.save_pending(&mut vec![first, legacy]).unwrap();
+    let report = reindex(&store, Mode::Write).unwrap();
+    assert!(report.lossy_differences.is_empty());
+    assert_eq!(report.differences, report.additive_differences);
+    assert_eq!(report.differences.len(), 1);
+    assert!(report.differences[0].contains(".supersedes"));
+    assert!(store.load_pending().unwrap().contains(&second));
+    assert!(reindex(&store, Mode::Check).unwrap().differences.is_empty());
+}
+
+#[test]
+fn mixed_differences_block_write_until_the_json_only_field_is_migrated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, store) = fixture(tmp.path());
+    store
+        .append_message("test", "s", "user", "决定", Utc::now())
+        .unwrap();
+    let mut change = flag(&cfg, ChangeKind::NewRule, None, None, Some("记录".into()));
+    change.note = Some(String::new());
+    change.target_rule = Some("R1".into());
+    store.save_pending(&mut vec![change]).unwrap();
+    let report = reindex(&store, Mode::Check).unwrap();
+    assert!(report.other_differences().is_empty());
+    let json = serde_json::to_value(report).unwrap();
+    assert_eq!(json["differences"].as_array().unwrap().len(), 2);
+    assert!(json["lossy_differences"][0]
+        .as_str()
+        .unwrap()
+        .contains(".target_rule"));
+    assert!(json["additive_differences"][0]
+        .as_str()
+        .unwrap()
+        .contains(".note"));
+    assert!(reindex(&store, Mode::Write).is_err());
+    assert!(reindex(&store, Mode::Migrate)
+        .unwrap()
+        .lossy_differences
+        .is_empty());
+    reindex(&store, Mode::Write).unwrap();
+    let pending = store.load_pending().unwrap();
+    assert_eq!(pending[0].target_rule.as_deref(), Some("R1"));
+    assert_eq!(pending[0].note.as_deref(), Some("记录"));
+}
+
+#[test]
+fn write_backs_up_all_existing_files_before_rebuilding_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, store) = fixture(tmp.path());
+    store
+        .append_message("test", "s", "user", "决定", Utc::now())
+        .unwrap();
+    let change = flag(&cfg, ChangeKind::NewRule, None, None, None);
+    let path = store.root.join(&change.session_rel_path);
+    let raw = fs::read_to_string(&path).unwrap();
+    let status = format!(
+        "- [WITHDRAWN | {} | {}] 已撤回 | 来源失效\n## 会话原话",
+        change.id, change.created_at
+    );
+    fs::write(path, raw.replace("## 会话原话", &status)).unwrap();
+    store.save_pending(&mut vec![]).unwrap();
+    fs::write(store.index_path(), "旧索引").unwrap();
+    let files = ["pending.json", "INDEX.md", "state/index_meta.json"];
+    let before = files.map(|path| fs::read(store.root.join(path)).unwrap());
+    let report = reindex(&store, Mode::Write).unwrap();
+    assert_eq!(report.backups.len(), files.len());
+    assert_eq!(report.other_differences().len(), 1);
+    for (file, bytes) in files.into_iter().zip(before) {
+        let backup = report
+            .backups
+            .iter()
+            .find(|b| b.starts_with(&format!("{file}.bak-")))
+            .unwrap();
+        assert_eq!(fs::read(store.root.join(backup)).unwrap(), bytes);
+    }
+    assert!(reindex(&store, Mode::Check).unwrap().differences.is_empty());
 }
 
 #[test]

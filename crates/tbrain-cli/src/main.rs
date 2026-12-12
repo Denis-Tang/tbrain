@@ -79,13 +79,18 @@ enum Commands {
         /// 只读比较（默认）
         #[arg(long, conflicts_with_all = ["write", "migrate"])]
         check: bool,
-        /// 备份 pending.json 后按 Markdown 写回，旧库请先运行 --migrate
+        /// 备份将覆盖的待办和索引文件后按 Markdown 写回，默认拒绝有损差异
         #[arg(long, conflicts_with = "migrate")]
         write: bool,
-        /// 备份会话并从旧 pending.json 追加缺失字段
+        /// 备份会话并从旧 pending.json 追加缺失字段，仅 Markdown 待合并的歧义项默认保留
         #[arg(long)]
         migrate: bool,
-        /// 与 --write 同用：pending.json 与 Markdown 有差异时仍以 Markdown 为准覆盖（会先备份）
+        /// 与 --migrate 同用，将确认已处理的歧义项补录为 MERGED，省略 ID 时处理全部歧义项
+        #[arg(long, requires = "migrate", conflicts_with_all = ["write", "check"],
+            num_args = 0..=1, value_delimiter = ',', value_name = "chg_id,...", action = clap::ArgAction::Set,
+            value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        resolve_legacy: Option<Vec<String>>,
+        /// 与 --write 同用，有损差异也按 Markdown 覆盖（会先备份）
         #[arg(long, requires = "write")]
         force: bool,
         #[arg(long)]
@@ -382,11 +387,11 @@ fn run() -> Result<()> {
                 .unwrap_or_else(|_| serde_json::json!({}));
             println!("{}", serde_json::to_string(&out)?);
         }
-        Commands::Reindex { project, write, migrate, force, json, .. } => {
-            use tbrain_core::reindex::{reindex_with, Mode};
+        Commands::Reindex { project, write, migrate, resolve_legacy, force, json, .. } => {
+            use tbrain_core::reindex::{reindex_with_resolution, Mode};
             let store = project_store(&load_config()?, &project)?;
             let mode = if write { Mode::Write } else if migrate { Mode::Migrate } else { Mode::Check };
-            let report = reindex_with(&store, mode, force)?;
+            let report = reindex_with_resolution(&store, mode, force, resolve_legacy.as_deref())?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -397,8 +402,17 @@ fn run() -> Result<()> {
                 };
                 println!("{result}。待合并 {} 条，审批与退役 {} 条，补充 {} 条，差异 {} 项",
                     report.pending_count, report.decisions.len(), report.migrated, report.differences.len());
-                for diff in report.differences {
-                    println!("- {diff}");
+                for (label, diffs) in [
+                    ("有损差异", report.lossy_differences.as_slice()),
+                    ("增补差异", report.additive_differences.as_slice()),
+                    ("其他差异", report.other_differences()),
+                ] {
+                    if !diffs.is_empty() {
+                        println!("{label}（{} 项）", diffs.len());
+                        for diff in diffs {
+                            println!("- {diff}");
+                        }
+                    }
                 }
                 for backup in report.backups {
                     println!("备份 {backup}");

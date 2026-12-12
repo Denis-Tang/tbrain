@@ -243,6 +243,14 @@ fn has_tbrain_in_json(path: &Path) -> bool {
     false
 }
 
+/// Claude Code rejects `hookSpecificOutput` on PostCompact (input-only event); SessionStart
+/// already fires again with `source: "compact"`, so re-injection after compaction goes there.
+const CLAUDE_HOOK_EVENTS: [(&str, &str); 3] = [
+    ("SessionStart", "session_start"),
+    ("UserPromptSubmit", "user_prompt"),
+    ("Stop", "stop"),
+];
+
 fn pi_extension_source(exe_str: &str) -> String {
     let escaped = exe_str.replace('\\', "\\\\").replace('"', "\\\"");
     format!(
@@ -380,12 +388,7 @@ pub fn connect_host(host: &str, exe_path: &Path) -> Result<HostActionResult> {
             let mut root = read_json_or_empty(&path)?;
             strip_tbrain_hooks_from_json(&mut root);
             let hooks = ensure_hooks_obj(&mut root);
-            for (ev_name, ev_arg) in [
-                ("SessionStart", "session_start"),
-                ("PostCompact", "post_compact"),
-                ("UserPromptSubmit", "user_prompt"),
-                ("Stop", "stop"),
-            ] {
+            for (ev_name, ev_arg) in CLAUDE_HOOK_EVENTS {
                 let cmd = format!("\"{}\" hook --host claude --event {}", exe_str, ev_arg);
                 push_hook_group(hooks, ev_name, json!({
                     "hooks": [{ "type": "command", "command": cmd, "timeout": 8 }]
@@ -658,6 +661,12 @@ fn strip_tbrain_block_from_dsh_yaml(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_hooks_skip_input_only_post_compact() {
+        let events: Vec<_> = CLAUDE_HOOK_EVENTS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(events, ["SessionStart", "UserPromptSubmit", "Stop"]);
+    }
 
     #[test]
     fn pi_prompt_handler_injects_hook_context() {

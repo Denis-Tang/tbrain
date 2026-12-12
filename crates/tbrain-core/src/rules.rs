@@ -1,7 +1,9 @@
 use crate::config::{atomic_write, TbrainConfig};
 use crate::contract::{inspect_git_state, load_contract, path_matches_any, FeatureSpec, GitSnapshot};
 use crate::flag::pending_statuses;
-use crate::storage::{CandidateRule, LongTermRule, PendingChange, ProjectStore};
+use crate::storage::{
+    parse_source_ref_blocks, CandidateRule, LongTermRule, PendingChange, ProjectStore, RetiredRule,
+};
 use crate::verify::{load_latest_verify, load_ratchet, resolve_project_and_repo, RatchetState};
 use anyhow::{anyhow, Result};
 use chrono::{Local, Utc};
@@ -193,6 +195,50 @@ pub fn resolve_effective_rules(
     })
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Decision {
+    pub at: chrono::DateTime<Utc>,
+    #[serde(flatten)]
+    pub action: RuleAction,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub(crate) enum RuleAction {
+    Approve { rule: LongTermRule, retired: Vec<RetiredRule> },
+    Reject { candidate: CandidateRule },
+    Revoke { retired: RetiredRule },
+    Replace { retired: RetiredRule, rule: LongTermRule },
+    Reinstate { rule: LongTermRule },
+}
+
+impl RuleAction {
+    pub(crate) fn record(self, store: &ProjectStore) -> Result<()> {
+        let decision = Decision { at: Utc::now(), action: self };
+        let source = match &decision.action {
+            Self::Approve { rule, .. } | Self::Replace { rule, .. } | Self::Reinstate { rule } => {
+                &rule.source_ref
+            }
+            Self::Reject { candidate } => &candidate.source_ref,
+            Self::Revoke { retired } => &retired.source_ref,
+        };
+        let line = format!("- [DECISION] {}", serde_json::to_string(&decision)?);
+        if let Some((path, _)) = parse_source_ref_blocks(source) {
+            if store.root.join(&path).try_exists()? {
+                return store.append_session_records(&path, &line);
+            }
+        }
+        let path = store.root.join("decisions.md");
+        let mut raw = if path.try_exists()? {
+            fs::read_to_string(&path)?
+        } else {
+            "# 规则审批记录\n".into()
+        };
+        raw.push_str(&format!("\n{line}\n"));
+        atomic_write(&path, raw.as_bytes())
+    }
+}
+
 pub fn review_candidate_rule(
     cfg: &TbrainConfig,
     project_id: &str,
@@ -208,6 +254,7 @@ pub fn review_candidate_rule(
         .ok_or_else(|| anyhow!("找不到候选规则: {candidate_id}"))?;
     let candidate = meta.candidate_rules.remove(index);
     if approve {
+        let before = meta.retired_rules.len();
         let now = Utc::now();
         for id in candidate.supersedes_rule_id.as_deref().into_iter()
             .filter(|id| *id != candidate.id)
@@ -215,14 +262,20 @@ pub fn review_candidate_rule(
         {
             meta.retire_rule(id, Some(candidate.id.clone()), Some("候选规则已获批准".into()), now);
         }
-        meta.rules.push(LongTermRule {
+        let rule = LongTermRule {
             id: candidate.id,
             text: candidate.text,
             source_ref: candidate.source_ref,
             updated_at: now.with_timezone(&Local).date_naive().to_string(),
             basis: candidate.basis,
             quote: candidate.quote,
-        });
+        };
+        RuleAction::Approve {
+            rule: rule.clone(), retired: meta.retired_rules[before..].to_vec(),
+        }.record(&store)?;
+        meta.rules.push(rule);
+    } else {
+        RuleAction::Reject { candidate }.record(&store)?;
     }
     store.write_index_and_meta(&meta)
 }

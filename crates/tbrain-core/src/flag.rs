@@ -233,6 +233,33 @@ mod tests {
     }
 
     #[test]
+    fn change_line_round_trips_and_reads_legacy_notes() {
+        use crate::storage::{parse_change_line, read_and_parse_session};
+        let old = "- [PENDING | CONFLICT | 2026-03-14T12:00:00Z | id:chg_a] 第 1 轮 (U1) | 目标: R1 | 备注: 旧 | 备注: a";
+        let mut change = parse_change_line(old, "session", "sessions/test.md").unwrap();
+        assert_eq!(change.created_at, change.user_timestamp);
+        assert_eq!(change.note.as_deref(), Some("旧 | 备注: a"));
+        assert_eq!(change.target_rule.as_deref(), Some("R1"));
+        assert_eq!(change.supersedes, None);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ProjectStore::new(tmp.path(), "test", "Test");
+        let rec = store.get_or_create_session("host", "id", Utc::now()).unwrap();
+        change.session_id = rec.session_id;
+        change.session_rel_path = rec.session_rel_path;
+        change.note = Some(" 第一行\n第二行 | 取代: chg_fake".into());
+        change.supersedes = Some("chg_prev".into());
+        change.created_at = Utc::now().to_rfc3339();
+        let path = &change.session_rel_path;
+        store.append_change_line_to_session(path, &change).unwrap();
+        let session = read_and_parse_session(&store.root.join(path)).unwrap();
+        assert_eq!(session.change_lines.len(), 1);
+        let line = &session.change_lines[0];
+        assert!(line.ends_with(" | 取代: chg_prev"));
+        assert_eq!(parse_change_line(line, &session.session_id, path).unwrap(), change);
+    }
+
+    #[test]
     fn explicit_chain_resolves_to_terminal_and_leaves_unrelated_unlabelled() {
         let first = change("chg_a", 14, ChangeKind::NewRule);
         let mut second = change("chg_b", 17, ChangeKind::Conflict);

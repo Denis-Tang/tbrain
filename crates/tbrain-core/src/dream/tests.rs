@@ -121,10 +121,16 @@ fn dream_merges_only_the_chain_tail_and_keeps_old_sources_inactive_after_cleanup
     assert!(update_is_clean(&result));
     let resolved: HashSet<_> = resolved_pending(&result).collect();
     assert_eq!(resolved, HashSet::from([tail.id.clone()]));
-    let (result, cleared) = exec_clear_pending(&store, &[tail.clone(), revoke], &[], &resolved);
+    let (result, cleared) = exec_clear_pending(&store, &[tail.clone(), revoke.clone()], &[], &resolved);
     assert_eq!(result["ok"], true);
     assert_eq!(cleared, 4);
     assert_eq!(store.load_pending().unwrap()[0].id, other.id);
+    for (change, outcome) in [(&first, "SUPERSEDED"), (&withdrawn, "SUPERSEDED"),
+        (&tail, "MERGED"), (&revoke, "WITHDRAWN")] {
+        let session = read_and_parse_session(&store.root.join(&change.session_rel_path)).unwrap();
+        assert!(session.change_lines[0].starts_with("- [PENDING | "));
+        assert!(session.change_lines.last().unwrap().starts_with(&format!("- [{outcome} | {} | ", change.id)));
+    }
 
     // Another batch, or a later run, can still read the old transcript.
     assert!(update_is_clean(&update_rules_and_index(&store, &plan).unwrap()));
@@ -132,6 +138,60 @@ fn dream_merges_only_the_chain_tail_and_keeps_old_sources_inactive_after_cleanup
     assert_eq!(meta.rules.len(), 1);
     assert_eq!(meta.rules[0].source_ref, tail.source_ref());
     assert!(meta.candidate_rules.is_empty());
+
+    use crate::reindex::{reindex, Mode};
+    fs::remove_file(store.pending_path()).unwrap();
+    fs::remove_file(store.index_meta_path()).unwrap();
+    reindex(&store, Mode::Write).unwrap();
+    assert_eq!(store.load_pending().unwrap(), [other]);
+    assert_eq!(store.load_index_meta().unwrap().inactive_rule_sources, meta.inactive_rule_sources);
+    assert!(reindex(&store, Mode::Check).unwrap().differences.is_empty());
+}
+
+#[test]
+fn reindex_does_not_revive_revoked_approval() {
+    use crate::flag::{record_flag, FlagRequest};
+    use crate::reindex::{reindex, Mode};
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, store) = fixture(tmp.path());
+    let entry = append_session(&store, "a", "2025-07-07");
+    let mut meta = store.load_index_meta().unwrap();
+    meta.candidate_rules.push(CandidateRule {
+        id: "R1".into(), source_ref: format!("{}#U1", entry.raw_rel_path),
+        text: "Old rule".into(), quote: None, reason: "review".into(),
+        basis: "user_stated".into(), created_at: "2025-07-07".into(), supersedes_rule_id: None,
+    });
+    store.write_index_and_meta(&meta).unwrap();
+    crate::rules::review_candidate_rule(&cfg, &store.project_id, None, "R1", true).unwrap();
+    let change = record_flag(&cfg, FlagRequest {
+        project_id: store.project_id.clone(), kind: ChangeKind::Revoke, host_key: None,
+        round_override: None, target_rule: Some("R1".into()), supersedes: None, note: None,
+    }).unwrap();
+    let result = update_rules_and_index(&store, &json!({"retire_rules":[{"id":"R1"}]})).unwrap();
+    let resolved = resolved_pending(&result).collect();
+    let (_, cleared) = exec_clear_pending(&store, &[change.clone()], &[change.id], &resolved);
+    assert_eq!(cleared, 1);
+    let expected = store.load_index_meta().unwrap();
+    assert_eq!(expected.retired_rules.len(), 1);
+    fs::remove_file(store.pending_path()).unwrap();
+    fs::remove_file(store.index_meta_path()).unwrap();
+    let report = reindex(&store, Mode::Write).unwrap();
+    assert_eq!(report.decisions, ["approve R1", "revoke R1"]);
+    assert!(store.load_pending().unwrap().is_empty());
+    let restored = store.load_index_meta().unwrap();
+    assert!(restored.rules.is_empty());
+    assert_eq!(restored.retired_rules, expected.retired_rules);
+    assert!(reindex(&store, Mode::Check).unwrap().differences.is_empty());
+
+    let later = append_session(&store, "later", "2025-08-01");
+    let plan = json!({"upsert_rules":[{
+        "id":"R1", "text":"New rule", "source_ref":format!("{}#U1", later.raw_rel_path),
+        "quote":"Budget review"
+    }]});
+    assert!(update_is_clean(&update_rules_and_index(&store, &plan).unwrap()));
+    fs::remove_file(store.index_meta_path()).unwrap();
+    reindex(&store, Mode::Write).unwrap();
+    assert_eq!(store.load_index_meta().unwrap().rules[0].text, "New rule");
 }
 
 #[test]
@@ -678,4 +738,10 @@ fn unified_pipeline_preserves_long_ratified_proposal_tiers_rules_and_skips_escal
     let after = store.load_index_meta().unwrap();
     assert!(after.rules.iter().any(|r| r.id == "R-RATIFIED" && r.basis == "user_ratified"));
     assert!(!after.candidate_rules.iter().any(|r| r.id == "R-PASTED"));
+    let session = read_and_parse_session(&store.root.join(&entry.raw_rel_path)).unwrap();
+    let actions: Vec<_> = session.change_lines.iter()
+        .filter_map(|line| line.strip_prefix("- [DECISION] "))
+        .map(|json| serde_json::from_str::<crate::rules::Decision>(json).unwrap().action)
+        .collect();
+    assert!(matches!(&actions[..], [RuleAction::Approve { .. }, RuleAction::Reject { .. }]));
 }

@@ -1,6 +1,8 @@
 use crate::config::{LlmConfig, ProjectConfig, TbrainConfig};
 use crate::flag::{pending_statuses, FlagStatus};
-use crate::rules::{load_hardening_suggestions, save_hardening_suggestions, HardeningSuggestion};
+use crate::rules::{
+    load_hardening_suggestions, save_hardening_suggestions, HardeningSuggestion, RuleAction,
+};
 use crate::storage::{
     collapse_whitespace, is_pasted_content, normalize_topic, parse_source_ref_blocks,
     read_and_parse_session, source_ref_basis, verify_extractive_anchor,
@@ -1189,13 +1191,21 @@ fn update_rules_and_index(store: &ProjectStore, args: &Value) -> Result<Value> {
             if let Some(change) = matching_change.or(new_rule_change) {
                 resolved.insert(change.id.clone());
             }
-            if let Some(target) = supersedes {
-                meta.retire_rule(&target, Some(id.into()), Some("用户打标更新规则".into()), now);
-            }
-            meta.rules.push(LongTermRule {
+            let rule = LongTermRule {
                 id: id.into(), text: text.into(), source_ref: source, basis: basis.into(),
                 quote: Some(quote), updated_at: updated_at.clone(),
-            });
+            };
+            if let Some(target) = supersedes {
+                if meta.retire_rule(&target, Some(id.into()), Some("用户打标更新规则".into()), now) {
+                    RuleAction::Replace {
+                        retired: meta.retired_rules.last().unwrap().clone(), rule: rule.clone(),
+                    }.record(store)?;
+                }
+            } else if meta.retired_rules.iter().any(|old| old.id == id) {
+                // A later use of the same ID must survive replay of an earlier retirement.
+                RuleAction::Reinstate { rule: rule.clone() }.record(store)?;
+            }
+            meta.rules.push(rule);
             meta.candidate_rules.retain(|rule| rule.id != id);
         } else {
             let candidate = CandidateRule {
@@ -1229,10 +1239,16 @@ fn update_rules_and_index(store: &ProjectStore, args: &Value) -> Result<Value> {
             rule.id == id && rule.superseded_by == superseded_by
         });
         if let Some(change) = authorized {
-            if (superseded_by.as_deref() != Some(id)
-                && meta.retire_rule(id, superseded_by, item["reason"].as_str().map(str::to_string), now))
-                || already_retired
-            {
+            let changed = superseded_by.as_deref() != Some(id)
+                && meta.retire_rule(id, superseded_by, item["reason"].as_str().map(str::to_string), now);
+            if changed {
+                let retired = meta.retired_rules.last().unwrap().clone();
+                match meta.rules.iter().find(|rule| Some(&rule.id) == retired.superseded_by.as_ref()) {
+                    Some(rule) => RuleAction::Replace { retired, rule: rule.clone() },
+                    None => RuleAction::Revoke { retired },
+                }.record(store)?;
+            }
+            if changed || already_retired {
                 resolved.insert(change.id.clone());
                 continue;
             }
@@ -1417,21 +1433,37 @@ fn exec_clear_pending(
         .filter(|(p, status)| status.status == FlagStatus::Current && p.kind != ChangeKind::Revoke)
         .map(|(p, _)| p.source_ref()).collect();
     let mut inactive_sources = Vec::new();
+    let mut records = std::collections::BTreeMap::<&str, Vec<String>>::new();
+    let at = Utc::now().to_rfc3339();
     let cleared_ids: HashSet<_> = pending.iter().zip(&statuses).filter_map(|(p, status)| {
         if status.superseded_by.is_some_and(|id| cleared_tails.contains(id))
             || cleared_tails.contains(p.id.as_str())
         {
-            if status.in_chain && (status.status == FlagStatus::Superseded || p.kind == ChangeKind::Revoke) {
-                let source = p.source_ref();
-                if !active_sources.contains(&source) {
-                    inactive_sources.push(source);
-                }
+            let outcome = if status.status == FlagStatus::Superseded {
+                "SUPERSEDED"
+            } else if p.kind == ChangeKind::Revoke {
+                "WITHDRAWN"
+            } else {
+                "MERGED"
+            };
+            let mut line = format!("- [{outcome} | {} | {at}]", p.id);
+            if status.in_chain && (status.status == FlagStatus::Superseded || p.kind == ChangeKind::Revoke)
+                && !active_sources.contains(&p.source_ref())
+            {
+                inactive_sources.push(p.source_ref());
+                line.push_str(" | 来源失效");
             }
+            records.entry(&p.session_rel_path).or_default().push(line);
             Some(p.id.clone())
         } else {
             None
         }
     }).collect();
+    for (path, lines) in records {
+        if let Err(err) = store.append_session_records(path, &lines.join("\n")) {
+            return (json!({"ok": false, "error":err.to_string()}), 0);
+        }
+    }
     if !inactive_sources.is_empty() {
         // Save inactive sources before dropping pending IDs so later batches cannot revive them.
         let save = (|| -> Result<()> {

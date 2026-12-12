@@ -4,6 +4,7 @@ pub mod dream;
 pub mod flag;
 pub mod hook;
 pub mod hosts;
+pub mod reindex;
 pub mod role;
 pub mod rules;
 pub mod scheduler;

@@ -65,6 +65,22 @@ enum Commands {
         #[arg(long)]
         note: Option<String>,
     },
+    /// 从会话 Markdown 检查或重建待合并变更与审批结果
+    Reindex {
+        #[arg(long)]
+        project: String,
+        /// 只读比较（默认）
+        #[arg(long, conflicts_with_all = ["write", "migrate"])]
+        check: bool,
+        /// 备份 pending.json 后按 Markdown 写回，旧库请先运行 --migrate
+        #[arg(long, conflicts_with = "migrate")]
+        write: bool,
+        /// 备份会话并从旧 pending.json 追加缺失字段
+        #[arg(long)]
+        migrate: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// [已冻结] 手动或定时触发统一 Dreaming 整理管线（默认单轮结构化提炼 + 遇未解 pending 按需升级工具循环；fast-batch 仅跑单轮提炼）
     #[command(hide = true)]
     Dream {
@@ -353,6 +369,29 @@ fn run() -> Result<()> {
             let out = handle_hook(&cfg, &host, &event, &payload)
                 .unwrap_or_else(|_| serde_json::json!({}));
             println!("{}", serde_json::to_string(&out)?);
+        }
+        Commands::Reindex { project, write, migrate, json, .. } => {
+            use tbrain_core::reindex::{reindex, Mode};
+            let store = project_store(&load_config()?, &project)?;
+            let mode = if write { Mode::Write } else if migrate { Mode::Migrate } else { Mode::Check };
+            let report = reindex(&store, mode)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let result = match mode {
+                    Mode::Check => "只读检查",
+                    Mode::Write => "已写回，以下为写前差异",
+                    Mode::Migrate => "已迁移，以下为剩余差异",
+                };
+                println!("{result}。待合并 {} 条，审批与退役 {} 条，补充 {} 条，差异 {} 项",
+                    report.pending_count, report.decisions.len(), report.migrated, report.differences.len());
+                for diff in report.differences {
+                    println!("- {diff}");
+                }
+                for backup in report.backups {
+                    println!("备份 {backup}");
+                }
+            }
         }
         Commands::Flag {
             project,

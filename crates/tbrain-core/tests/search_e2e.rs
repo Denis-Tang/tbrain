@@ -1569,3 +1569,67 @@ fn search_scales_across_mixed_dreamed_and_fresh_sessions() {
         }
     }
 }
+
+#[test]
+fn read_tolerates_missing_or_wrong_month_dir_by_unique_session_stem() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, store) = recall_fixture(tmp.path());
+    let at = parse_flexible_timestamp("2026-12-05").unwrap();
+    store.append_message("pi", "s1", "user", "缓存 TTL 为 300s", at).unwrap();
+    let entry = store.load_index_meta().unwrap().sessions.remove(0);
+    let real = entry.raw_rel_path.replace('\\', "/");
+    let id = entry.session_id.clone();
+    assert!(real.starts_with("sessions/") && real.matches('/').count() == 2, "{real}");
+
+    let exact = read_memory(&store, &ReadRequest { target: real.clone(), ..Default::default() }).unwrap();
+    for target in [
+        format!("sessions/{id}.md"),
+        format!("{id}.md"),
+        format!("sessions/1999-01/{id}.md"),
+        format!("sessions\\{id}.md"),
+    ] {
+        let got = read_memory(&store, &ReadRequest { target: target.clone(), ..Default::default() })
+            .unwrap_or_else(|e| panic!("{target}: {e}"));
+        assert_eq!(got.resolved_path, real, "{target}");
+        assert_eq!(got.content, exact.content, "{target}");
+        assert_eq!(got.view_used, "raw", "{target}");
+    }
+
+    let missing = read_memory(&store, &ReadRequest { target: "sessions/nope.md".into(), ..Default::default() })
+        .unwrap_err()
+        .to_string();
+    assert!(missing.contains("找不到"), "{missing}");
+    let no_pruned = read_memory(&store, &ReadRequest { target: format!("pruned/{id}.md"), ..Default::default() })
+        .unwrap_err()
+        .to_string();
+    assert!(no_pruned.contains("精简版"), "{no_pruned}");
+    // Still rejects traversal and arbitrary nested paths.
+    assert!(read_memory(&store, &ReadRequest { target: format!("../{id}.md"), ..Default::default() }).is_err());
+    assert!(read_memory(&store, &ReadRequest { target: format!("other/{id}.md"), ..Default::default() }).is_err());
+}
+
+#[test]
+fn read_stem_fallback_reports_candidates_when_ambiguous() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, store) = recall_fixture(tmp.path());
+    let at = parse_flexible_timestamp("2026-12-05").unwrap();
+    store.append_message("pi", "s1", "user", "第一条", at).unwrap();
+    let mut meta = store.load_index_meta().unwrap();
+    let first = meta.sessions[0].clone();
+    let stem = first.session_id.clone();
+    let mut twin = first.clone();
+    twin.session_id = format!("{stem}-legacy");
+    twin.raw_rel_path = format!("sessions/2026-11/{stem}.md");
+    meta.sessions.push(twin);
+    store.write_index_and_meta(&meta).unwrap();
+
+    let err = read_memory(&store, &ReadRequest { target: format!("sessions/{stem}.md"), ..Default::default() })
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("不唯一"), "{err}");
+    assert!(err.contains(&first.raw_rel_path.replace('\\', "/")), "{err}");
+    assert!(err.contains(&format!("sessions/2026-11/{stem}.md")), "{err}");
+    // An exact session id still resolves without ambiguity.
+    let by_id = read_memory(&store, &ReadRequest { target: stem.clone(), ..Default::default() }).unwrap();
+    assert_eq!(by_id.resolved_path, first.raw_rel_path.replace('\\', "/"));
+}

@@ -443,7 +443,8 @@ fn resolve_target(
     if target.contains('/') && !explicit {
         bail!("无效的会话路径: {target}");
     }
-    let entry = store.load_index_meta()?.sessions.into_iter().find(|s| {
+    let sessions = store.load_index_meta()?.sessions;
+    let mut entry = sessions.iter().find(|s| {
         if explicit {
             s.raw_rel_path.replace('\\', "/") == target
                 || s.pruned_rel_path
@@ -453,16 +454,60 @@ fn resolve_target(
             s.session_id == target
         }
     });
-    let path = if explicit && (view == "auto" || view == view_used(target)) {
+    // Readers often drop or mistype the `YYYY-MM/` directory (`sessions/<id>.md`, `<id>.md`).
+    // When the literal target resolves to nothing, fall back to a unique file-stem match.
+    let stem_fallback = entry.is_none()
+        && target.ends_with(".md")
+        && !(explicit && store.root.join(target).is_file());
+    if stem_fallback {
+        entry = unique_session_by_stem(&sessions, target)?;
+    }
+    let view = if stem_fallback && view == "auto" {
+        view_used(target)
+    } else {
+        view
+    };
+    let path = if explicit && !stem_fallback && (view == "auto" || view == view_used(target)) {
         target.to_string()
-    } else if let Some(s) = &entry {
+    } else if let Some(s) = entry {
         session_path(s, view)
             .ok_or_else(|| anyhow!("会话没有精简版: {target}"))?
             .replace('\\', "/")
     } else {
         bail!("找不到会话或指定版本: {target}");
     };
-    Ok((path, entry))
+    Ok((path, entry.cloned()))
+}
+
+fn unique_session_by_stem<'a>(
+    sessions: &'a [SessionIndexEntry],
+    target: &str,
+) -> Result<Option<&'a SessionIndexEntry>> {
+    fn file_stem(path: &str) -> Option<&str> {
+        path.rsplit(['/', '\\']).next()?.strip_suffix(".md")
+    }
+    let Some(stem) = file_stem(target) else {
+        return Ok(None);
+    };
+    let matches: Vec<_> = sessions
+        .iter()
+        .filter(|s| {
+            s.session_id == stem
+                || file_stem(&s.raw_rel_path) == Some(stem)
+                || s.pruned_rel_path.as_deref().and_then(file_stem) == Some(stem)
+        })
+        .collect();
+    if matches.len() > 1 {
+        let candidates: Vec<_> = matches
+            .iter()
+            .map(|s| s.raw_rel_path.replace('\\', "/"))
+            .collect();
+        bail!(
+            "会话路径不唯一: {target}；候选: {}（请改用完整路径）",
+            candidates.join("、")
+        );
+    }
+    Ok(matches.into_iter().next())
 }
 
 pub fn read_memory(store: &ProjectStore, request: &ReadRequest) -> Result<ReadResult> {

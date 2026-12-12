@@ -49,11 +49,43 @@ mod tests {
         assert_eq!(injected_command(Path::new(spaced)), format!("\"{}\"", spaced.replace('\\', "/")));
         assert_eq!(injected_command(&std::env::current_exe().unwrap()), "tbrain");
     }
+
+    #[test]
+    fn only_first_pre_invocation_of_a_turn_is_handled() {
+        assert!(!is_follow_up_invocation("pre_invocation", &json!({ "invocationNum": 0 })));
+        assert!(!is_follow_up_invocation("pre_invocation", &json!({})));
+        assert!(is_follow_up_invocation("pre_invocation", &json!({ "invocationNum": 3 })));
+        assert!(!is_follow_up_invocation("user_prompt", &json!({ "invocationNum": 3 })));
+    }
+
+    #[test]
+    fn reads_last_antigravity_planner_reply_from_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript.jsonl");
+        let rows = [
+            json!({ "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>hi</USER_REQUEST>" }),
+            json!({ "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "第一段回答" }),
+            json!({ "step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "tool_calls": [{ "name": "read_file" }] }),
+            json!({ "step_index": 3, "source": "MODEL", "type": "GENERIC", "content": "tool output" }),
+            json!({ "step_index": 4, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "最终回答" }),
+            json!({ "step_index": 5, "source": "MODEL", "type": "PLANNER_RESPONSE", "tool_calls": [] }),
+        ];
+        let text: Vec<String> = rows.iter().map(Value::to_string).collect();
+        fs::write(&path, text.join("\n")).unwrap();
+        assert_eq!(read_latest_assistant_from_transcript(&path).as_deref(), Some("最终回答"));
+    }
 }
 
 /// Unified fast hook handler for all 5 hosts:
 /// antigravity, codex, claude, pi, dsh.
 pub fn handle_hook(cfg: &TbrainConfig, host: &str, event: &str, payload: &Value) -> Result<Value> {
+    if is_follow_up_invocation(event, payload) {
+        // Antigravity fires PreInvocation before EVERY model call in a turn
+        // (invocationNum 0, 1, 2, ... after each tool round). Only the first one
+        // carries a new user message; later ones would just repeat work on the
+        // critical path, so answer them instantly and keep them out of usage stats.
+        return Ok(json!({}));
+    }
     let mut usage = Usage::start("hook");
     let (role, caller) = if usage.enabled() {
         role_and_caller(Some(host), payload, &cfg.role_policy)
@@ -122,6 +154,10 @@ fn handle_project_hook(
             let rec = store.get_or_create_session(host, &host_session_id, now)?;
             let context =
                 build_startup_context(&store, project, &rec.session_id, host, &host_session_id)?;
+            if !context.trim().is_empty() {
+                let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
+                store.mark_startup_delivered(&host_key)?;
+            }
             Ok((context, 0))
         }
         "user_prompt" | "pre_invocation" => {
@@ -134,7 +170,11 @@ fn handle_project_hook(
             let Some(rec) = state.by_host_key.get(&host_key) else {
                 return Ok((String::new(), 0));
             };
-            let mut context = if rec.last_round == 1 && event == "pre_invocation" {
+            // Fallback for hosts whose SessionStart output never reached the model.
+            let mut context = if rec.last_round == 1
+                && event == "pre_invocation"
+                && !rec.startup_delivered
+            {
                 build_startup_context(&store, project, &rec.session_id, host, &host_session_id)?
             } else {
                 String::new()
@@ -374,6 +414,14 @@ fn extract_session_id(payload: &Value, cwd: &str) -> String {
     format!("cwd-{}", crate::config::slugify_project_id(cwd))
 }
 
+fn is_follow_up_invocation(event: &str, payload: &Value) -> bool {
+    event == "pre_invocation"
+        && payload
+            .get("invocationNum")
+            .and_then(Value::as_i64)
+            .is_some_and(|n| n > 0)
+}
+
 fn extract_prompt(payload: &Value) -> String {
     for key in ["prompt", "lastUserInput", "user_prompt", "message"] {
         if let Some(s) = payload.get(key).and_then(|v| v.as_str()) {
@@ -422,6 +470,16 @@ fn read_latest_assistant_from_transcript(path: &Path) -> Option<String> {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             continue;
         };
+        // Antigravity: {"source":"MODEL","type":"PLANNER_RESPONSE","content":"..."};
+        // tool-call-only planner steps carry no content and are skipped.
+        if row.get("type").and_then(Value::as_str) == Some("PLANNER_RESPONSE") {
+            if let Some(text) = row.get("content").and_then(Value::as_str) {
+                if !text.trim().is_empty() {
+                    return Some(text.to_string());
+                }
+            }
+            continue;
+        }
         // Claude / Pi / Codex common transcript shapes
         let role = row
             .get("role")

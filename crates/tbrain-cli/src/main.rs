@@ -524,10 +524,11 @@ fn run() -> Result<()> {
                 println!("记忆根目录: {}", cfg.memory_root.display());
                 println!("定时整理: {}", sched.detail);
                 for h in hosts {
-                    let mark = if h.connected {
-                        "[已接通]"
-                    } else {
-                        "[已断开]"
+                    let mark = match (h.connected, h.status.as_str()) {
+                        (true, "stale") => "[需修复]",
+                        (true, "needs_trust") => "[待信任]",
+                        (true, _) => "[已接通]",
+                        (false, _) => "[已断开]",
                     };
                     println!("  {} {} - {}", mark, h.display_name, h.detail);
                 }

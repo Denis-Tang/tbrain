@@ -265,6 +265,10 @@ pub struct ActiveSessionRecord {
     pub transcript_cursor: usize,
     #[serde(default)]
     pub pushed_blocks: Vec<String>,
+    /// SessionStart already injected the startup note into this host session,
+    /// so the first PreInvocation must not inject it a second time.
+    #[serde(default)]
+    pub startup_delivered: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -533,6 +537,20 @@ impl ProjectStore {
         self.save_active_state(&state)
     }
 
+    /// Called under the project lock after a SessionStart injection.
+    pub fn mark_startup_delivered(&self, host_key: &str) -> Result<()> {
+        let mut state = self.load_active_state()?;
+        let rec = state
+            .by_host_key
+            .get_mut(host_key)
+            .ok_or_else(|| anyhow!("找不到活动会话: {host_key}"))?;
+        if rec.startup_delivered {
+            return Ok(());
+        }
+        rec.startup_delivered = true;
+        self.save_active_state(&state)
+    }
+
     pub fn get_or_create_session(
         &self,
         host: &str,
@@ -603,6 +621,7 @@ impl ProjectStore {
             last_activity_at: Utc::now().to_rfc3339(),
             transcript_cursor: 0,
             pushed_blocks: Vec::new(),
+            startup_delivered: false,
         };
         state.by_host_key.insert(host_key.clone(), rec.clone());
         state.latest_host_key = Some(host_key);

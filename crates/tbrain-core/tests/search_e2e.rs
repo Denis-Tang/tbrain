@@ -263,6 +263,18 @@ fn pre_invocation_combines_startup_and_recency_ranked_pointers() {
 }
 
 #[test]
+fn pre_invocation_skips_startup_already_delivered_by_session_start() {
+    // Antigravity runs SessionStart, then PreInvocation for the first message;
+    // both reach the model, so the startup note must be injected only once.
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, _store) = recall_fixture(tmp.path());
+    let start = prompt_hook(&cfg, "session_start", "agy-1", "");
+    assert!(start["additionalContext"].as_str().unwrap().starts_with("[Tbrain 项目记忆"));
+    let first = prompt_hook(&cfg, "pre_invocation", "agy-1", "Review the backfill_worker setup.");
+    assert_eq!(first, serde_json::json!({}), "startup note injected twice: {first}");
+}
+
+#[test]
 fn push_recall_requires_rare_terms_in_the_same_window() {
     let tmp = tempfile::tempdir().unwrap();
     let (cfg, store) = recall_fixture(tmp.path());

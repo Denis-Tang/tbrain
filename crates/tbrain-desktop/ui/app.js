@@ -296,20 +296,24 @@ function setDreamRunning(running) {
 async function refreshOverviewOnly() {
   overview = await invoke("get_overview");
   document.getElementById("app-version").textContent = `v${overview.version}`;
-  setDreamRunning(overview.dream_running);
   // Dreaming 冻结时隐藏“整理”页与“整理模型”设置
   const dreamOn = Boolean(overview.dreaming_enabled);
   document.getElementById("nav-dream").hidden = !dreamOn;
+  document.getElementById("tab-dream").hidden = !dreamOn;
   document.getElementById("card-dream-llm").hidden = !dreamOn;
   if (!dreamOn && document.getElementById("tab-dream").classList.contains("active")) {
     switchTab("projects");
   }
   renderAgents();
-  renderDream();
+  if (dreamOn) {
+    setDreamRunning(overview.dream_running);
+    renderDream();
+  }
   renderSettings();
 }
 
 async function refreshSchedule() {
+  if (!overview?.dreaming_enabled) return;
   try {
     scheduleStatus = await invoke("get_schedule_status");
     renderDream();
@@ -354,8 +358,7 @@ async function loadAllProjectViews() {
 /** Collect everything that needs the user's attention, most severe first. */
 function collectAttention(p, view) {
   const items = [];
-  const v = view?.latest_verify;
-  const eff = view?.effective;
+  const v = view?.contract_present ? view.latest_verify : null;
   const memDir = view?.memory_dir || "";
 
   if (v?.gate_tamper_warning) {
@@ -399,7 +402,7 @@ function collectAttention(p, view) {
       });
     }
   }
-  for (const c of eff?.candidate_rules || []) {
+  for (const c of view?.candidate_rules || []) {
     items.push({
       sev: "info",
       icon: "bulb",
@@ -415,16 +418,21 @@ function collectAttention(p, view) {
   for (const item of view?.pending || []) {
     const k = PENDING_KIND[item.kind] || { label: item.kind, icon: "edit", sev: "" };
     const target = item.target_rule ? ` · 针对 ${item.target_rule}` : "";
+    const superseded = item.status === "superseded";
+    const label = superseded
+      ? `已被 ${item.superseded_by} 取代 · 不再生效`
+      : "现行 · 等待合并进长期规则";
     items.push({
-      sev: k.sev,
+      superseded,
+      sev: superseded ? "quiet" : k.sev,
       icon: k.icon,
       kind: k.label + target,
       title: item.note || `第 ${item.round} 轮原话 ${item.block_id}`,
-      sub: `${shortTime(item.user_timestamp)} · 第 ${item.round} 轮 · 已生效，等待合并进长期规则`,
+      sub: `${shortTime(item.user_timestamp)} · 第 ${item.round} 轮 · ${label}`,
       actions: [{ label: "原话", attr: "data-open-path", value: joinPath(memDir, item.session_rel_path), cls: "quiet" }],
     });
   }
-  for (const s of eff?.hardening_suggestions || []) {
+  for (const s of (view?.contract_present && view.hardening_suggestions) || []) {
     items.push({
       sev: "info",
       icon: "bulb",
@@ -434,6 +442,10 @@ function collectAttention(p, view) {
     });
   }
   return items;
+}
+
+function attentionCount(items) {
+  return items.filter((item) => !item.superseded).length;
 }
 
 function renderAttention(items) {
@@ -446,7 +458,7 @@ function renderAttention(items) {
         <div class="attn-row">
           <span class="sev ${it.sev}">${ICONS[it.icon] || ICONS.warn}</span>
           <div class="attn-main">
-            <div class="attn-title"><span class="attn-kind">${escapeHtml(it.kind)}</span>${escapeHtml(it.title)}</div>
+            <div class="attn-title${it.superseded ? " muted-line" : ""}"><span class="attn-kind">${escapeHtml(it.kind)}</span>${escapeHtml(it.title)}</div>
             ${it.sub ? `<div class="attn-sub">${escapeHtml(it.sub)}</div>` : ""}
           </div>
           ${(it.actions || []).length ? `
@@ -469,12 +481,8 @@ function sectionRows(key, rows) {
   };
 }
 
-function verifyHeaderChip(v, loading, contractPresent) {
-  if (loading) return `<span class="chip plain">读取中</span>`;
-  if (!contractPresent || v?.ratchet_status === "no_contract") {
-    return `<span class="chip plain" title="仓库里还没有 .tbrain/contract.toml，验货不会运行任何检查">未配置检查</span>`;
-  }
-  if (!v) return `<span class="chip plain">未验货</span>`;
+function verifyHeaderChip(v) {
+  if (!v || v.ratchet_status === "no_contract") return `<span class="chip plain">未验货</span>`;
   const when = relativeTime(v.timestamp);
   const tip = `${when ? when + " · " : ""}耗时 ${formatMs(v.total_duration_ms)}`;
   return v.passed
@@ -491,7 +499,7 @@ function renderProjectSummary(projects) {
   let attention = 0;
   for (const p of projects) {
     const view = projectViews.get(p.id);
-    if (view) attention += collectAttention(p, view).length;
+    if (view) attention += attentionCount(collectAttention(p, view));
   }
   el.textContent = viewsLoaded
     ? `${projects.length} 个项目 · ${attention ? `${attention} 项待处理` : "全部正常"}`
@@ -517,16 +525,17 @@ function renderProjects() {
     const loadError = projectErrors.get(p.id);
     const loading = !view && !loadError;
     const isExpanded = expandedProjects.has(p.id);
-    const eff = view?.effective;
-    const v = view?.latest_verify;
-    const rules = eff?.effective_rules || [];
+    const contractPresent = Boolean(view?.contract_present);
+    const v = contractPresent ? view.latest_verify : null;
+    const rules = view?.rules || [];
     const sessions = view?.sessions || [];
     const memDir = view?.memory_dir || "";
     const attention = view ? collectAttention(p, view) : [];
+    const count = attentionCount(attention);
 
-    const where = eff?.git?.is_git
-      ? `${eff.git.branch} · ${eff.git.head_sha}`
-      : (p.paths?.[0] || "");
+    const where = view?.git?.is_git
+      ? `${view.git.branch} · ${view.git.head_sha}`
+      : (p.paths?.[0] || memDir);
     const metaHtml = loading
       ? `<span class="skeleton"></span>`
       : loadError
@@ -558,15 +567,8 @@ function renderProjects() {
     const sessSec = sectionRows(`${p.id}:sessions`, sessionRows);
 
     // Verify details
-    const contractPresent = Boolean(eff?.contract_present);
-    const verifyIntro = `<div class="verify-intro">验货会按仓库里的 <code>.tbrain/contract.toml</code> 运行你配置的测试/构建命令，扫描禁止的代码模式，并检查门禁有没有被悄悄删减。Agent 收尾时也会被提示运行它。</div>`;
-    const verifyDetail = !contractPresent
-      ? `${verifyIntro}
-        <div class="verify-strip">
-          <span class="muted-line">这个仓库还没有检查配置，所以验货不会运行任何检查。</span>
-          <button type="button" class="btn secondary sm" data-init-contract>创建配置模板</button>
-        </div>`
-      : v
+    const verifyIntro = `<div class="verify-intro">验货会按仓库里的 <code>.tbrain/contract.toml</code> 运行你配置的测试/构建命令，扫描禁止的代码模式，并检查门禁有没有被悄悄删减。</div>`;
+    const verifyDetail = v
       ? `${verifyIntro}
         <div class="verify-meta">上次验货 ${escapeHtml(relativeTime(v.timestamp) || "—")} · 耗时 ${escapeHtml(formatMs(v.total_duration_ms))} · ${escapeHtml(RATCHET_TEXT[v.ratchet_status] || v.ratchet_status)}</div>
         <div class="verify-strip">
@@ -591,14 +593,14 @@ function renderProjects() {
           <span class="project-info">
             <span class="project-name-line">
               <span class="name-text">${escapeHtml(p.name)}</span>
-              ${verifyHeaderChip(v, loading, contractPresent)}
-              ${attention.length > 0 ? `<span class="chip warn">${attention.length} 项待处理</span>` : ""}
+              ${contractPresent ? verifyHeaderChip(v) : ""}
+              ${count ? `<span class="chip warn">${count} 项待处理</span>` : ""}
             </span>
             <span class="project-meta">${metaHtml}</span>
           </span>
         </button>
         <div class="project-actions">
-          <button type="button" class="btn secondary sm" data-verify title="按 .tbrain/contract.toml 运行测试、代码扫描和门禁检查">验货</button>
+          ${contractPresent ? `<button type="button" class="btn secondary sm" data-verify title="按 .tbrain/contract.toml 运行测试、代码扫描和门禁检查">验货</button>` : ""}
           <button type="button" class="icon-btn" data-menu aria-label="更多操作" aria-haspopup="menu" aria-expanded="false" title="更多操作">
             <svg viewBox="0 0 16 16"><circle cx="3.5" cy="8" r="1.3"/><circle cx="8" cy="8" r="1.3"/><circle cx="12.5" cy="8" r="1.3"/></svg>
           </button>
@@ -613,7 +615,7 @@ function renderProjects() {
           <div class="project-body">
             ${loading ? `<div class="muted-line">正在读取项目记忆…</div>` : loadError ? `<div class="tamper-strip">${escapeHtml(loadError)}</div>` : `
             <div class="p-section">
-              <div class="p-section-head"><h3>需要处理 ${attention.length ? `<span class="count warn">${attention.length}</span>` : ""}</h3></div>
+              <div class="p-section-head"><h3>需要处理 ${count ? `<span class="count warn">${count}</span>` : ""}</h3></div>
               ${renderAttention(attention)}
             </div>
 
@@ -634,15 +636,15 @@ function renderProjects() {
                 : `<div class="item-list">${sessSec.html}</div>${sessSec.more}`}
             </div>
 
-            <div class="disclosure ${openDisclosures.has(discKey) ? "is-open" : ""}">
+            ${p.paths?.length ? `<div class="disclosure ${openDisclosures.has(discKey) ? "is-open" : ""}">
               <button type="button" class="disclosure-toggle" data-disclosure="${escapeHtml(discKey)}">
-                ${ICONS.chevronRight}<span>验货明细与工作目录</span>
+                ${ICONS.chevronRight}<span>${contractPresent ? "验货明细与工作目录" : "工作目录"}</span>
               </button>
               <div class="disclosure-body">
-                <div class="p-section">
+                ${contractPresent ? `<div class="p-section">
                   <div class="p-section-head"><h3>验货明细</h3></div>
                   ${verifyDetail}
-                </div>
+                </div>` : ""}
                 <div class="p-section">
                   <div class="p-section-head"><h3>工作目录</h3></div>
                   ${(p.paths || []).map((pt) => `
@@ -653,7 +655,7 @@ function renderProjects() {
                   `).join("")}
                 </div>
               </div>
-            </div>
+            </div>` : ""}
             `}
           </div>
         </div>
@@ -721,19 +723,15 @@ function renderProjects() {
       openMenu(e.currentTarget, [
         { label: "打开记忆目录", icon: "memory", disabled: !memDir, onClick: () => openPath(memDir) },
         { label: "打开工作目录", icon: "folder", disabled: !repo, onClick: () => openPath(repo) },
-        {
+        ...(repo ? [{
           label: contractPresent ? "编辑检查配置" : "创建检查配置",
           icon: "file",
           onClick: () => createOrOpenContract(p),
-        },
+        }] : []),
         "sep",
         { label: "移除项目…", icon: "trash", danger: true, onClick: () => removeProject(p, memDir) },
       ]);
     });
-
-    card.querySelector("[data-init-contract]")?.addEventListener("click", (e) =>
-      withBusy(e.currentTarget, () => createOrOpenContract(p))
-    );
 
     card.querySelectorAll("[data-accept], [data-reject]").forEach((btn) => {
       btn.addEventListener("click", () => withBusy(btn, async () => {
@@ -990,7 +988,7 @@ document.getElementById("project-form").addEventListener("submit", async (e) => 
   e.preventDefault();
   const name = document.getElementById("new-proj-name").value.trim();
   const path = document.getElementById("new-proj-path").value.trim();
-  if (!name || !path) return;
+  if (!name) return;
   const exists = (overview.config.projects || []).some((p) => p.name.toLowerCase() === name.toLowerCase());
   if (exists) {
     projError.textContent = `已经有名为“${name}”的项目了，换个名字或先移除旧项目。`;
@@ -1121,6 +1119,7 @@ listen("update-progress", (event) => {
 
 // Dreaming controls (hidden while frozen)
 document.getElementById("btn-start-dream").addEventListener("click", async () => {
+  if (!overview?.dreaming_enabled) return;
   const pid = document.getElementById("dream-project-select").value || null;
   const force = document.getElementById("dream-force").checked;
   document.getElementById("dream-log-box").innerHTML = "";
@@ -1138,11 +1137,13 @@ document.getElementById("btn-start-dream").addEventListener("click", async () =>
 });
 
 document.getElementById("btn-cancel-dream").addEventListener("click", async () => {
+  if (!overview?.dreaming_enabled) return;
   await invoke("cancel_dream");
   appendDreamLog("已请求中止...");
 });
 
 document.getElementById("btn-sync-schedule").addEventListener("click", async () => {
+  if (!overview?.dreaming_enabled) return;
   try {
     const res = await invoke("sync_schedule", {
       enabled: document.getElementById("sched-enabled").checked,
@@ -1207,7 +1208,7 @@ document.getElementById("cfg-worker-read").addEventListener("change", () => save
 });
 
 document.getElementById("btn-test-llm").addEventListener("click", (e) =>
-  withBusy(e.currentTarget, async () => {
+  overview?.dreaming_enabled && withBusy(e.currentTarget, async () => {
     const msg = await invoke("test_llm");
     showToast(msg);
   })
@@ -1215,6 +1216,7 @@ document.getElementById("btn-test-llm").addEventListener("click", (e) =>
 
 // Live Dreaming stream
 listen("dream-progress", (event) => {
+  if (!overview?.dreaming_enabled) return;
   const ev = event.payload;
   document.getElementById("dream-progress-fill").style.width = `${ev.percent}%`;
   document.getElementById("dream-percent").textContent = `${ev.percent}%`;
@@ -1227,6 +1229,7 @@ listen("dream-progress", (event) => {
 });
 
 listen("dream-finished", (event) => {
+  if (!overview?.dreaming_enabled) return;
   setDreamRunning(false);
   const reports = event.payload || [];
   renderDreamReports(reports);

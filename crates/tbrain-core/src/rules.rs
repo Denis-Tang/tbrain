@@ -1,15 +1,54 @@
-use crate::config::{atomic_write, TbrainConfig};
-use crate::contract::{inspect_git_state, load_contract, path_matches_any, FeatureSpec, GitSnapshot};
-use crate::flag::pending_statuses;
+use crate::config::{atomic_write, ProjectConfig, TbrainConfig};
+use crate::contract::{
+    inspect_git_state, load_contract, path_matches_any, FeatureSpec, GitSnapshot, RepoContract,
+};
+use crate::flag::{pending_statuses, FlagStatus};
 use crate::storage::{
     parse_source_ref_blocks, CandidateRule, LongTermRule, PendingChange, ProjectStore, RetiredRule,
+    SessionIndexEntry,
 };
-use crate::verify::{load_latest_verify, load_ratchet, resolve_project_and_repo, RatchetState};
+use crate::verify::{
+    load_latest_verify, load_ratchet, resolve_project_and_repo, RatchetState, VerificationArtifact,
+};
 use anyhow::{anyhow, Result};
 use chrono::{Local, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingRule {
+    #[serde(flatten)]
+    pub change: PendingChange,
+    #[serde(default)]
+    pub status: FlagStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub superseded_at: Option<String>,
+    #[serde(skip)]
+    in_chain: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryRules {
+    pub project: ProjectConfig,
+    pub rules: Vec<LongTermRule>,
+    pub pending: Vec<PendingRule>,
+    pub candidate_rules: Vec<CandidateRule>,
+    pub sessions: Vec<SessionIndexEntry>,
+}
+
+#[derive(Default)]
+pub struct Governance {
+    pub repo_dir: String,
+    pub git: GitSnapshot,
+    pub contract: Option<RepoContract>,
+    pub impacted_features: Vec<ImpactedFeatureView>,
+    pub ratchet: RatchetState,
+    pub hardening_suggestions: Vec<HardeningSuggestion>,
+    pub latest_verify: Option<VerificationArtifact>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HardeningSuggestion {
@@ -48,7 +87,7 @@ pub struct EffectiveRulesReport {
     pub git: GitSnapshot,
     pub contract_present: bool,
     pub ratchet: RatchetState,
-    pub pending_overrides: Vec<PendingChange>,
+    pub pending_overrides: Vec<PendingRule>,
     pub effective_rules: Vec<EffectiveRule>,
     #[serde(default)]
     pub candidate_rules: Vec<CandidateRule>,
@@ -82,34 +121,91 @@ pub fn save_hardening_suggestions(
     atomic_write(&hardening_path(store), json.as_bytes())
 }
 
-/// Deterministic rule resolver (`tbrain rules`):
-/// Combines Git repo contract (L3 hard checks + Feature Map), local long-term rules (L2),
-/// and unmerged pending overrides (L1, newest user_timestamp first), highlighted by current `git diff`.
-pub fn resolve_effective_rules(
+fn memory_project<'a>(cfg: &'a TbrainConfig, project_id: &str) -> Result<&'a ProjectConfig> {
+    cfg.projects
+        .iter()
+        .find(|p| p.id == project_id || p.name.eq_ignore_ascii_case(project_id))
+        .ok_or_else(|| anyhow!("未找到项目: {project_id}"))
+}
+
+/// Resolve memory without opening the worktree or reading governance state.
+pub fn resolve_memory_rules(cfg: &TbrainConfig, project_id: &str) -> Result<MemoryRules> {
+    let project = memory_project(cfg, project_id)?;
+    let store = ProjectStore::new(&cfg.memory_root, &project.id, &project.name);
+    store.ensure_initialized()?;
+    let meta = store.load_index_meta()?;
+    let changes = store.load_pending()?;
+    let pending = changes
+        .iter()
+        .zip(pending_statuses(&changes))
+        .map(|(change, status)| PendingRule {
+            change: change.clone(),
+            status: status.status,
+            superseded_by: status.superseded_by.map(str::to_owned),
+            superseded_at: status.superseded_at.map(str::to_owned),
+            in_chain: status.in_chain,
+        })
+        .collect();
+    Ok(MemoryRules {
+        project: project.clone(),
+        rules: meta.rules,
+        pending,
+        candidate_rules: meta.candidate_rules,
+        sessions: meta.sessions,
+    })
+}
+
+pub fn resolve_governance(
     cfg: &TbrainConfig,
     project_id: &str,
     repo_override: Option<&Path>,
-) -> Result<EffectiveRulesReport> {
+) -> Result<Governance> {
     let (proj, repo_dir) = resolve_project_and_repo(cfg, project_id, repo_override)?;
-    let store = ProjectStore::new(&cfg.memory_root, &proj.id, &proj.name);
-    store.ensure_initialized()?;
-
+    if !repo_dir.is_dir() {
+        return Err(anyhow!("仓库目录不存在: {}", repo_dir.display()));
+    }
+    // `verify` runs contracts in non-Git directories too, so a missing HEAD only empties the Git view.
     let git = inspect_git_state(&repo_dir);
-    let contract_opt = load_contract(&repo_dir)?;
-    let meta = store.load_index_meta()?;
-    let pending = store.load_pending()?;
-    let ratchet = load_ratchet(&store);
-    let suggestions = load_hardening_suggestions(&store);
-    let latest_verify = load_latest_verify(&store);
+    let contract = load_contract(&repo_dir)?.map(|(contract, _)| contract);
+    let mut impacted_features = Vec::new();
+    if let Some(contract) = &contract {
+        for f in &contract.features {
+            let matched: Vec<String> = git
+                .changed_files
+                .iter()
+                .filter(|cf| path_matches_any(cf, &f.paths))
+                .cloned()
+                .collect();
+            if !matched.is_empty() {
+                impacted_features.push(ImpactedFeatureView {
+                    id: f.id.clone(),
+                    name: f.name.clone(),
+                    checks: f.checks.clone(),
+                    matched_files: matched,
+                });
+            }
+        }
+    }
+    let store = ProjectStore::new(&cfg.memory_root, &proj.id, &proj.name);
+    Ok(Governance {
+        repo_dir: repo_dir.display().to_string(),
+        git,
+        contract,
+        impacted_features,
+        ratchet: load_ratchet(&store),
+        hardening_suggestions: load_hardening_suggestions(&store),
+        latest_verify: load_latest_verify(&store),
+    })
+}
 
+/// L1 stays in the separate, status-labelled pending history.
+pub fn effective_rules(rules: &[LongTermRule], contract: Option<&RepoContract>) -> Vec<EffectiveRule> {
     let mut effective_rules = Vec::new();
 
     // L3 rules from repo contract
-    let mut features = Vec::new();
-    let mut impacted_features = Vec::new();
     let mut l3_rule_ids = std::collections::HashSet::new();
 
-    if let Some((contract, _)) = &contract_opt {
+    if let Some(contract) = contract {
         for r in &contract.rules {
             l3_rule_ids.insert(r.id.clone());
             let linked = r
@@ -141,28 +237,10 @@ pub fn resolve_effective_rules(
                 l3_rule_ids.insert(rid.clone());
             }
         }
-
-        features = contract.features.clone();
-        for f in &contract.features {
-            let matched: Vec<String> = git
-                .changed_files
-                .iter()
-                .filter(|cf| path_matches_any(cf, &f.paths))
-                .cloned()
-                .collect();
-            if !matched.is_empty() {
-                impacted_features.push(ImpactedFeatureView {
-                    id: f.id.clone(),
-                    name: f.name.clone(),
-                    checks: f.checks.clone(),
-                    matched_files: matched,
-                });
-            }
-        }
     }
 
     // L2 rules from local INDEX.md metadata (upgrade to L3 if linked to contract check/fitness)
-    for r in &meta.rules {
+    for r in rules {
         if effective_rules.iter().any(|er| er.id == r.id) {
             continue;
         }
@@ -177,21 +255,35 @@ pub fn resolve_effective_rules(
         });
     }
 
+    effective_rules
+}
+
+/// Preserve the flat `tbrain rules` report even when governance is unavailable.
+pub fn resolve_effective_rules(
+    cfg: &TbrainConfig,
+    project_id: &str,
+    repo_override: Option<&Path>,
+) -> Result<EffectiveRulesReport> {
+    let memory = resolve_memory_rules(cfg, project_id)?;
+    let gov = resolve_governance(cfg, project_id, repo_override).unwrap_or_else(|err| {
+        eprintln!("警告：无法加载治理信息，仅返回记忆规则（{err}）");
+        Governance::default()
+    });
     Ok(EffectiveRulesReport {
-        project_id: proj.id.clone(),
-        project_name: proj.name.clone(),
-        repo_dir: repo_dir.display().to_string(),
-        git,
-        contract_present: contract_opt.is_some(),
-        ratchet,
-        pending_overrides: pending,
-        effective_rules,
-        candidate_rules: meta.candidate_rules,
-        features,
-        impacted_features,
-        hardening_suggestions: suggestions,
-        latest_verify_passed: latest_verify.as_ref().map(|v| v.passed),
-        latest_verify_at: latest_verify.map(|v| v.timestamp),
+        project_id: memory.project.id,
+        project_name: memory.project.name,
+        repo_dir: gov.repo_dir,
+        git: gov.git,
+        contract_present: gov.contract.is_some(),
+        ratchet: gov.ratchet,
+        pending_overrides: memory.pending,
+        effective_rules: effective_rules(&memory.rules, gov.contract.as_ref()),
+        candidate_rules: memory.candidate_rules,
+        features: gov.contract.map(|c| c.features).unwrap_or_default(),
+        impacted_features: gov.impacted_features,
+        hardening_suggestions: gov.hardening_suggestions,
+        latest_verify_passed: gov.latest_verify.as_ref().map(|v| v.passed),
+        latest_verify_at: gov.latest_verify.map(|v| v.timestamp),
     })
 }
 
@@ -242,11 +334,11 @@ impl RuleAction {
 pub fn review_candidate_rule(
     cfg: &TbrainConfig,
     project_id: &str,
-    repo_override: Option<&Path>,
+    _repo_override: Option<&Path>,
     candidate_id: &str,
     approve: bool,
 ) -> Result<()> {
-    let (project, _) = resolve_project_and_repo(cfg, project_id, repo_override)?;
+    let project = memory_project(cfg, project_id)?;
     let store = ProjectStore::new(&cfg.memory_root, &project.id, &project.name);
     let _guard = store.lock()?;
     let mut meta = store.load_index_meta()?;
@@ -288,8 +380,9 @@ pub fn render_rules_text(report: &EffectiveRulesReport) -> String {
     ));
     if !report.pending_overrides.is_empty() {
         out.push_str("\n[L1 · 尚未夜间合并的变更]\n");
-        for (p, status) in report.pending_overrides.iter().zip(pending_statuses(&report.pending_overrides)) {
-            let label = match status.superseded_by {
+        for status in &report.pending_overrides {
+            let p = &status.change;
+            let label = match &status.superseded_by {
                 Some(id) => format!(" {}（已被 {id} 取代，勿用）", p.id),
                 None if status.in_chain => format!(" {}（现行）", p.id),
                 None => String::new(),

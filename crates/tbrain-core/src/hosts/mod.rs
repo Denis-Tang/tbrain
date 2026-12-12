@@ -120,17 +120,30 @@ pub fn status_host(host: &str, _exe_path: &Path) -> HostStatus {
     match host {
         "antigravity" => {
             let p = home.join(".gemini").join("config").join("hooks.json");
-            let connected = has_tbrain_in_json(&p);
+            let doc = read_json_or_empty(&p).unwrap_or_else(|_| json!({}));
+            let connected = agy_has_tbrain(&doc);
+            let schema_errors = agy_schema_errors(&doc);
+            let (status, detail) = if !connected {
+                ("disconnected", "未接入，清爽隔离状态".to_string())
+            } else if !schema_errors.is_empty() {
+                // Antigravity rejects the WHOLE file when any handler is malformed,
+                // so a legacy Claude-style wrapper means no hook runs at all.
+                (
+                    "stale",
+                    format!(
+                        "hooks.json 格式不被 Antigravity 接受（整个文件不会加载），需要重新接通：{}",
+                        schema_errors.join("；")
+                    ),
+                )
+            } else {
+                ("connected", "已接入全局 Hook（SessionStart / PreInvocation / Stop）".to_string())
+            };
             HostStatus {
                 host: "antigravity".into(),
                 display_name: "Antigravity".into(),
                 connected,
-                status: if connected { "connected" } else { "disconnected" }.into(),
-                detail: if connected {
-                    "已接入全局 Hook（SessionStart / PreInvocation / Stop）".into()
-                } else {
-                    "未接入，清爽隔离状态".into()
-                },
+                status: status.into(),
+                detail,
                 reload_hint: "下一轮新会话自动生效".into(),
                 config_paths: vec![p.display().to_string()],
             }
@@ -330,18 +343,7 @@ pub fn connect_host(host: &str, exe_path: &Path) -> Result<HostActionResult> {
             let path = home.join(".gemini").join("config").join("hooks.json");
             backup_if_exists(&path)?;
             let mut root = read_json_or_empty(&path)?;
-            strip_tbrain_hooks_from_json(&mut root);
-            let hooks = ensure_hooks_obj(&mut root);
-            for (ev_name, ev_arg) in [
-                ("SessionStart", "session_start"),
-                ("PreInvocation", "pre_invocation"),
-                ("Stop", "stop"),
-            ] {
-                let cmd = format!("\"{}\" hook --host antigravity --event {}", exe_str, ev_arg);
-                push_hook_group(hooks, ev_name, json!({
-                    "hooks": [{ "type": "command", "command": cmd, "timeout": 8 }]
-                }));
-            }
+            apply_agy_tbrain_hooks(&mut root, &exe_str);
             atomic_write(&path, serde_json::to_string_pretty(&root)?.as_bytes())?;
             Ok(HostActionResult {
                 host: h.into(),
@@ -497,7 +499,7 @@ pub fn disconnect_host(host: &str) -> Result<HostActionResult> {
             if path.exists() {
                 backup_if_exists(&path)?;
                 let mut root = read_json_or_empty(&path)?;
-                if strip_tbrain_hooks_from_json(&mut root) > 0 {
+                if strip_agy_tbrain_hooks(&mut root) > 0 {
                     atomic_write(&path, serde_json::to_string_pretty(&root)?.as_bytes())?;
                     modified.push(path.display().to_string());
                 }
@@ -634,6 +636,137 @@ fn strip_tbrain_hooks_from_json(root: &mut Value) -> usize {
     removed
 }
 
+// ---------------------------------------------------------------------------
+// Antigravity hooks.json
+//
+// Unlike Claude Code / Codex (`{"hooks": {Event: [{matcher?, hooks: [...]}]}}`),
+// Antigravity keys the top level by *hook name*, and each name maps events to
+// handler lists. SessionStart / PreInvocation / PostInvocation / Stop are FLAT
+// (handlers directly); only PreToolUse / PostToolUse use `{matcher, hooks}`
+// groups. One malformed handler makes Antigravity reject the whole file
+// (language_server.log: "Failed to parse hooks file ... must specify 'command'").
+// Source: Antigravity built-in skill `agy-customizations/docs/hooks.md`.
+// ---------------------------------------------------------------------------
+
+const AGY_HOOK_NAME: &str = "tbrain";
+const AGY_FLAT_EVENTS: [&str; 4] = ["SessionStart", "PreInvocation", "PostInvocation", "Stop"];
+const AGY_GROUPED_EVENTS: [&str; 2] = ["PreToolUse", "PostToolUse"];
+const AGY_TBRAIN_EVENTS: [(&str, &str); 3] = [
+    ("SessionStart", "session_start"),
+    ("PreInvocation", "pre_invocation"),
+    ("Stop", "stop"),
+];
+
+fn is_agy_event(key: &str) -> bool {
+    AGY_FLAT_EVENTS.contains(&key) || AGY_GROUPED_EVENTS.contains(&key)
+}
+
+/// Replace every Tbrain handler in an Antigravity hooks.json with one named
+/// `tbrain` hook in the format Antigravity accepts. Other hooks are kept.
+fn apply_agy_tbrain_hooks(root: &mut Value, exe_str: &str) {
+    strip_agy_tbrain_hooks(root);
+    if !root.is_object() {
+        *root = json!({});
+    }
+    let mut spec = serde_json::Map::new();
+    for (ev_name, ev_arg) in AGY_TBRAIN_EVENTS {
+        let cmd = format!("\"{}\" hook --host antigravity --event {}", exe_str, ev_arg);
+        spec.insert(
+            ev_name.into(),
+            json!([{ "type": "command", "command": cmd, "timeout": 8 }]),
+        );
+    }
+    root.as_object_mut()
+        .unwrap()
+        .insert(AGY_HOOK_NAME.into(), Value::Object(spec));
+}
+
+/// Remove Tbrain handlers from every named hook (including the legacy
+/// Claude-style `"hooks"` wrapper older Tbrain wrote). A named hook left with
+/// no events after the removal is dropped; untouched hooks stay as they were.
+fn strip_agy_tbrain_hooks(root: &mut Value) -> usize {
+    let Some(obj) = root.as_object_mut() else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    let names: Vec<String> = obj.keys().cloned().collect();
+    for name in names {
+        let Some(spec) = obj.get_mut(&name).and_then(|v| v.as_object_mut()) else {
+            continue;
+        };
+        let mut removed_here = 0usize;
+        let events: Vec<String> = spec.keys().filter(|k| is_agy_event(k)).cloned().collect();
+        for ev in &events {
+            if let Some(list) = spec.get_mut(ev).and_then(|v| v.as_array_mut()) {
+                let before = list.len();
+                list.retain(|entry| !is_tbrain_hook_entry(entry));
+                removed_here += before - list.len();
+            }
+        }
+        if removed_here == 0 {
+            continue;
+        }
+        removed += removed_here;
+        for ev in &events {
+            if spec.get(ev).and_then(|v| v.as_array()).is_some_and(|l| l.is_empty()) {
+                spec.remove(ev);
+            }
+        }
+        if !spec.keys().any(|k| is_agy_event(k)) {
+            obj.remove(&name);
+        }
+    }
+    removed
+}
+
+fn agy_has_tbrain(root: &Value) -> bool {
+    root.as_object().is_some_and(|obj| {
+        obj.values().filter_map(|v| v.as_object()).any(|spec| {
+            spec.iter()
+                .filter(|(k, _)| is_agy_event(k))
+                .filter_map(|(_, v)| v.as_array())
+                .any(|list| list.iter().any(is_tbrain_hook_entry))
+        })
+    })
+}
+
+/// Mirror of Antigravity's parse rules (hooks.go "invalid hook"), used to flag
+/// files Antigravity would refuse to load.
+fn agy_schema_errors(root: &Value) -> Vec<String> {
+    let mut errs = Vec::new();
+    let Some(obj) = root.as_object() else {
+        return vec!["顶层不是 JSON 对象".into()];
+    };
+    let handler_ok = |h: &Value| {
+        h.get("command").and_then(|c| c.as_str()).is_some_and(|c| !c.trim().is_empty())
+    };
+    for (name, spec) in obj {
+        let Some(spec) = spec.as_object() else {
+            errs.push(format!("{name}: 不是对象"));
+            continue;
+        };
+        for (ev, list) in spec.iter().filter(|(k, _)| is_agy_event(k)) {
+            let Some(list) = list.as_array() else {
+                errs.push(format!("{name}.{ev}: 不是数组"));
+                continue;
+            };
+            for (i, item) in list.iter().enumerate() {
+                let ok = if AGY_FLAT_EVENTS.contains(&ev.as_str()) {
+                    handler_ok(item)
+                } else {
+                    item.get("hooks")
+                        .and_then(|h| h.as_array())
+                        .is_some_and(|hs| hs.iter().all(handler_ok))
+                };
+                if !ok {
+                    errs.push(format!("{name}.{ev}[{i}] 缺少 command 或结构不对"));
+                }
+            }
+        }
+    }
+    errs
+}
+
 fn strip_tbrain_block_from_dsh_yaml(raw: &str) -> String {
     let mut out = Vec::new();
     let mut skipping = false;
@@ -679,6 +812,64 @@ mod tests {
         assert!(prompt_handler.contains("const recall = callHook(\"user_prompt\","));
         assert!(prompt_handler.contains("return { message: { customType: \"tbrain\""));
         assert!(code.contains("pi.on(\"agent_end\","));
+    }
+
+    fn legacy_agy_doc() -> Value {
+        // What Tbrain <= 2.6.0 wrote (rejected by Antigravity), next to a valid Orca hook.
+        json!({
+            "orca-status": {
+                "PreInvocation": [{ "type": "command", "command": "C:/Users/x/.orca/agent-hooks/antigravity-pre-invocation.cmd", "timeout": 10 }],
+                "PreToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "C:/orca/pre-tool.cmd" }] }]
+            },
+            "hooks": {
+                "PreInvocation": [{ "hooks": [{ "type": "command", "command": "\"C:\\Tbrain\\tbrain.exe\" hook --host antigravity --event pre_invocation", "timeout": 8 }] }],
+                "SessionStart": [{ "hooks": [{ "type": "command", "command": "\"C:\\Tbrain\\tbrain.exe\" hook --host antigravity --event session_start", "timeout": 8 }] }],
+                "Stop": [{ "hooks": [{ "type": "command", "command": "\"C:\\Tbrain\\tbrain.exe\" hook --host antigravity --event stop", "timeout": 8 }] }]
+            }
+        })
+    }
+
+    #[test]
+    fn agy_schema_check_flags_legacy_wrapper() {
+        let errs = agy_schema_errors(&legacy_agy_doc());
+        assert_eq!(errs.len(), 3, "{errs:?}");
+        assert!(errs.iter().all(|e| e.starts_with("hooks.")));
+        assert!(agy_has_tbrain(&legacy_agy_doc()));
+    }
+
+    #[test]
+    fn agy_connect_writes_flat_named_hook_and_keeps_others() {
+        let mut doc = legacy_agy_doc();
+        apply_agy_tbrain_hooks(&mut doc, r"C:\New\tbrain.exe");
+        assert!(agy_schema_errors(&doc).is_empty(), "{:?}", agy_schema_errors(&doc));
+        assert!(doc.get("hooks").is_none(), "legacy wrapper must be removed");
+        assert_eq!(doc["orca-status"], legacy_agy_doc()["orca-status"]);
+        for (ev, arg) in AGY_TBRAIN_EVENTS {
+            let list = doc["tbrain"][ev].as_array().unwrap();
+            assert_eq!(list.len(), 1);
+            let cmd = list[0]["command"].as_str().unwrap();
+            assert!(cmd.contains(r"C:\New\tbrain.exe") && cmd.ends_with(&format!("--event {arg}")));
+        }
+        // Idempotent: connecting again does not duplicate handlers.
+        let once = doc.clone();
+        apply_agy_tbrain_hooks(&mut doc, r"C:\New\tbrain.exe");
+        assert_eq!(doc, once);
+    }
+
+    #[test]
+    fn agy_disconnect_removes_only_tbrain() {
+        let mut doc = legacy_agy_doc();
+        apply_agy_tbrain_hooks(&mut doc, "tbrain.exe");
+        assert_eq!(strip_agy_tbrain_hooks(&mut doc), 3);
+        assert!(!agy_has_tbrain(&doc));
+        assert_eq!(doc, json!({ "orca-status": legacy_agy_doc()["orca-status"] }));
+        // A user hook that merely shares an event keeps its other handlers.
+        let mut mixed = json!({ "mine": { "Stop": [
+            { "command": "notify.cmd" },
+            { "command": "tbrain.exe hook --host antigravity --event stop" }
+        ] } });
+        assert_eq!(strip_agy_tbrain_hooks(&mut mixed), 1);
+        assert_eq!(mixed, json!({ "mine": { "Stop": [{ "command": "notify.cmd" }] } }));
     }
 
     #[test]

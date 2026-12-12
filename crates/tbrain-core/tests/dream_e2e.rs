@@ -143,6 +143,7 @@ fn built_in_tiny_dreaming_agent_full_closed_loop() {
             host_key: Some("antigravity:s1".into()),
             round_override: None,
             target_rule: Some("R001".into()),
+            supersedes: None,
             note: Some("放宽到 10 分钟".into()),
         },
     )

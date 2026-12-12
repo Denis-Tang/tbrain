@@ -1,22 +1,101 @@
 use crate::config::{ProjectConfig, TbrainConfig};
-use crate::role::{detect_role, AgentRole};
+use crate::flag::{pending_quote, pending_statuses, FlagStatus};
+use crate::role::{detect_role, role_and_caller, AgentRole};
 use crate::search::build_push_recall;
 use crate::storage::{collapse_whitespace, parse_flexible_timestamp, ProjectStore};
+use crate::usage::Usage;
 use anyhow::Result;
 use chrono::{DateTime, Local, Utc};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
 
+pub(crate) const POWERSHELL_COMMAND_HINT: &str = "在 PowerShell 中执行带引号的路径时，请在命令前加 `& `。";
+
+pub(crate) fn injected_command(exe: &Path) -> String {
+    if !exe.is_absolute() || !exe.file_stem().and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("tbrain"))
+    {
+        return "tbrain".into();
+    }
+    let path = exe.to_string_lossy().replace('\\', "/");
+    let path = if let Some(path) = path.strip_prefix("//?/UNC/") {
+        format!("//{path}")
+    } else {
+        path.strip_prefix("//?/").unwrap_or(&path).to_string()
+    };
+    if path.contains(char::is_whitespace) {
+        format!("\"{path}\"")
+    } else {
+        path
+    }
+}
+
+pub(crate) fn current_injected_command() -> String {
+    std::env::current_exe().map_or_else(|_| "tbrain".into(), |exe| injected_command(&exe))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn injection_formats_absolute_tbrain_and_falls_back_for_test_executables() {
+        #[cfg(windows)]
+        let (plain, spaced) = (r"C:\Tools\TBRAIN.exe", r"C:\My Tools\tbrain.exe");
+        #[cfg(not(windows))]
+        let (plain, spaced) = ("/Tools/TBRAIN.exe", "/My Tools/tbrain.exe");
+        assert_eq!(injected_command(Path::new(plain)), plain.replace('\\', "/"));
+        assert_eq!(injected_command(Path::new(spaced)), format!("\"{}\"", spaced.replace('\\', "/")));
+        assert_eq!(injected_command(&std::env::current_exe().unwrap()), "tbrain");
+    }
+}
+
 /// Unified fast hook handler for all 5 hosts:
 /// antigravity, codex, claude, pi, dsh.
 pub fn handle_hook(cfg: &TbrainConfig, host: &str, event: &str, payload: &Value) -> Result<Value> {
-    let role = detect_role(host, payload, &cfg.role_policy);
-    let cwd = extract_cwd(payload);
-    let Some(project) = cfg.resolve_project_for_cwd(&cwd) else {
-        return Ok(json!({}));
+    let mut usage = Usage::start("hook");
+    let (role, caller) = if usage.enabled() {
+        role_and_caller(Some(host), payload, &cfg.role_policy)
+    } else {
+        (detect_role(host, payload, &cfg.role_policy), None)
     };
+    let cwd = extract_cwd(payload);
+    let project = cfg.resolve_project_for_cwd(&cwd);
+    let result = match project {
+        Some(project) => handle_project_hook(cfg, host, event, payload, project, &cwd, &role),
+        None => Ok((String::new(), 0)),
+    };
+    let result = result.map(|(context, pushed)| {
+        usage.injected_chars = Some(context.chars().count());
+        usage.push_recall = Some(pushed > 0);
+        usage.n_hits = Some(pushed);
+        wrap_host_output(host, event, &context)
+    });
+    if usage.enabled() {
+        usage.project = project.map(|project| project.id.clone());
+        usage.event = Some(match event {
+            "session_start" | "post_compact" | "user_prompt" | "pre_invocation" | "stop"
+            | "session_end" => event.into(),
+            _ => "other".into(),
+        });
+        usage.out_chars = result.as_ref().map_or(3, |out| out.to_string().chars().count() + 1);
+        usage.injected_chars.get_or_insert(0);
+        usage.push_recall.get_or_insert(false);
+        usage.finish(&role, caller, result.as_ref().err());
+    }
+    result
+}
 
+fn handle_project_hook(
+    cfg: &TbrainConfig,
+    host: &str,
+    event: &str,
+    payload: &Value,
+    project: &ProjectConfig,
+    cwd: &str,
+    role: &AgentRole,
+) -> Result<(String, usize)> {
     if let AgentRole::Worker { .. } = role {
         // Worker NEVER creates sessions or writes memory.
         if cfg.role_policy.worker_read_rules && event == "session_start" {
@@ -26,13 +105,13 @@ pub fn handle_hook(cfg: &TbrainConfig, host: &str, event: &str, payload: &Value)
                     "[Tbrain 只读规则提示] 当前为 Worker 子任务，不记录会话记忆。如需参考项目长期规则请查阅：{}",
                     store.index_path().display()
                 );
-                return Ok(wrap_host_output(host, event, &text));
+                return Ok((text, 0));
             }
         }
-        return Ok(json!({}));
+        return Ok((String::new(), 0));
     }
 
-    let host_session_id = extract_session_id(payload, &cwd);
+    let host_session_id = extract_session_id(payload, cwd);
     let store = ProjectStore::new(&cfg.memory_root, &project.id, &project.name);
     let _guard = store.lock()?;
     store.ensure_initialized()?;
@@ -43,7 +122,7 @@ pub fn handle_hook(cfg: &TbrainConfig, host: &str, event: &str, payload: &Value)
             let rec = store.get_or_create_session(host, &host_session_id, now)?;
             let context =
                 build_startup_context(&store, project, &rec.session_id, host, &host_session_id)?;
-            Ok(wrap_host_output(host, event, &context))
+            Ok((context, 0))
         }
         "user_prompt" | "pre_invocation" => {
             let prompt = extract_prompt(payload);
@@ -53,7 +132,7 @@ pub fn handle_hook(cfg: &TbrainConfig, host: &str, event: &str, payload: &Value)
             let state = store.load_active_state()?;
             let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
             let Some(rec) = state.by_host_key.get(&host_key) else {
-                return Ok(json!({}));
+                return Ok((String::new(), 0));
             };
             let mut context = if rec.last_round == 1 && event == "pre_invocation" {
                 build_startup_context(&store, project, &rec.session_id, host, &host_session_id)?
@@ -61,6 +140,7 @@ pub fn handle_hook(cfg: &TbrainConfig, host: &str, event: &str, payload: &Value)
                 String::new()
             };
             let already_pushed = rec.pushed_blocks.iter().cloned().collect();
+            let mut pushed = 0;
             if let Some((push_context, keys)) =
                 build_push_recall(&store, project, &rec.session_id, &prompt, &already_pushed)?
             {
@@ -69,8 +149,9 @@ pub fn handle_hook(cfg: &TbrainConfig, host: &str, event: &str, payload: &Value)
                     context.push_str("\n\n");
                 }
                 context.push_str(&push_context);
+                pushed = keys.len();
             }
-            Ok(wrap_host_output(host, event, &context))
+            Ok((context, pushed))
         }
         "stop" | "session_end" => {
             // 1. Direct assistant reply from payload if provided
@@ -89,9 +170,9 @@ pub fn handle_hook(cfg: &TbrainConfig, host: &str, event: &str, payload: &Value)
                     )?;
                 }
             }
-            Ok(json!({}))
+            Ok((String::new(), 0))
         }
-        _ => Ok(json!({})),
+        _ => Ok((String::new(), 0)),
     }
 }
 
@@ -119,18 +200,18 @@ pub fn build_startup_context(
 ) -> Result<String> {
     let meta = store.load_index_meta()?;
     let pending = store.load_pending()?;
+    let statuses = pending_statuses(&pending);
     let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
+    let command = current_injected_command();
+    let id = &project.id;
 
     let mut lines = Vec::new();
     lines.push(format!(
-        "[Tbrain 项目记忆 · {}] 总目录文档：{}",
+        "[Tbrain 项目记忆 · {}] {}",
         project.name,
         store.index_path().display()
     ));
-    lines.push(format!(
-        "请在本会话开始前先快速过一遍下方《长期规则》与《未合并变更》（如需核对原话细节，请直接按出处路径读取原文档）。当前会话 ID：`{}`。",
-        session_id
-    ));
+    lines.push(format!("当前会话 `{session_id}`，先看长期规则与未合并变更。"));
 
     if !meta.rules.is_empty() {
         lines.push("【已沉淀长期规则】".to_string());
@@ -147,34 +228,45 @@ pub fn build_startup_context(
         let ids = recent.iter().take(5).map(|r| r.id.as_str()).collect::<Vec<_>>().join(", ");
         lines.push(format!("【今日生效规则（{} 条）】{ids}", recent.len()));
         lines.push(format!(
-            "如需撤销，请先在会话中说明，再执行 `tbrain flag --project \"{}\" --host-key \"{host_key}\" --kind revoke --target-rule <ID>`。",
-            project.id
+            "撤销前先在会话说明，再执行 `{command} flag --project \"{id}\" --host-key \"{host_key}\" --kind revoke --target-rule <ID>`。"
         ));
     }
 
     if !meta.candidate_rules.is_empty() {
-        lines.push(format!("【待审批规则（{} 条）】", meta.candidate_rules.len()));
+        lines.push(format!(
+            "【待审批规则（{} 条）】`{command} rules --project \"{id}\"` 加以下选项",
+            meta.candidate_rules.len()
+        ));
         for rule in meta.candidate_rules.iter().take(5) {
             let text: String = collapse_whitespace(&rule.text).chars().take(100).collect();
             lines.push(format!(
-                "- {} {} ({})\n  `tbrain rules --project \"{}\" --approve {}` / `tbrain rules --project \"{}\" --reject {}`",
-                rule.id, text, rule.reason, project.id, rule.id, project.id, rule.id
+                "- {text} ({}) `--approve {}` / `--reject {}`",
+                rule.reason, rule.id, rule.id
             ));
         }
     }
 
+    let mut read_example = None;
     if !pending.is_empty() {
         lines.push(format!(
-            "【⚠️ 尚未夜间合并的最新变更（共 {} 条，严格以时间最靠近现在的规则为准，优先级高于上方旧长期规则）】",
+            "【未合并变更（{} 条）】优先于旧规则，同一事项以“现行”为准，按出处核对原话。",
             pending.len()
         ));
-        for p in pending.iter().take(10) {
-            let abs = store.root.join(&p.session_rel_path);
+        let items = pending.iter().zip(&statuses);
+        for (p, status) in items.clone().filter(|(_, s)| s.status == FlagStatus::Current)
+            .chain(items.filter(|(_, s)| s.status == FlagStatus::Superseded)).take(10)
+        {
+            let state = match status.superseded_by {
+                Some(id) => format!("（已被 {id} 取代，勿用）"),
+                None if status.in_chain => "（现行）".into(),
+                None => "（待合并）".into(),
+            };
             let mut item = format!(
-                "- [{} | {}] {} 第 {} 轮 ({})",
+                "- {}{state} [{} | {}] {} 第 {} 轮 ({})",
+                p.id,
                 p.kind.label(),
                 p.user_timestamp,
-                abs.display(),
+                p.session_id,
                 p.round,
                 p.block_id
             );
@@ -184,28 +276,37 @@ pub fn build_startup_context(
             if let Some(n) = &p.note {
                 item.push_str(&format!(" | 摘要: {}", n));
             }
+            let quote = if let Some(text) = p.user_text(store) {
+                if status.status == FlagStatus::Current && read_example.is_none() {
+                    read_example = Some(format!("\"{}\" --around-block {}", p.session_id, p.block_id));
+                }
+                pending_quote(&text, 120)
+            } else {
+                "（无法读取）".into()
+            };
+            item.push_str(&format!(" | 原话: {quote}"));
             lines.push(item);
         }
-        lines
-            .push("读取记忆时，如涉及上述主题，请优先查看对应打标文档的具体轮次原话。".to_string());
     }
 
     lines.push(format!(
-        "【确定性命令】\n- 查询当前已仲裁规则与功能地图：`tbrain rules --project \"{}\"`\n- 本轮决策与旧规则冲突/新增/撤销时打标：`tbrain flag --project \"{}\" --host-key \"{}\" --kind conflict|new|revoke`\n- 任务收尾必跑确定性门禁与棘轮验货：`tbrain verify --project \"{}\"`",
-        project.id, project.id, host_key, project.id
+        "规则冲突/新增/撤销时打标，改判时指明旧 ID：`{command} flag --project \"{id}\" --host-key \"{host_key}\" --kind conflict|new|revoke [--supersedes <chg_id>]`"
     ));
     let total_facts: usize = meta.sessions.iter().map(|s| s.key_facts.len()).sum();
-    let facts_hint = if total_facts > 0 {
-        format!(
-            "\n- 已索引 {total_facts} 条历史事实摘要（通过 `search` 按需命中，关键细节请用 `read` 核对原话）"
-        )
-    } else {
-        String::new()
-    };
+    if total_facts > 0 {
+        lines.push(format!("可搜 {total_facts} 条历史事实摘要，细节以原话为准。"));
+    }
+    // A new session may not have a U1 block yet.
+    let target = read_example.unwrap_or_else(|| format!("\"{session_id}\""));
     lines.push(format!(
-        "- 会话目录：`tbrain list --project \"{id}\" --json`{facts_hint}\n- 搜索记忆：`tbrain search --project \"{id}\" --query \"<关键词>\" --role all|user|assistant --json`\n- 读取原话：`tbrain read --project \"{id}\" --target \"<path_or_session_id>\" [--around-block <U#>] --role all|user|assistant --json`\n请区分 [USER] 原话与 [ASSISTANT] 回复，助手估算不能作为用户事实。",
-        id = project.id
+        "搜索示例：`{command} search --project \"{id}\" --query \"部署\" --json`\n\
+         多跳问题拆成多个关键词分别搜索。若 `unexpanded_sessions` 或 `coverage_summary` 显示还有未展开会话，加 `--page 2` 翻页，或对具体会话用 `read --around-block`。\n\
+         原话示例：`{command} read --project \"{id}\" --target {target} --view raw --json`\n\
+         区分 [USER] 原话与 [ASSISTANT] 回复，助手估算不能作为用户事实。"
     ));
+    if command.starts_with('"') {
+        lines.push(POWERSHELL_COMMAND_HINT.into());
+    }
 
     Ok(lines.join("\n"))
 }

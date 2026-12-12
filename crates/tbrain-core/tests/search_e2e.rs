@@ -1,10 +1,11 @@
 use std::fs;
 use std::path::Path;
 use tbrain_core::config::{ProjectConfig, RolePolicy, TbrainConfig};
-use tbrain_core::hook::{extract_event_timestamp, handle_hook};
+use tbrain_core::flag::{record_flag, FlagRequest, FlagStatus};
+use tbrain_core::hook::{build_startup_context, extract_event_timestamp, handle_hook};
 use tbrain_core::search::{
     list_sessions, read_memory, read_memory_batch, search_memory, ListRequest, ReadRequest,
-    SearchRequest,
+    ReadBatchItem, SearchRequest, SEARCH_JSON_BUDGET,
 };
 use tbrain_core::storage::{
     derive_auto_title, is_default_session_title, parse_flexible_timestamp, parse_session_markdown,
@@ -45,6 +46,105 @@ fn prompt_hook(cfg: &TbrainConfig, event: &str, session: &str, prompt: &str) -> 
         }),
     )
     .unwrap()
+}
+
+#[test]
+fn search_labels_explicit_ttl_chain_and_fetches_unmatched_tail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, store) = recall_fixture(tmp.path());
+    let flag = |session: &str, day: u32, text: &str, supersedes: Option<String>| {
+        let at = parse_flexible_timestamp(&format!("2026-03-{day:02}")).unwrap();
+        let block = store.append_message("pi", session, "user", text, at).unwrap().unwrap();
+        let change = record_flag(&cfg, FlagRequest {
+            project_id: cfg.projects[0].id.clone(),
+            kind: if supersedes.is_some() { ChangeKind::Conflict } else { ChangeKind::NewRule },
+            host_key: Some(format!("pi:{session}")),
+            round_override: None,
+            target_rule: None,
+            supersedes,
+            note: None,
+        }).unwrap();
+        assert_eq!(change.block_id, block.block_id);
+        change
+    };
+    let first = flag("first", 14, "缓存 TTL   为 300s", None);
+    let second = flag("second", 17, "缓存 TTL 为 600s", Some(first.id.clone()));
+    let current = flag("current", 20, "缓存 TTL 为 120s", Some(second.id.clone()));
+    let unrelated = flag("unrelated", 21, "陶艺课程在周六举行", None);
+
+    let search = |query: &str| search_memory(&store, &SearchRequest {
+        query: query.into(), mode: "all".into(), ..Default::default()
+    }).unwrap();
+    let result = search("缓存 TTL");
+    assert_eq!(result.hits.len(), 3);
+    assert_eq!(result.matched_pending.len(), 3);
+    for (change, value) in [(&first, "300s"), (&second, "600s"), (&current, "120s")] {
+        let matched = result.matched_pending.iter().find(|p| p.change.id == change.id).unwrap();
+        let hit = result.hits.iter().find(|h| h.session_id == change.session_id).unwrap();
+        let window = hit.windows.iter().find(|w| w.block_id == change.block_id).unwrap();
+        let (status, terminal, prefix) = if change.id == current.id {
+            (FlagStatus::Current, None, format!("[CURRENT 现行决定 · {} · 2026-03-20] ", current.id))
+        } else {
+            (FlagStatus::Superseded, Some(current.id.as_str()), format!(
+                "[SUPERSEDED 已被 {} 于 2026-03-20 取代 · 不是现行值] ", current.id
+            ))
+        };
+        assert_eq!(matched.status, status);
+        assert_eq!(matched.superseded_by.as_deref(), terminal);
+        assert_eq!(matched.quote, format!("缓存 TTL 为 {value}"));
+        assert_eq!(matched.source, format!("{}#U1", change.session_rel_path));
+        assert_eq!(hit.flag_status, Some(status));
+        assert!(window.excerpt.starts_with(&prefix));
+        assert!(window.excerpt.contains(value));
+    }
+    assert!(serde_json::to_vec(&result).unwrap().len() <= SEARCH_JSON_BUDGET);
+
+    let only_old_value = search("300s");
+    assert_eq!(only_old_value.hits.len(), 1);
+    assert_eq!(only_old_value.matched_pending.len(), 2);
+    assert!(only_old_value.matched_pending.iter().any(|pending| {
+        pending.change.id == current.id && pending.status == FlagStatus::Current
+    }));
+    let unrelated_result = search("陶艺");
+    assert_eq!(unrelated_result.hits.len(), 1);
+    let hit = &unrelated_result.hits[0];
+    assert_eq!(hit.session_id, unrelated.session_id);
+    assert_eq!(hit.flag_status, None);
+    assert!(serde_json::to_value(hit).unwrap().get("flag_status").is_none());
+    assert_eq!(hit.windows[0].excerpt, "陶艺课程在周六举行");
+    assert_eq!(unrelated_result.matched_pending[0].status, FlagStatus::Current);
+
+    let startup = build_startup_context(&store, &cfg.projects[0], &current.session_id, "pi", "current").unwrap();
+    assert!(startup.find(&format!("{}（现行）", current.id)).unwrap()
+        < startup.find(&format!("{}（已被 {} 取代，勿用）", second.id, current.id)).unwrap());
+    assert!(startup.contains("原话: 缓存 TTL 为 300s"));
+    assert!(startup.contains("[--supersedes <chg_id>]"));
+
+    store.append_message(
+        "pi", "first", "assistant", "陶器草图已归档", parse_flexible_timestamp("2026-03-14").unwrap(),
+    ).unwrap();
+    let assistant_result = search_memory(&store, &SearchRequest {
+        query: "草图".into(), role: "assistant".into(), ..Default::default()
+    }).unwrap();
+    let hit = &assistant_result.hits[0];
+    assert_eq!(hit.session_id, first.session_id);
+    assert_eq!(hit.flag_status, Some(FlagStatus::Superseded));
+    assert!(hit.windows[0].excerpt.starts_with("[SUPERSEDED "));
+}
+
+#[test]
+fn read_batch_preserves_good_result_after_bad_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, store) = recall_fixture(tmp.path());
+    store.ensure_initialized().unwrap();
+    let bad = ReadRequest { target: "../INDEX.md".into(), ..Default::default() };
+    let good = ReadRequest { target: "INDEX.md".into(), ..Default::default() };
+    let expected = serde_json::to_value(read_memory(&store, &good).unwrap()).unwrap();
+    let batch = serde_json::to_value(read_memory_batch(&store, &[bad, good])).unwrap();
+    assert_eq!(batch[0]["target"], "../INDEX.md");
+    assert!(batch[0]["error"].as_str().is_some_and(|error| !error.is_empty()));
+    assert_eq!(batch[0].as_object().unwrap().len(), 2);
+    assert_eq!(batch[1], expected);
 }
 
 #[test]
@@ -611,6 +711,7 @@ fn search_combines_lexical_normalization_bm25_roles_and_fact_evidence() {
             round: 2,
             user_timestamp: at.to_rfc3339(),
             target_rule: None,
+            supersedes: None,
             note: Some("Organise reading group".into()),
             created_at: at.to_rfc3339(),
         }])
@@ -758,11 +859,16 @@ fn read_reports_each_truncation_and_resumes_unicode_inside_a_line() {
                 ..Default::default()
             },
         ],
-    )
-    .unwrap();
-    assert_eq!(batch[0].content, "核对\n");
-    assert_eq!(batch[0].total_chars, full.total_chars);
-    assert!(batch[1].content.contains("## 会话目录"));
+    );
+    let ReadBatchItem::Success(first) = &batch[0] else {
+        panic!("会话应成功读取");
+    };
+    let ReadBatchItem::Success(second) = &batch[1] else {
+        panic!("索引应成功读取");
+    };
+    assert_eq!(first.content, "核对\n");
+    assert_eq!(first.total_chars, full.total_chars);
+    assert!(second.content.contains("## 会话目录"));
     for path in [
         "../INDEX.md",
         "sessions/../../INDEX.md",
@@ -962,9 +1068,11 @@ fn v23_anchor_first_read_context_windows_partial_fallback_and_latest_update() {
     )
     .unwrap();
     let compact_json = serde_json::to_string(&dense_res).unwrap();
+    // Allow for the difference between estimated and serialized hit/envelope metadata.
+    const METADATA_ESTIMATE_MARGIN: usize = 800;
     assert!(
-        compact_json.len() <= 15_200,
-        "compact search JSON must stay safely under 16k cap, got {} chars",
+        compact_json.len() <= SEARCH_JSON_BUDGET + METADATA_ESTIMATE_MARGIN,
+        "compact search JSON exceeded the engine budget plus metadata margin: {} bytes",
         compact_json.len()
     );
     assert_eq!(dense_res.hits.len(), 8);
@@ -1460,4 +1568,68 @@ fn search_scales_across_mixed_dreamed_and_fresh_sessions() {
                 .all(|hit| hit.windows[0].excerpt.contains("ledger binders")));
         }
     }
+}
+
+#[test]
+fn read_tolerates_missing_or_wrong_month_dir_by_unique_session_stem() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, store) = recall_fixture(tmp.path());
+    let at = parse_flexible_timestamp("2026-12-05").unwrap();
+    store.append_message("pi", "s1", "user", "缓存 TTL 为 300s", at).unwrap();
+    let entry = store.load_index_meta().unwrap().sessions.remove(0);
+    let real = entry.raw_rel_path.replace('\\', "/");
+    let id = entry.session_id.clone();
+    assert!(real.starts_with("sessions/") && real.matches('/').count() == 2, "{real}");
+
+    let exact = read_memory(&store, &ReadRequest { target: real.clone(), ..Default::default() }).unwrap();
+    for target in [
+        format!("sessions/{id}.md"),
+        format!("{id}.md"),
+        format!("sessions/1999-01/{id}.md"),
+        format!("sessions\\{id}.md"),
+    ] {
+        let got = read_memory(&store, &ReadRequest { target: target.clone(), ..Default::default() })
+            .unwrap_or_else(|e| panic!("{target}: {e}"));
+        assert_eq!(got.resolved_path, real, "{target}");
+        assert_eq!(got.content, exact.content, "{target}");
+        assert_eq!(got.view_used, "raw", "{target}");
+    }
+
+    let missing = read_memory(&store, &ReadRequest { target: "sessions/nope.md".into(), ..Default::default() })
+        .unwrap_err()
+        .to_string();
+    assert!(missing.contains("找不到"), "{missing}");
+    let no_pruned = read_memory(&store, &ReadRequest { target: format!("pruned/{id}.md"), ..Default::default() })
+        .unwrap_err()
+        .to_string();
+    assert!(no_pruned.contains("精简版"), "{no_pruned}");
+    // Still rejects traversal and arbitrary nested paths.
+    assert!(read_memory(&store, &ReadRequest { target: format!("../{id}.md"), ..Default::default() }).is_err());
+    assert!(read_memory(&store, &ReadRequest { target: format!("other/{id}.md"), ..Default::default() }).is_err());
+}
+
+#[test]
+fn read_stem_fallback_reports_candidates_when_ambiguous() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, store) = recall_fixture(tmp.path());
+    let at = parse_flexible_timestamp("2026-12-05").unwrap();
+    store.append_message("pi", "s1", "user", "第一条", at).unwrap();
+    let mut meta = store.load_index_meta().unwrap();
+    let first = meta.sessions[0].clone();
+    let stem = first.session_id.clone();
+    let mut twin = first.clone();
+    twin.session_id = format!("{stem}-legacy");
+    twin.raw_rel_path = format!("sessions/2026-11/{stem}.md");
+    meta.sessions.push(twin);
+    store.write_index_and_meta(&meta).unwrap();
+
+    let err = read_memory(&store, &ReadRequest { target: format!("sessions/{stem}.md"), ..Default::default() })
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("不唯一"), "{err}");
+    assert!(err.contains(&first.raw_rel_path.replace('\\', "/")), "{err}");
+    assert!(err.contains(&format!("sessions/2026-11/{stem}.md")), "{err}");
+    // An exact session id still resolves without ambiguity.
+    let by_id = read_memory(&store, &ReadRequest { target: stem.clone(), ..Default::default() }).unwrap();
+    assert_eq!(by_id.resolved_path, first.raw_rel_path.replace('\\', "/"));
 }

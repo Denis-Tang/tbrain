@@ -4149,7 +4149,7 @@ dependencies = [
 
 [[package]]
 name = "tbrain-cli"
-version = "2.4.0"
+version = "2.6.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4161,7 +4161,7 @@ dependencies = [
 
 [[package]]
 name = "tbrain-core"
-version = "2.4.0"
+version = "2.6.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4179,7 +4179,7 @@ dependencies = [
 
 [[package]]
 name = "tbrain-desktop"
-version = "2.4.0"
+version = "2.6.0"
 dependencies = [
  "anyhow",
  "serde",

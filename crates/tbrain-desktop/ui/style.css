@@ -1055,6 +1055,7 @@ dialog.modal h2 { font-size: 16px; font-weight: 600; margin-bottom: 16px; }
 }
 .sev.err { background: var(--danger-bg); color: var(--danger); }
 .sev.info { background: var(--selected); color: var(--blue); }
+.sev.quiet { background: transparent; color: var(--muted); }
 .sev svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .attn-main { flex: 1; min-width: 0; display: grid; gap: 1px; }
 .attn-title { font-weight: 500; line-height: 1.45; word-break: break-word; user-select: text; }

@@ -93,6 +93,19 @@ pub struct GitSnapshot {
     pub touched_gate_files: Vec<String>,
 }
 
+impl Default for GitSnapshot {
+    fn default() -> Self {
+        Self {
+            is_git: false,
+            branch: "non-git".into(),
+            head_sha: "N/A".into(),
+            dirty: false,
+            changed_files: Vec::new(),
+            touched_gate_files: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FitnessHit {
     pub file: String,
@@ -196,14 +209,7 @@ pub fn inspect_git_state(repo_dir: &Path) -> GitSnapshot {
     };
 
     let Some(head_sha) = run(&["rev-parse", "--short=8", "HEAD"]) else {
-        return GitSnapshot {
-            is_git: false,
-            branch: "non-git".into(),
-            head_sha: "N/A".into(),
-            dirty: false,
-            changed_files: Vec::new(),
-            touched_gate_files: Vec::new(),
-        };
+        return GitSnapshot::default();
     };
 
     let branch = run(&["branch", "--show-current"])

@@ -25,7 +25,7 @@ impl ChangeKind {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingChange {
     pub id: String,
     pub kind: ChangeKind,
@@ -36,12 +36,74 @@ pub struct PendingChange {
     pub user_timestamp: String,
     #[serde(default)]
     pub target_rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+// Keep ordinary text readable. Quote only values that would break the line or
+// look like another field, without interpreting escapes in legacy notes.
+fn change_field(label: &str, value: &str) -> String {
+    if value.trim() != value || value.is_empty() || value.contains(['\n', '\r', '|']) {
+        let escaped = serde_json::Value::String(value.into()).to_string().replace('|', "\\u007c");
+        format!(" | {label}(JSON): {escaped}")
+    } else {
+        format!(" | {label}: {value}")
+    }
+}
+
+pub fn parse_change_line(line: &str, session_id: &str, session_rel_path: &str) -> Result<PendingChange> {
+    let invalid = || anyhow!("变更行格式错误");
+    let (header, body) = line.strip_prefix("- [PENDING | ")
+        .and_then(|s| s.split_once("] 第 ")).ok_or_else(invalid)?;
+    let (kind, rest) = header.split_once(" | ").ok_or_else(invalid)?;
+    let kind = match kind {
+        "NEW_RULE" => ChangeKind::NewRule,
+        "CONFLICT" => ChangeKind::Conflict,
+        "REVOKE" => ChangeKind::Revoke,
+        _ => return Err(invalid()),
+    };
+    let (time, id) = rest.split_once(" | id:").ok_or_else(invalid)?;
+    let (round, body) = body.split_once(" 轮 (").ok_or_else(invalid)?;
+    let (block, mut fields) = body.split_once(')').ok_or_else(invalid)?;
+    if id.is_empty() || time.is_empty() || !is_block_id(block) {
+        return Err(invalid());
+    }
+    let mut change = PendingChange {
+        id: id.into(), kind, session_id: session_id.into(), session_rel_path: session_rel_path.into(),
+        block_id: block.into(), round: round.parse()?, user_timestamp: time.into(),
+        target_rule: None, note: None, supersedes: None, created_at: time.into(),
+    };
+    if let Some((rest, previous)) = fields.rsplit_once(" | 取代: ") {
+        if previous.starts_with("chg_") && !previous.contains(char::is_whitespace) {
+            change.supersedes = Some(previous.into());
+            fields = rest;
+        }
+    }
+    if let Some((rest, created)) = fields.rsplit_once(" | 打标时间: ") {
+        if DateTime::parse_from_rfc3339(created).is_ok() {
+            change.created_at = created.into();
+            fields = rest;
+        }
+    }
+    let (target, note) = fields.split_once(" | 备注").map_or((fields, None), |(t, n)| (t, Some(n)));
+    let decode = |field: &str| -> Result<String> {
+        if let Some(json) = field.strip_prefix("(JSON): ") {
+            Ok(serde_json::from_str(json)?)
+        } else {
+            Ok(field.strip_prefix(": ").ok_or_else(invalid)?.into())
+        }
+    };
+    if !target.is_empty() {
+        change.target_rule = Some(decode(target.strip_prefix(" | 目标").ok_or_else(invalid)?)?);
+    }
+    change.note = note.map(decode).transpose()?;
+    Ok(change)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LongTermRule {
     pub id: String,
     pub text: String,
@@ -53,7 +115,7 @@ pub struct LongTermRule {
     pub quote: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateRule {
     pub id: String,
     pub text: String,
@@ -68,7 +130,7 @@ pub struct CandidateRule {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetiredRule {
     pub id: String,
     pub text: String,
@@ -669,9 +731,6 @@ impl ProjectStore {
         session_rel_path: &str,
         change: &PendingChange,
     ) -> Result<()> {
-        let abs_path = self.root.join(session_rel_path);
-        let mut raw = fs::read_to_string(&abs_path)?;
-        let (transcript, _) = transcript_layout(&raw);
         let mut line = format!(
             "- [PENDING | {} | {} | id:{}] 第 {} 轮 ({})",
             change.kind.label(),
@@ -681,22 +740,31 @@ impl ProjectStore {
             change.block_id
         );
         if let Some(target) = &change.target_rule {
-            if !target.trim().is_empty() {
-                line.push_str(&format!(" | 目标: {}", target.trim()));
-            }
+            line.push_str(&change_field("目标", target));
         }
         if let Some(note) = &change.note {
-            if !note.trim().is_empty() {
-                line.push_str(&format!(" | 备注: {}", note.trim()));
-            }
+            line.push_str(&change_field("备注", note));
         }
-        let transcript = transcript.ok_or_else(|| anyhow!("会话缺少原话区"))?;
-        let changes = raw[..transcript].rfind("\n## 变更区").unwrap_or(0);
-        if let Some(blank) = raw[changes..transcript].find("\n（无）") {
-            let start = changes + blank + 1;
-            raw.replace_range(start..start + "（无）".len(), &line);
+        line.push_str(&format!(" | 打标时间: {}", change.created_at));
+        if let Some(id) = &change.supersedes {
+            line.push_str(&format!(" | 取代: {id}"));
+        }
+        self.append_session_records(session_rel_path, &line)
+    }
+
+    pub(crate) fn append_session_records(&self, session_rel_path: &str, lines: &str) -> Result<()> {
+        let abs_path = self.resolve_memory_file(&session_rel_path.replace('\\', "/"))?;
+        let mut raw = fs::read_to_string(&abs_path)?;
+        let transcript = transcript_layout(&raw).0.ok_or_else(|| anyhow!("会话缺少原话区"))?;
+        let changes = raw[..transcript].rfind("\n## 变更区").ok_or_else(|| anyhow!("会话缺少变更区"))?;
+        let section = &raw[changes + "\n## 变更区".len()..transcript];
+        let newline = if raw[..transcript].ends_with("\r\n") { "\r\n" } else { "\n" };
+        let records = lines.replace('\n', newline);
+        if section.trim() == "（无）" {
+            let start = transcript - section.trim_start().len();
+            raw.replace_range(start..start + "（无）".len(), &records);
         } else {
-            raw.insert_str(transcript, &format!("{line}\n\n"));
+            raw.insert_str(transcript, &format!("{records}{newline}{newline}"));
         }
         atomic_write(&abs_path, raw.as_bytes())?;
         Ok(())
@@ -1004,6 +1072,8 @@ pub struct IndexMeta {
     pub retired_rules: Vec<RetiredRule>,
     #[serde(default)]
     pub candidate_rules: Vec<CandidateRule>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub inactive_rule_sources: BTreeSet<String>,
 }
 
 impl IndexMeta {

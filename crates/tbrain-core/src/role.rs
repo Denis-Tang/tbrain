@@ -21,6 +21,23 @@ impl AgentRole {
 /// 3. Ancestor process chain inspection on Windows: if another agent host (or an outer
 ///    instance of the same host via shell) spawned this process, treat it as a Worker.
 pub fn detect_role(host: &str, payload: &Value, policy: &RolePolicy) -> AgentRole {
+    detect_role_with(host, payload, policy, collect_ancestor_process_names)
+}
+
+pub fn role_and_caller(host: Option<&str>, payload: &Value, policy: &RolePolicy) -> (AgentRole, Option<String>) {
+    let ancestors = collect_ancestor_process_names();
+    let caller = ancestors.first().cloned();
+    let host = host.or_else(|| ancestors.iter().find_map(|name| known_agent_tag(name)));
+    let role = detect_role_with(host.unwrap_or(""), payload, policy, || ancestors);
+    (role, caller)
+}
+
+fn detect_role_with(
+    host: &str,
+    payload: &Value,
+    policy: &RolePolicy,
+    ancestors: impl FnOnce() -> Vec<String>,
+) -> AgentRole {
     // Layer 1: explicit env override
     if let Ok(v) = std::env::var("TBRAIN_IGNORE") {
         let t = v.trim().to_ascii_lowercase();
@@ -78,7 +95,7 @@ pub fn detect_role(host: &str, payload: &Value, policy: &RolePolicy) -> AgentRol
 
     // Layer 3: ancestor process chain check
     if policy.ignore_subprocesses {
-        let ancestors = collect_ancestor_process_names();
+        let ancestors = ancestors();
         if let Some(reason) = classify_ancestors(host, &ancestors) {
             return AgentRole::Worker { reason };
         }

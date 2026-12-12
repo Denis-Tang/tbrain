@@ -1,9 +1,12 @@
+mod doctor;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use serde_json::Value;
+use std::fmt::Write as _;
 use std::io::{self, Read};
 use std::path::PathBuf;
-use tbrain_core::config::{config_path, load_config, save_config};
+use tbrain_core::config::{config_path, load_config, save_config, TbrainConfig};
 use tbrain_core::contract::write_default_contract;
 use tbrain_core::dream::{
     ensure_dreaming_enabled, run_dream_all, test_llm_connection, DreamMode, DreamOptions,
@@ -11,13 +14,15 @@ use tbrain_core::dream::{
 use tbrain_core::flag::{record_flag, FlagRequest};
 use tbrain_core::hook::handle_hook;
 use tbrain_core::hosts::{connect_host, disconnect_host, status_all, ALL_HOSTS};
+use tbrain_core::role::role_and_caller;
 use tbrain_core::rules::{render_rules_text, resolve_effective_rules, review_candidate_rule};
 use tbrain_core::scheduler::{query_windows_schedule, sync_windows_schedule};
 use tbrain_core::search::{
     list_facts, list_sessions, read_memory_batch, search_memory, FactsRequest, ListRequest,
-    ReadRequest, SearchRequest,
+    ReadBatchItem, ReadRequest, SearchRequest,
 };
 use tbrain_core::storage::{ChangeKind, ProjectStore};
+use tbrain_core::usage::{message_kind, summarize, Usage};
 use tbrain_core::verify::{
     approve_ratchet, install_git_pre_commit, remove_git_pre_commit, resolve_project_and_repo,
     run_verify,
@@ -36,6 +41,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// 只读汇总最近 N 天的本地使用日志
+    Usage {
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..))]
+        days: u32,
+        #[arg(long)]
+        json: bool,
+    },
     /// 宿主 Hook 入口（读取 stdin JSON，输出宿主消费 JSON）
     Hook {
         #[arg(long)]
@@ -55,8 +67,34 @@ enum Commands {
         round: Option<u32>,
         #[arg(long)]
         target_rule: Option<String>,
+        #[arg(long, value_name = "CHG_ID")]
+        supersedes: Option<String>,
         #[arg(long)]
         note: Option<String>,
+    },
+    /// 从会话 Markdown 检查或重建待合并变更与审批结果
+    Reindex {
+        #[arg(long)]
+        project: String,
+        /// 只读比较（默认）
+        #[arg(long, conflicts_with_all = ["write", "migrate"])]
+        check: bool,
+        /// 备份将覆盖的待办和索引文件后按 Markdown 写回，默认拒绝有损差异
+        #[arg(long, conflicts_with = "migrate")]
+        write: bool,
+        /// 备份会话并从旧 pending.json 追加缺失字段，仅 Markdown 待合并的歧义项默认保留
+        #[arg(long)]
+        migrate: bool,
+        /// 与 --migrate 同用，将确认已处理的歧义项补录为 MERGED，省略 ID 时处理全部歧义项
+        #[arg(long, requires = "migrate", conflicts_with_all = ["write", "check"],
+            num_args = 0..=1, value_delimiter = ',', value_name = "chg_id,...", action = clap::ArgAction::Set,
+            value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        resolve_legacy: Option<Vec<String>>,
+        /// 与 --write 同用，有损差异也按 Markdown 覆盖（会先备份）
+        #[arg(long, requires = "write")]
+        force: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// [已冻结] 手动或定时触发统一 Dreaming 整理管线（默认单轮结构化提炼 + 遇未解 pending 按需升级工具循环；fast-batch 仅跑单轮提炼）
     #[command(hide = true)]
@@ -80,6 +118,11 @@ enum Commands {
     Disconnect { host: String },
     /// 查看五端接入状态与定时任务状态
     Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// 检查运行中的程序路径和 PATH 下的 tbrain 是否一致
+    Doctor {
         #[arg(long)]
         json: bool,
     },
@@ -292,8 +335,7 @@ fn main() {
     }
 }
 
-fn project_store(project: &str) -> Result<ProjectStore> {
-    let cfg = load_config()?;
+fn project_store(cfg: &TbrainConfig, project: &str) -> Result<ProjectStore> {
     let proj = cfg
         .projects
         .iter()
@@ -302,9 +344,39 @@ fn project_store(project: &str) -> Result<ProjectStore> {
     Ok(ProjectStore::new(&cfg.memory_root, &proj.id, &proj.name))
 }
 
+fn with_usage(
+    command: &'static str,
+    project: &str,
+    execute: impl FnOnce(&TbrainConfig, &mut Usage, &mut String) -> Result<()>,
+) -> Result<()> {
+    let mut usage = Usage::start(command);
+    let cfg = load_config()?;
+    usage.project = cfg.projects
+        .iter()
+        .find(|p| p.id == project || p.name.eq_ignore_ascii_case(project))
+        .map(|p| p.id.clone());
+    let mut output = String::new();
+    let result = execute(&cfg, &mut usage, &mut output);
+    print!("{output}");
+    if usage.enabled() {
+        usage.out_chars = output.chars().count();
+        let (role, caller) = role_and_caller(None, &Value::Null, &cfg.role_policy);
+        usage.finish(&role, caller, result.as_ref().err());
+    }
+    result
+}
+
 fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Commands::Usage { days, json } => {
+            let summary = summarize(days)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                print!("{summary}");
+            }
+        }
         Commands::Hook { host, event } => {
             let mut input = String::new();
             let _ = io::stdin().read_to_string(&mut input);
@@ -315,33 +387,68 @@ fn run() -> Result<()> {
                 .unwrap_or_else(|_| serde_json::json!({}));
             println!("{}", serde_json::to_string(&out)?);
         }
+        Commands::Reindex { project, write, migrate, resolve_legacy, force, json, .. } => {
+            use tbrain_core::reindex::{reindex_with_resolution, Mode};
+            let store = project_store(&load_config()?, &project)?;
+            let mode = if write { Mode::Write } else if migrate { Mode::Migrate } else { Mode::Check };
+            let report = reindex_with_resolution(&store, mode, force, resolve_legacy.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let result = match mode {
+                    Mode::Check => "只读检查",
+                    Mode::Write => "已写回，以下为写前差异",
+                    Mode::Migrate => "已迁移，以下为剩余差异",
+                };
+                println!("{result}。待合并 {} 条，审批与退役 {} 条，补充 {} 条，差异 {} 项",
+                    report.pending_count, report.decisions.len(), report.migrated, report.differences.len());
+                for (label, diffs) in [
+                    ("有损差异", report.lossy_differences.as_slice()),
+                    ("增补差异", report.additive_differences.as_slice()),
+                    ("其他差异", report.other_differences()),
+                ] {
+                    if !diffs.is_empty() {
+                        println!("{label}（{} 项）", diffs.len());
+                        for diff in diffs {
+                            println!("- {diff}");
+                        }
+                    }
+                }
+                for backup in report.backups {
+                    println!("备份 {backup}");
+                }
+            }
+        }
         Commands::Flag {
             project,
             kind,
             host_key,
             round,
             target_rule,
+            supersedes,
             note,
-        } => {
-            let cfg = load_config()?;
+        } => with_usage("flag", &project, |cfg, usage, output| {
             let change_kind = match kind.to_ascii_lowercase().as_str() {
                 "new" | "new_rule" => ChangeKind::NewRule,
                 "revoke" | "delete" => ChangeKind::Revoke,
                 _ => ChangeKind::Conflict,
             };
             let chg = record_flag(
-                &cfg,
+                cfg,
                 FlagRequest {
-                    project_id: project,
+                    project_id: project.clone(),
                     kind: change_kind,
                     host_key,
                     round_override: round,
                     target_rule,
+                    supersedes,
                     note,
                 },
             )?;
-            println!("{}", serde_json::to_string_pretty(&chg)?);
-        }
+            usage.set_counts(1, 1);
+            writeln!(output, "{}", serde_json::to_string_pretty(&chg)?)?;
+            Ok(())
+        })?,
         Commands::Dream {
             project,
             force,
@@ -426,6 +533,7 @@ fn run() -> Result<()> {
                 }
             }
         }
+        Commands::Doctor { json } => doctor::doctor(json)?,
         Commands::Project { action } => {
             let mut cfg = load_config()?;
             match action {
@@ -547,29 +655,32 @@ fn run() -> Result<()> {
             until,
             with_preview,
             json,
-        } => {
+        } => with_usage("list", &project, |cfg, usage, output| {
             let result = list_sessions(
-                &project_store(&project)?,
+                &project_store(cfg, &project)?,
                 &ListRequest {
                     since,
                     until,
                     with_preview,
                 },
             )?;
+            usage.set_counts(result.sessions.len(), result.sessions.len());
             if json {
-                println!("{}", serde_json::to_string_pretty(&result)?);
+                writeln!(output, "{}", serde_json::to_string_pretty(&result)?)?;
             } else {
                 for session in result.sessions {
-                    println!(
+                    writeln!(
+                        output,
                         "{}  {}  {} ({})",
                         session.date, session.session_id, session.title, session.total_blocks
-                    );
+                    )?;
                     if let Some(preview) = session.user_preview {
-                        println!("  [USER] {preview}");
+                        writeln!(output, "  [USER] {preview}")?;
                     }
                 }
             }
-        }
+            Ok(())
+        })?,
         Commands::Search {
             project,
             query,
@@ -585,9 +696,9 @@ fn run() -> Result<()> {
             snippet_chars,
             no_facts,
             json,
-        } => {
+        } => with_usage("search", &project, |cfg, usage, output| {
             let result = search_memory(
-                &project_store(&project)?,
+                &project_store(cfg, &project)?,
                 &SearchRequest {
                     query,
                     mode,
@@ -603,47 +714,65 @@ fn run() -> Result<()> {
                     page,
                 },
             )?;
+            usage.set_counts(
+                result.hits.len() + result.partial_hits.len(),
+                result.total_matching_sessions,
+            );
             if json {
-                println!("{}", serde_json::to_string_pretty(&result)?);
+                writeln!(output, "{}", serde_json::to_string_pretty(&result)?)?;
             } else {
-                println!("{}", result.coverage_summary);
+                writeln!(output, "{}", result.coverage_summary)?;
                 for hit in result.hits {
-                    println!("\n{}  {}  {}", hit.date, hit.title, hit.path);
+                    writeln!(output, "\n{}  {}  {}", hit.date, hit.title, hit.path)?;
                     for window in hit.windows {
-                        println!(
+                        writeln!(
+                            output,
                             "{} {}  {}",
                             window.speaker_tag, window.block_id, window.excerpt
-                        );
+                        )?;
                     }
                 }
                 for fact in result.matched_facts {
-                    let quote = fact.quote.as_deref().map(|quote| format!(" | “{quote}”")).unwrap_or_default();
-                    println!("[{}] {} ({}{quote})", fact.basis, fact.text, fact.source_ref);
+                    let quote = fact
+                        .quote
+                        .as_deref()
+                        .map(|quote| format!(" | “{quote}”"))
+                        .unwrap_or_default();
+                    writeln!(
+                        output,
+                        "[{}] {} ({}{quote})",
+                        fact.basis, fact.text, fact.source_ref
+                    )?;
                 }
                 for rule in result.matched_rules {
-                    println!("[长期规则] {} ({})", rule.text, rule.source_ref);
+                    writeln!(output, "[长期规则] {} ({})", rule.text, rule.source_ref)?;
                 }
-                for change in result.matched_pending {
-                    println!(
-                        "[待合并] {}#{} {}",
-                        change.session_rel_path,
-                        change.block_id,
-                        change.note.as_deref().unwrap_or("")
+                for pending in result.matched_pending {
+                    let label = pending.superseded_by.map_or_else(
+                        || "[待合并]".into(),
+                        |id| format!("[待合并 · 已被 {id} 取代，勿用]"),
                     );
+                    writeln!(
+                        output,
+                        "{label} {} {}",
+                        pending.source,
+                        pending.change.note.as_deref().unwrap_or("")
+                    )?;
                 }
                 if !result.unexpanded_sessions.is_empty() {
-                    println!("\n后续页会话");
+                    writeln!(output, "\n后续页会话")?;
                     for session in result.unexpanded_sessions {
                         let line: String =
                             format!("{} {} {}", session.date, session.session_id, session.title)
                                 .chars()
                                 .take(60)
                                 .collect();
-                        println!("{line}");
+                        writeln!(output, "{line}")?;
                     }
                 }
             }
-        }
+            Ok(())
+        })?,
         Commands::Read {
             project,
             target,
@@ -657,7 +786,7 @@ fn run() -> Result<()> {
             max_chars,
             start_char,
             json,
-        } => {
+        } => with_usage("read", &project, |cfg, usage, output| {
             let requests: Vec<ReadRequest> = if stdin_json {
                 let mut input = String::new();
                 io::stdin().read_to_string(&mut input)?;
@@ -678,81 +807,133 @@ fn run() -> Result<()> {
                     })
                     .collect()
             };
-            let results = read_memory_batch(&project_store(&project)?, &requests)?;
+            let results = read_memory_batch(&project_store(cfg, &project)?, &requests);
+            let successes = results
+                .iter()
+                .filter(|item| matches!(item, ReadBatchItem::Success(_)))
+                .count();
+            usage.set_counts(successes, results.len());
+            let failures = results.len() - successes;
+            if failures > 0 {
+                usage.error_kind = results.iter().find_map(|item| match item {
+                    ReadBatchItem::Error { error, .. } => Some(message_kind(error)),
+                    _ => None,
+                });
+            }
             if json || stdin_json {
                 if !stdin_json && results.len() == 1 {
-                    println!("{}", serde_json::to_string_pretty(&results[0])?);
+                    writeln!(output, "{}", serde_json::to_string_pretty(&results[0])?)?;
                 } else {
-                    println!("{}", serde_json::to_string_pretty(&results)?);
+                    writeln!(output, "{}", serde_json::to_string_pretty(&results)?)?;
                 }
             } else {
                 for result in results {
-                    println!(
+                    let result = match result {
+                        ReadBatchItem::Success(result) => result,
+                        ReadBatchItem::Error { target, error } => {
+                            writeln!(output, "{target}: {error}")?;
+                            continue;
+                        }
+                    };
+                    writeln!(
+                        output,
                         "{} [{}] ({}–{}/{})",
                         result.resolved_path,
                         result.view_used,
                         result.start,
                         result.end,
                         result.total_lines
-                    );
-                    println!("{}", result.content);
+                    )?;
+                    writeln!(output, "{}", result.content)?;
                     if let Some(line) = result.next_start {
-                        println!(
+                        writeln!(
+                            output,
                             "下一页 --start {line} --start-char {}",
                             result.next_start_char.unwrap_or(0)
-                        );
+                        )?;
                     }
                 }
             }
-        }
+            if failures > 0 && successes == 0 {
+                anyhow::bail!("所有读取项均失败（{failures} 项）");
+            }
+            Ok(())
+        })?,
         Commands::Facts {
             project,
             since,
             until,
             json,
-        } => {
+        } => with_usage("facts", &project, |cfg, usage, output| {
             let result = list_facts(
-                &project_store(&project)?,
+                &project_store(cfg, &project)?,
                 &FactsRequest { since, until },
             )?;
+            usage.set_counts(result.facts.len(), result.total_facts);
             if json {
-                println!("{}", serde_json::to_string_pretty(&result)?);
+                writeln!(output, "{}", serde_json::to_string_pretty(&result)?)?;
             } else {
-                println!(
+                writeln!(
+                    output,
                     "共 {} 条已校验事实（覆盖 {} 场会话），{} 条活跃长期规则",
                     result.total_facts,
                     result.total_sessions_with_facts,
                     result.rules.len()
-                );
+                )?;
                 for f in result.facts {
                     let d = f.event_date.as_deref().unwrap_or(&f.session_date);
-                    println!("- [{} | rec:{}] {} ({})", d, f.session_date, f.text, f.source_ref);
+                    writeln!(
+                        output,
+                        "- [{} | rec:{}] {} ({})",
+                        d, f.session_date, f.text, f.source_ref
+                    )?;
                 }
             }
-        }
-        Commands::Rules { project, cwd, json, approve, reject } => {
-            let cfg = load_config()?;
+            Ok(())
+        })?,
+        Commands::Rules {
+            project,
+            cwd,
+            json,
+            approve,
+            reject,
+        } => with_usage("rules", &project, |cfg, usage, output| {
             let cwd_path = cwd.as_deref().map(std::path::Path::new);
             if let Some(id) = approve.as_deref().or(reject.as_deref()) {
-                review_candidate_rule(&cfg, &project, cwd_path, id, approve.is_some())?;
+                review_candidate_rule(cfg, &project, cwd_path, id, approve.is_some())?;
             }
-            let report = resolve_effective_rules(&cfg, &project, cwd_path)?;
+            let report = resolve_effective_rules(cfg, &project, cwd_path)?;
+            usage.set_counts(report.effective_rules.len(), report.effective_rules.len());
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                writeln!(output, "{}", serde_json::to_string_pretty(&report)?)?;
             } else {
-                print!("{}", render_rules_text(&report));
+                output.push_str(&render_rules_text(&report));
             }
-        }
+            Ok(())
+        })?,
         Commands::Verify { project, cwd, json } => {
-            let cfg = load_config()?;
-            let cwd_path = cwd.as_deref().map(std::path::Path::new);
-            let artifact = run_verify(&cfg, &project, cwd_path)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&artifact)?);
-            } else {
-                println!("{}", std::fs::read_to_string(&artifact.artifact_path)?);
-            }
-            if !artifact.passed {
+            let mut passed = false;
+            with_usage("verify", &project, |cfg, usage, output| {
+                let cwd_path = cwd.as_deref().map(std::path::Path::new);
+                let artifact = run_verify(cfg, &project, cwd_path)?;
+                let total = artifact.checks.len() + artifact.fitness.len();
+                usage.set_counts(total, total);
+                passed = artifact.passed;
+                if !passed {
+                    usage.error_kind = Some("verification_failed");
+                }
+                if json {
+                    writeln!(output, "{}", serde_json::to_string_pretty(&artifact)?)?;
+                } else {
+                    writeln!(
+                        output,
+                        "{}",
+                        std::fs::read_to_string(&artifact.artifact_path)?
+                    )?;
+                }
+                Ok(())
+            })?;
+            if !passed {
                 std::process::exit(1);
             }
         }
@@ -792,4 +973,36 @@ fn run() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flag_accepts_supersedes_for_a_revoke_without_replacement() {
+        let cli = Cli::try_parse_from([
+            "tbrain",
+            "flag",
+            "--project",
+            "demo",
+            "--kind",
+            "revoke",
+            "--supersedes",
+            "chg_old",
+        ])
+        .unwrap();
+        let Commands::Flag {
+            kind,
+            target_rule,
+            supersedes,
+            ..
+        } = cli.command
+        else {
+            panic!("expected flag command");
+        };
+        assert_eq!(kind, "revoke");
+        assert_eq!(target_rule, None);
+        assert_eq!(supersedes.as_deref(), Some("chg_old"));
+    }
 }

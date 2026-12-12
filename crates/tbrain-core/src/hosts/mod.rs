@@ -266,20 +266,46 @@ function callHook(event: string, payload: Record<string, unknown>): string {{
   }}
 }}
 
+// Pi has no prompt-submit hook and no ctx.injectSystemMessage: context is injected by returning
+// a message from before_agent_start, and replies are read from agent_end's messages.
+const startupNotes = new Map<string, string>();
+const sessionId = (ctx: any): string => ctx?.sessionManager?.getSessionId?.() ?? "";
+const cwdOf = (ctx: any): string => ctx?.cwd ?? process.cwd();
+
+function assistantText(messages: any[]): string {{
+  const last = [...(messages ?? [])].reverse().find((m: any) => m?.role === "assistant");
+  const content = last?.content;
+  if (typeof content === "string") return content;
+  return (content ?? [])
+    .filter((c: any) => c?.type === "text" && typeof c.text === "string")
+    .map((c: any) => c.text)
+    .join("\n");
+}}
+
 export default function (pi: any) {{
   pi.on("session_start", async (_ev: any, ctx: any) => {{
-    const sid = ctx?.sessionManager?.getSessionId?.() ?? "";
-    const note = callHook("session_start", {{ cwd: ctx?.cwd ?? process.cwd(), session_id: sid }});
-    if (note && ctx?.injectSystemMessage) ctx.injectSystemMessage(note);
+    const sid = sessionId(ctx);
+    const note = callHook("session_start", {{ cwd: cwdOf(ctx), session_id: sid }});
+    if (note) startupNotes.set(sid, note);
   }});
-  pi.on("user_prompt_submit", async (ev: any, ctx: any) => {{
-    const sid = ctx?.sessionManager?.getSessionId?.() ?? "";
-    const note = callHook("user_prompt", {{ cwd: ctx?.cwd ?? process.cwd(), session_id: sid, prompt: ev?.prompt ?? "" }});
-    if (note && ctx?.injectSystemMessage) ctx.injectSystemMessage(note);
+  pi.on("before_agent_start", async (ev: any, ctx: any) => {{
+    if (ev?.messageType !== "user") return;
+    const sid = sessionId(ctx);
+    const parts: string[] = [];
+    const startup = startupNotes.get(sid);
+    if (startup) {{
+      parts.push(startup);
+      startupNotes.delete(sid);
+    }}
+    const recall = callHook("user_prompt", {{ cwd: cwdOf(ctx), session_id: sid, prompt: ev?.prompt ?? "" }});
+    if (recall) parts.push(recall);
+    if (parts.length === 0) return;
+    return {{ message: {{ customType: "tbrain", content: parts.join("\n\n"), display: false }} }};
   }});
-  pi.on("turn_end", async (ev: any, ctx: any) => {{
-    const sid = ctx?.sessionManager?.getSessionId?.() ?? "";
-    callHook("stop", {{ cwd: ctx?.cwd ?? process.cwd(), session_id: sid, assistant_reply: ev?.text ?? "" }});
+  pi.on("agent_end", async (ev: any, ctx: any) => {{
+    const reply = assistantText(ev?.messages);
+    if (!reply) return;
+    callHook("stop", {{ cwd: cwdOf(ctx), session_id: sessionId(ctx), assistant_reply: reply }});
   }});
 }}
 "#
@@ -635,11 +661,15 @@ mod tests {
 
     #[test]
     fn pi_prompt_handler_injects_hook_context() {
+        // Pi 1.9 API: no user_prompt_submit event and no ctx.injectSystemMessage.
         let code = pi_extension_source("tbrain.exe");
-        let (_, prompt_handler) = code.split_once("pi.on(\"user_prompt_submit\",").unwrap();
-        let (prompt_handler, _) = prompt_handler.split_once("  });").unwrap();
-        assert!(prompt_handler.contains("const note = callHook(\"user_prompt\","));
-        assert!(prompt_handler.contains("if (note && ctx?.injectSystemMessage) ctx.injectSystemMessage(note);"));
+        assert!(!code.contains("user_prompt_submit"));
+        assert!(!code.contains("injectSystemMessage("));
+        let (_, prompt_handler) = code.split_once("pi.on(\"before_agent_start\",").unwrap();
+        let (prompt_handler, _) = prompt_handler.split_once("\n  });").unwrap();
+        assert!(prompt_handler.contains("const recall = callHook(\"user_prompt\","));
+        assert!(prompt_handler.contains("return { message: { customType: \"tbrain\""));
+        assert!(code.contains("pi.on(\"agent_end\","));
     }
 
     #[test]

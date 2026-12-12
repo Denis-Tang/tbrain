@@ -154,6 +154,10 @@ fn handle_project_hook(
             let rec = store.get_or_create_session(host, &host_session_id, now)?;
             let context =
                 build_startup_context(&store, project, &rec.session_id, host, &host_session_id)?;
+            if !context.trim().is_empty() {
+                let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
+                store.mark_startup_delivered(&host_key)?;
+            }
             Ok((context, 0))
         }
         "user_prompt" | "pre_invocation" => {
@@ -166,7 +170,11 @@ fn handle_project_hook(
             let Some(rec) = state.by_host_key.get(&host_key) else {
                 return Ok((String::new(), 0));
             };
-            let mut context = if rec.last_round == 1 && event == "pre_invocation" {
+            // Fallback for hosts whose SessionStart output never reached the model.
+            let mut context = if rec.last_round == 1
+                && event == "pre_invocation"
+                && !rec.startup_delivered
+            {
                 build_startup_context(&store, project, &rec.session_id, host, &host_session_id)?
             } else {
                 String::new()

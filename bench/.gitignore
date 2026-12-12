@@ -1,0 +1,8 @@
+/results/
+__pycache__/
+*.json
+*.jsonl
+!/dev50_qids.json
+!/dev_oracle10_qids.json
+!/holdout40_qids.json
+!/qids_20.json

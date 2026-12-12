@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_updater::UpdaterExt;
-use tbrain_core::contract::{contract_path, write_default_contract};
+use tbrain_core::contract::{contract_path, write_default_contract, GitSnapshot};
 use tbrain_core::config::{load_config, save_config, ProjectConfig, TbrainConfig};
 use tbrain_core::dream::{
     dreaming_enabled, ensure_dreaming_enabled, run_dream_all, test_llm_connection, DreamOptions, DreamProgressEvent, DreamProjectReport,
@@ -15,11 +15,14 @@ use tbrain_core::dream::{
 use tbrain_core::hosts::{
     connect_host, disconnect_host, status_all, HostActionResult, HostStatus, ALL_HOSTS,
 };
-use tbrain_core::rules::{resolve_effective_rules, review_candidate_rule, EffectiveRulesReport};
+use tbrain_core::rules::{
+    effective_rules, resolve_governance, resolve_memory_rules, review_candidate_rule, EffectiveRule,
+    HardeningSuggestion, MemoryRules, PendingRule,
+};
 use tbrain_core::scheduler::{query_windows_schedule, sync_windows_schedule, ScheduleStatus};
-use tbrain_core::storage::{LongTermRule, PendingChange, ProjectStore, SessionIndexEntry};
+use tbrain_core::storage::{CandidateRule, ProjectStore, SessionIndexEntry};
 use tbrain_core::verify::{
-    approve_ratchet, load_latest_verify, resolve_project_and_repo, run_verify, RatchetState,
+    approve_ratchet, resolve_project_and_repo, run_verify, RatchetState,
     VerificationArtifact,
 };
 
@@ -55,10 +58,13 @@ struct ProjectMemoryView {
     project: ProjectConfig,
     memory_dir: String,
     index_path: String,
-    rules: Vec<LongTermRule>,
-    pending: Vec<PendingChange>,
+    rules: Vec<EffectiveRule>,
+    pending: Vec<PendingRule>,
+    candidate_rules: Vec<CandidateRule>,
     sessions: Vec<SessionIndexEntry>,
-    effective: EffectiveRulesReport,
+    contract_present: bool,
+    git: GitSnapshot,
+    hardening_suggestions: Vec<HardeningSuggestion>,
     latest_verify: Option<VerificationArtifact>,
 }
 
@@ -235,32 +241,36 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
 async fn get_project_memory(project_id: String) -> Result<ProjectMemoryView, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let cfg = load_config().map_err(|e| e.to_string())?;
-        let proj = cfg
-            .projects
-            .iter()
-            .find(|p| p.id == project_id)
-            .cloned()
-            .ok_or_else(|| format!("未找到项目: {}", project_id))?;
-        let store = ProjectStore::new(&cfg.memory_root, &proj.id, &proj.name);
-        store.ensure_initialized().map_err(|e| e.to_string())?;
-        let meta = store.load_index_meta().map_err(|e| e.to_string())?;
-        let pending = store.load_pending().map_err(|e| e.to_string())?;
-        let effective =
-            resolve_effective_rules(&cfg, &proj.id, None).map_err(|e| e.to_string())?;
-        let latest_verify = load_latest_verify(&store);
-        Ok(ProjectMemoryView {
-            project: proj,
-            memory_dir: store.root.display().to_string(),
-            index_path: store.index_path().display().to_string(),
-            rules: meta.rules,
-            pending,
-            sessions: meta.sessions,
-            effective,
-            latest_verify,
-        })
+        let memory = resolve_memory_rules(&cfg, &project_id).map_err(|e| e.to_string())?;
+        Ok(build_project_view(&cfg, memory))
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+fn build_project_view(cfg: &TbrainConfig, memory: MemoryRules) -> ProjectMemoryView {
+    let proj = memory.project;
+    let store = ProjectStore::new(&cfg.memory_root, &proj.id, &proj.name);
+    let gov = proj
+        .paths
+        .first()
+        .filter(|path| !path.is_empty() && contract_path(path.as_ref()).is_file())
+        .and_then(|_| resolve_governance(cfg, &proj.id, None).ok())
+        .filter(|gov| gov.contract.is_some())
+        .unwrap_or_default();
+    ProjectMemoryView {
+        project: proj,
+        memory_dir: store.root.display().to_string(),
+        index_path: store.index_path().display().to_string(),
+        rules: effective_rules(&memory.rules, gov.contract.as_ref()),
+        pending: memory.pending,
+        candidate_rules: memory.candidate_rules,
+        sessions: memory.sessions,
+        contract_present: gov.contract.is_some(),
+        git: gov.git,
+        hardening_suggestions: gov.hardening_suggestions,
+        latest_verify: gov.latest_verify,
+    }
 }
 
 #[tauri::command]
@@ -340,6 +350,7 @@ async fn remove_project(id_or_name: String) -> Result<TbrainConfig, String> {
 
 #[tauri::command]
 async fn test_llm() -> Result<String, String> {
+    ensure_dreaming_enabled().map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(|| {
         let cfg = load_config().map_err(|e| e.to_string())?;
         test_llm_connection(&cfg.llm).map_err(|e| e.to_string())
@@ -439,6 +450,7 @@ fn start_dream(
 
 #[tauri::command]
 fn cancel_dream(state: State<'_, AppState>) -> Result<(), String> {
+    ensure_dreaming_enabled().map_err(|e| e.to_string())?;
     if let Ok(guard) = state.dream_cancel.lock() {
         if let Some(flag) = guard.as_ref() {
             flag.store(true, Ordering::SeqCst);
@@ -561,6 +573,34 @@ fn main() {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn project_view_keeps_candidates_and_sources_without_repo() {
+        let mut cfg = TbrainConfig {
+            memory_root: std::env::temp_dir(),
+            ..Default::default()
+        };
+        let project = cfg.upsert_project("Demo".into(), vec![]);
+        let memory: MemoryRules = serde_json::from_value(serde_json::json!({
+            "project": project, "rules": [], "sessions": [],
+            "candidate_rules": [{
+                "id":"R1","text":"候选","source_ref":"sessions/a.md#U1",
+                "reason":"待审批","created_at":"2026-01-01"
+            }],
+            "pending": [{
+                "id":"chg_a","kind":"new_rule","session_id":"a","session_rel_path":"sessions/a.md",
+                "round":1,"block_id":"U1","user_timestamp":"2026-01-01","created_at":"2026-01-01",
+                "status":"current"
+            }]
+        })).unwrap();
+        let view = serde_json::to_value(build_project_view(&cfg, memory)).unwrap();
+        assert_eq!(view["memory_dir"], cfg.memory_root.join("demo").to_string_lossy().as_ref());
+        assert_eq!(view["contract_present"], false);
+        assert!(view["latest_verify"].is_null());
+        assert_eq!(view["candidate_rules"][0]["id"], "R1");
+        assert_eq!(view["pending"][0]["session_rel_path"], "sessions/a.md");
+        assert_eq!(view["pending"][0]["status"], "current");
+    }
 
     #[test]
     fn fast_overview_runs_without_blocking_subprocesses() {

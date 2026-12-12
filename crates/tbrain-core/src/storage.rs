@@ -36,6 +36,8 @@ pub struct PendingChange {
     pub user_timestamp: String,
     #[serde(default)]
     pub target_rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
     pub created_at: String,
@@ -1004,6 +1006,8 @@ pub struct IndexMeta {
     pub retired_rules: Vec<RetiredRule>,
     #[serde(default)]
     pub candidate_rules: Vec<CandidateRule>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub inactive_rule_sources: BTreeSet<String>,
 }
 
 impl IndexMeta {

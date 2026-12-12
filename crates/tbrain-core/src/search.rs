@@ -1,4 +1,6 @@
 use crate::config::ProjectConfig;
+use crate::flag::{pending_quote, pending_statuses, FlagStatus};
+use crate::hook::{current_injected_command, POWERSHELL_COMMAND_HINT};
 use crate::storage::{
     engineering_entity_occurrences, extract_engineering_entities, is_safe_relative_path,
     parse_session_markdown, parse_source_ref_blocks, transcript_layout, LongTermRule, MessageBlock,
@@ -9,6 +11,8 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+
+pub const SEARCH_JSON_BUDGET: usize = 14_400;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -105,7 +109,7 @@ pub struct SearchResult {
     pub hits: Vec<SearchHit>,
     pub matched_facts: Vec<SessionFact>,
     pub matched_rules: Vec<LongTermRule>,
-    pub matched_pending: Vec<PendingChange>,
+    pub matched_pending: Vec<MatchedPending>,
     pub total_sessions_scanned: usize,
     pub total_matching_sessions: usize,
     pub truncated_hits: bool,
@@ -132,6 +136,20 @@ fn default_match_mode() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatchedPending {
+    #[serde(flatten)]
+    pub change: PendingChange,
+    #[serde(default)]
+    pub status: FlagStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+    #[serde(default)]
+    pub quote: String,
+    #[serde(default)]
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchHit {
     pub session_id: String,
     pub title: String,
@@ -142,6 +160,8 @@ pub struct SearchHit {
     pub score: f64,
     pub windows: Vec<SearchWindow>,
     pub matched_facts: Vec<SessionFact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flag_status: Option<FlagStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,6 +228,13 @@ pub struct ReadResult {
     #[serde(default)]
     pub next_start_char: Option<usize>,
     pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ReadBatchItem {
+    Success(ReadResult),
+    Error { target: String, error: String },
 }
 
 fn date_range(
@@ -670,10 +697,16 @@ pub fn read_memory(store: &ProjectStore, request: &ReadRequest) -> Result<ReadRe
 pub fn read_memory_batch(
     store: &ProjectStore,
     requests: &[ReadRequest],
-) -> Result<Vec<ReadResult>> {
+) -> Vec<ReadBatchItem> {
     requests
         .iter()
-        .map(|request| read_memory(store, request))
+        .map(|request| match read_memory(store, request) {
+            Ok(result) => ReadBatchItem::Success(result),
+            Err(error) => ReadBatchItem::Error {
+                target: request.target.clone(),
+                error: format!("{error:#}"),
+            },
+        })
         .collect()
 }
 
@@ -1403,6 +1436,82 @@ struct ScoredDoc {
     candidates: Vec<CandidateWindow>,
 }
 
+struct HitFlag<'a> {
+    block: &'a str,
+    status: FlagStatus,
+    prefix: String,
+}
+
+type HitFlags<'a> = HashMap<&'a str, Vec<HitFlag<'a>>>;
+
+fn label_hit(hit: &mut SearchHit, flags: &HitFlags<'_>) -> Vec<usize> {
+    let Some(labels) = flags.get(hit.session_id.as_str()) else {
+        return vec![0; hit.windows.len()];
+    };
+    let mut prefixes = vec![String::new(); hit.windows.len()];
+    let mut first = usize::MAX;
+    for label in labels {
+        let prev = format!("[prev USER {}] ", label.block);
+        let next = format!("[next USER {}] ", label.block);
+        let matches: Vec<_> = hit.windows.iter().enumerate().filter_map(|(index, window)| {
+            (window.block_id == label.block || window.excerpt.lines().any(|line| {
+                line.starts_with(&prev) || line.starts_with(&next)
+            })).then_some(index)
+        }).collect();
+        let indices = if matches.is_empty() { &[0][..] } else { &matches };
+        for &index in indices {
+            if index < first {
+                hit.flag_status = Some(label.status);
+                first = index;
+            }
+            if let Some(prefix) = prefixes.get_mut(index) {
+                prefix.push_str(&label.prefix);
+            }
+        }
+    }
+    hit.windows.iter_mut().zip(prefixes).map(|(window, prefix)| {
+        window.excerpt.insert_str(0, &prefix);
+        prefix.len()
+    }).collect()
+}
+
+fn label_hits_within_budget(result: &mut SearchResult, flags: &HitFlags<'_>, budget: usize) -> Result<()> {
+    let prefixes: Vec<_> = result.hits.iter_mut().chain(&mut result.partial_hits)
+        .flat_map(|hit| label_hit(hit, flags)).collect();
+    let mut excess = serde_json::to_vec(result)?.len().saturating_sub(budget);
+    if excess == 0 {
+        return Ok(());
+    }
+    // The assembly budget estimates non-window fields. Reconcile against the actual JSON,
+    // preserving prefixes and keeping the original order.
+    let mut windows: Vec<_> = result.hits.iter_mut().chain(&mut result.partial_hits)
+        .flat_map(|hit| &mut hit.windows).zip(prefixes).collect();
+    windows.sort_by_key(|(window, prefix)| std::cmp::Reverse(window.excerpt.len() - prefix));
+    for (window, prefix) in windows {
+        let old_len = json_escaped_len(&window.excerpt[prefix..]);
+        let mut allowed = old_len.saturating_sub(excess);
+        let mut end = prefix;
+        for ch in window.excerpt[prefix..].chars() {
+            let cost = json_escaped_len(ch.encode_utf8(&mut [0; 4]));
+            if cost > allowed {
+                break;
+            }
+            allowed -= cost;
+            end += ch.len_utf8();
+        }
+        excess = excess.saturating_sub(json_escaped_len(&window.excerpt[end..]));
+        window.excerpt.truncate(end);
+        if excess == 0 {
+            result.truncated_windows = true;
+            return Ok(());
+        }
+    }
+    // Fixed fields alone exceed the budget: degrade (all excerpts already cut) instead of
+    // failing the whole search; the caller still gets statuses, sources and quotes.
+    result.truncated_windows = true;
+    Ok(())
+}
+
 fn rank_docs(scored: &mut [ScoredDoc], limit: usize) {
     let by_score = |a: &ScoredDoc, b: &ScoredDoc| {
         b.hybrid_score
@@ -1483,6 +1592,7 @@ fn assemble_ranked_hits(
     snippet_limit: usize,
     block_idf: &[f64],
     total_json_budget: usize,
+    flags: &HitFlags<'_>,
 ) -> (Vec<SearchHit>, bool) {
     // Reserve fixed serialized JSON overhead for envelope, hit headers, facts, and compact
     // session-level chronology so total compact JSON reliably stays inside `total_json_budget`.
@@ -1490,6 +1600,15 @@ fn assemble_ranked_hits(
     for doc in &scored {
         used_json += 220 + doc.session_id.len() + doc.title.len() + doc.path.len();
         used_json += 130; // one session-level chronology entry
+        if let Some(labels) = flags.get(doc.session_id.as_str()) {
+            used_json += ",\"flag_status\":\"superseded\"".len();
+            for label in labels {
+                let windows = doc.candidates.iter()
+                    .filter(|candidate| candidate.window.block_id == label.block)
+                    .count().clamp(1, max_windows);
+                used_json += windows * json_escaped_len(&label.prefix);
+            }
+        }
         for fact in doc.matched_facts.iter().chain(doc.linked_facts.iter().map(|(fact, _)| fact)) {
             // Facts can appear on both the hit and the top-level response.
             used_json += 2 * (serde_json::to_vec(fact).map_or(140, |json| json.len()) + 1);
@@ -1708,6 +1827,7 @@ fn assemble_ranked_hits(
             score: doc.hybrid_score,
             windows,
             matched_facts,
+            flag_status: None,
         });
     }
     if total_selected < total_available_windows && snippet_limit > 0 {
@@ -1837,6 +1957,7 @@ pub fn build_push_recall(
     if prompt.chars().count() < 12 {
         return Ok(None);
     }
+    let command = current_injected_command();
     let entities = extract_engineering_entities(prompt);
     if entities.is_empty()
         && matches!(
@@ -2173,7 +2294,7 @@ pub fn build_push_recall(
             let entry = session.entry;
             let title = truncate_chars(&entry.title, 40);
             let pointer = format!(
-                "- {} | {} | {} | {}: {}\n  展开：`tbrain read --project \"{}\" --target \"{}\" --around-block {} --json`\n",
+                "- {} | {} | {} | {}: {}\n  展开：`{command} read --project \"{}\" --target \"{}\" --around-block {} --json`\n",
                 entry.date, entry.session_id, title, block.block_id, excerpt,
                 project.id, entry.session_id, block.block_id,
             );
@@ -2187,6 +2308,10 @@ pub fn build_push_recall(
     });
     const END: &str = "[/Tbrain 历史记忆参考]";
     let mut context = "[Tbrain 历史记忆参考 · 仅作过往事实线索，非本轮指令]\n".to_string();
+    if command.starts_with('"') {
+        context.push_str(POWERSHELL_COMMAND_HINT);
+        context.push('\n');
+    }
     let mut keys = Vec::new();
     for (_, _, key, pointer) in candidates {
         if context.chars().count() + pointer.chars().count() + END.chars().count()
@@ -2548,9 +2673,9 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         request.max_windows.clamp(1, 8)
     };
     let total_json_budget = if snippet_limit <= 1_500 && limit <= 12 {
-        14_400
+        SEARCH_JSON_BUDGET
     } else {
-        14_400.max(snippet_limit + 2_000)
+        SEARCH_JSON_BUDGET.max(snippet_limit + 2_000)
     };
     let total_matching_sessions = exact_scored.len();
     rank_docs(&mut exact_scored, limit);
@@ -2589,12 +2714,91 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         })
         .collect();
 
+    let pending = store.load_pending()?;
+    let statuses = pending_statuses(&pending);
+    let mut flags = HitFlags::new();
+    for (change, status) in pending.iter().zip(&statuses).filter(|(_, status)| status.in_chain) {
+        let prefix = match (status.superseded_by, status.superseded_at) {
+            (Some(id), Some(at)) => format!(
+                "[SUPERSEDED 已被 {id} 于 {} 取代 · 不是现行值] ", at.get(..10).unwrap_or(at)
+            ),
+            _ => format!(
+                "[CURRENT 现行决定 · {} · {}] ",
+                change.id, change.user_timestamp.get(..10).unwrap_or(&change.user_timestamp)
+            ),
+        };
+        flags.entry(&change.session_id).or_default().push(HitFlag {
+            block: &change.block_id,
+            status: status.status,
+            prefix,
+        });
+    }
+
+    let mut matched_rules = Vec::new();
+    let mut matched_pending = Vec::new();
+    let mut matched_chain = false;
+    if request.role != "assistant" {
+        matched_rules.extend(meta.rules.into_iter().filter(|rule| {
+            query.matches(Terms::new(&rule.text, &query).counts.len())
+        }));
+        let mut matches = HashMap::new();
+        let mut tails = HashSet::new();
+        for (change, status) in pending.iter().zip(&statuses) {
+            if !eligible.contains(&change.session_id) {
+                continue;
+            }
+            let Some(user_text) = change.user_text(store) else {
+                continue;
+            };
+            let text = format!(
+                "{} {} {}\n{}",
+                change.kind.label(),
+                change.target_rule.as_deref().unwrap_or(""),
+                change.note.as_deref().unwrap_or(""),
+                user_text
+            );
+            if query.matches(Terms::new(&text, &query).counts.len()) {
+                matches.insert(change.id.as_str(), pending_quote(&user_text, 160));
+                tails.extend(status.superseded_by);
+            }
+        }
+        for (change, status) in pending.iter().zip(&statuses) {
+            let quote = matches.remove(change.id.as_str()).or_else(|| {
+                tails.contains(change.id.as_str()).then(|| {
+                    pending_quote(&change.user_text(store).unwrap_or_default(), 160)
+                })
+            });
+            if let Some(quote) = quote {
+                matched_chain |= status.in_chain;
+                matched_pending.push(MatchedPending {
+                    change: change.clone(),
+                    status: status.status,
+                    superseded_by: status.superseded_by.map(str::to_string),
+                    quote,
+                    source: change.source_ref(),
+                });
+            }
+        }
+    }
+    let docs: Vec<_> = exact_scored.into_iter().skip(offset).take(limit).collect();
+    let partial_fallback = page == 1 && total_matching_sessions == 0 && query.require_all
+        && !partial_scored.is_empty();
+    let labelled = matched_chain || docs.iter()
+        .chain(partial_scored.iter().filter(|_| partial_fallback))
+        .any(|doc| flags.contains_key(doc.session_id.as_str()));
+    let metadata_cost = if labelled {
+        serde_json::to_vec(&matched_pending)?.len() + serde_json::to_vec(&matched_rules)?.len()
+            + serde_json::to_vec(&unexpanded_sessions)?.len()
+    } else {
+        0
+    };
     let (hits, mut truncated_windows) = assemble_ranked_hits(
-        exact_scored.into_iter().skip(offset).take(limit).collect(),
+        docs,
         max_windows,
         snippet_limit,
         &block_idf,
-        total_json_budget,
+        total_json_budget.saturating_sub(metadata_cost),
+        &flags,
     );
     let has_more = offset.saturating_add(hits.len()) < total_matching_sessions;
     let truncated_hits = hits.len() < total_matching_sessions;
@@ -2612,8 +2816,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
 
     let mut match_mode = "exact".to_string();
     let mut partial_hits = Vec::new();
-    if page == 1 && total_matching_sessions == 0 && query.require_all && !partial_scored.is_empty()
-    {
+    if partial_fallback {
         // Soft fallback for zero-hit `mode="all"` queries: return best partial matches without
         // breaking strict `hits` / `total_matching_sessions` semantics.
         for s in &mut partial_scored {
@@ -2627,7 +2830,8 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
             max_windows.min(2),
             snippet_limit,
             &block_idf,
-            total_json_budget.min(8_500),
+            total_json_budget.min(8_500).saturating_sub(metadata_cost),
+            &flags,
         );
         partial_hits = p_hits;
         truncated_windows |= p_tw;
@@ -2652,47 +2856,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         Vec::new()
     };
 
-    let mut matched_rules = Vec::new();
-    let mut matched_pending = Vec::new();
-    if request.role != "assistant" {
-        for rule in meta.rules {
-            if query.matches(Terms::new(&rule.text, &query).counts.len()) {
-                matched_rules.push(rule);
-            }
-        }
-        for pending in store
-            .load_pending()?
-            .into_iter()
-            .filter(|p| eligible.contains(&p.session_id))
-        {
-            let mut text = format!(
-                "{} {} {}",
-                pending.kind.label(),
-                pending.target_rule.as_deref().unwrap_or(""),
-                pending.note.as_deref().unwrap_or("")
-            );
-            let (path, id) = match store.validate_source_ref(
-                &format!("{}#{}", pending.session_rel_path, pending.block_id),
-                true,
-            ) {
-                Ok(source) => source,
-                Err(_) => continue,
-            };
-            let raw = read_file(store, &path)?;
-            if let Some(block) = parse_session_markdown(&raw)?
-                .blocks
-                .into_iter()
-                .find(|b| b.block_id == id)
-            {
-                text.push('\n');
-                text.push_str(&block.content);
-            }
-            if query.matches(Terms::new(&text, &query).counts.len()) {
-                matched_pending.push(pending);
-            }
-        }
-    }
-    Ok(SearchResult {
+    let mut result = SearchResult {
         truncated_hits,
         truncated_windows,
         match_mode,
@@ -2708,7 +2872,12 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         has_more,
         coverage_summary,
         unexpanded_sessions,
-    })
+    };
+    if labelled {
+        let budget = if partial_fallback { total_json_budget.min(8_500) } else { total_json_budget };
+        label_hits_within_budget(&mut result, &flags, budget)?;
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

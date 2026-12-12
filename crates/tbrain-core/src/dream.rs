@@ -1,4 +1,5 @@
 use crate::config::{LlmConfig, ProjectConfig, TbrainConfig};
+use crate::flag::{pending_statuses, FlagStatus};
 use crate::rules::{load_hardening_suggestions, save_hardening_suggestions, HardeningSuggestion};
 use crate::storage::{
     collapse_whitespace, is_pasted_content, normalize_topic, parse_source_ref_blocks,
@@ -38,7 +39,7 @@ pub fn ensure_dreaming_enabled() -> Result<()> {
     } else {
         bail!(
             "Dreaming 已冻结（V2.4 评测未证明净收益，待后续打磨）。\
-             flag 产生的待合并变更仍会按最新优先生效。\
+             flag 仍可登记待合并变更及其取代关系。\
              如需临时实验，请设置环境变量 {}=1",
             ENABLE_DREAMING_ENV
         )
@@ -122,7 +123,7 @@ const TINY_AGENT_SYSTEM_PROMPT: &str = r#"你是 Tbrain 内置的极简记忆整
 1. **只删不改**：你永远不能改写任何会话原话。精简会话时，只能调用 `apply_prune` 提交要删除的冗余区间（重复啰嗦、大段报错、无效来回试错），程序会在独立的精简阅读版上物理删除并自动插入接续标记。凡是带有规则出处或变更标记的受保护块，绝不删除。绝不删除含具体事实、数字、实体、推荐清单或决策结论的块。
 2. 用 `update_rules_and_index` 修正本批提取遗留的问题。每条规则和事实都必须提供原话 `quote`（最多 80 字）和 `source_ref`。用户原话用 `sessions/...md#U3`。只有用户明确确认的助手提议才可用 `sessions/...md#A2+U3`；单独引用助手块无效。
 3. **推动文字规则升级为硬门禁**：若发现某条长期规则反复出现或具备明确可观察的失败条件，可调用 `suggest_hardening` 在本机记录一条待加固建议（供白天开发 Agent 走正常 Git 流程补进 `.tbrain/contract.toml`）。
-4. **最新优先仲裁**：处理未合并变更（pending）时，严格按 `user_timestamp` 最靠近现在的那一条为准；被推翻的旧规则从置顶《长期规则》中移除或替换。
+4. **变更仲裁**：待合并列表已排除被取代的变更。各项分别处理。撤回项只用于撤回，有目标规则时提交退役。
 5. **写入顺序**：先更新规则和事实以登记用户原话出处，再提交剪辑，最后调用 `clear_pending` 清空已确认处理的变更 ID。完成后输出一句简短中文总结即可。"#;
 
 pub fn test_llm_connection(llm: &LlmConfig) -> Result<String> {
@@ -328,10 +329,10 @@ where
     });
     for (index, bounds) in batch_starts.windows(2).take(count).enumerate() {
         let sessions = &candidate_sessions[bounds[0]..bounds[1]];
-        let pending: Vec<_> = store
-            .load_pending()?
+        let pending: Vec<_> = current_pending(&store.load_pending()?)
             .into_iter()
             .filter(|p| sessions.iter().any(|s| s.session_id == p.session_id))
+            .cloned()
             .collect();
         emit(
             on_progress,
@@ -351,8 +352,9 @@ where
             pending: &pending,
         };
         let mut outcome = run_fast_batch_resilient(&client, &batch, &mut report)?;
-        let unresolved: Vec<_> = store.load_pending()?.into_iter()
+        let unresolved: Vec<_> = current_pending(&store.load_pending()?).into_iter()
             .filter(|p| outcome.extracted.contains(&p.session_id))
+            .cloned()
             .collect();
         if opts.mode == DreamMode::Agent && !unresolved.is_empty() {
             let sessions: Vec<_> = sessions.iter()
@@ -544,6 +546,12 @@ struct DreamBatch<'a> {
     pending: &'a [PendingChange],
 }
 
+fn current_pending(pending: &[PendingChange]) -> Vec<&PendingChange> {
+    pending.iter().zip(pending_statuses(pending))
+        .filter_map(|(p, status)| (status.status == FlagStatus::Current).then_some(p))
+        .collect()
+}
+
 impl DreamBatch<'_> {
     fn includes(&self, id: &str) -> bool {
         self.sessions.iter().any(|s| s.session_id == id)
@@ -583,14 +591,7 @@ impl DreamBatch<'_> {
         report: &mut DreamProjectReport,
         resolved: &HashSet<String>,
     ) -> Value {
-        let ids: Vec<_> = self.pending.iter()
-            .filter(|p| ids.contains(&p.id) && resolved.contains(&p.id))
-            .map(|p| p.id.clone())
-            .collect();
-        if ids.is_empty() {
-            return json!({"ok": true, "cleared": 0});
-        }
-        let (out, cleared) = exec_clear_pending(self.store, &ids);
+        let (out, cleared) = exec_clear_pending(self.store, self.pending, ids, resolved);
         report.pending_cleared += cleared;
         out
     }
@@ -706,6 +707,12 @@ fn run_agent_batch(
             );
         }
     }
+    if can_clear {
+        let out = batch.clear(&[], report, &resolved);
+        if out["ok"] != true {
+            bail!("清理待合并变更失败: {out}");
+        }
+    }
     Ok(summary)
 }
 
@@ -723,7 +730,7 @@ Rules:
 2. Fidelity over speculation: extract durable facts, decisions, constraints, and preferences directly stated in user blocks, preserving exact names, numbers, units, negation, and temporal qualifiers. Omit anything not directly supported by the text.
 3. Strict speaker isolation: use the exact session path plus `#U<n>` for a direct user statement, or `#A<m>+U<n>` for a concrete assistant proposal explicitly ratified or selected in the first user turn after it. A standalone `#A<m>` is forbidden. Omit unconfirmed suggestions, mere acknowledgments, and pasted third-party claims as evidence of a user's intent. Every fact and rule requires a verbatim quote of at most 80 characters that anchors the claim in the cited text.
 4. Dates: include `event_date` (`YYYY-MM-DD`) only when a concrete calendar date is explicitly stated or unambiguously anchored to that session's `date`, while keeping the original wording in `text`; otherwise omit `event_date`.
-5. Latest-first rule arbitration: resolve `pending` changes by newest `user_timestamp`; move superseded rules into `retire_rules` and clear only resolved `pending` IDs.
+5. Resolve each listed `pending` change independently. Superseded changes are omitted. A revoke has no replacement; use `retire_rules` for a revoke with a target rule.
 6. Use `upsert_rules` only for durable cross-session project rules, preferences, and constraints. Record one-off task instructions and per-run thresholds only in `session_facts`.
 7. Cover all major session topics in the title. Use `entities` for concrete named entities such as tools, systems, or domain concepts, beyond speaker names. Each fact may have 1–2 concise general category labels in `topics`, e.g. pottery → hobbies, crafts; PostgreSQL → database, architecture. Reuse labels from `existing_topics` whenever applicable. Optionally propose equivalent labels in `topic_aliases` when they should retrieve the same topic.
 8. Conservative pruning: only prune `A#` blocks that are clearly pure repetition or filler. Never prune any `U#` block or any block carrying concrete facts, numbers, recommendations, or decisions. Use `[]` when there are no entries."#;
@@ -991,7 +998,7 @@ fn run_fast_batch(
         .map(|s| s.session_id.clone())
         .collect();
     let resolved = resolved_pending(&result).collect();
-    if update_is_clean(&result) && !pending_ids.is_empty() {
+    if update_is_clean(&result) {
         let cleared = batch.clear(&pending_ids, report, &resolved);
         if cleared["ok"] != true {
             bail!("FastBatch 清理待合并变更失败: {cleared}");
@@ -1090,7 +1097,18 @@ fn pending_matches_source(pending: &PendingChange, source: &str) -> bool {
 
 fn update_rules_and_index(store: &ProjectStore, args: &Value) -> Result<Value> {
     let mut meta = store.load_index_meta()?;
-    let pending = store.load_pending()?;
+    let all_pending = store.load_pending()?;
+    let statuses = pending_statuses(&all_pending);
+    let pending: Vec<_> = all_pending.iter().zip(&statuses)
+        .filter_map(|(p, status)| (status.status == FlagStatus::Current).then_some(p))
+        .collect();
+    let active_sources: HashSet<_> = pending.iter().filter(|p| p.kind != ChangeKind::Revoke)
+        .map(|p| p.source_ref()).collect();
+    let inactive: HashSet<_> = all_pending.iter().zip(&statuses)
+        .filter(|(p, status)| status.in_chain
+            && (status.status == FlagStatus::Superseded || p.kind == ChangeKind::Revoke))
+        .map(|(p, _)| p.source_ref())
+        .collect();
     for key in [
         "upsert_rules",
         "retire_rules",
@@ -1114,6 +1132,13 @@ fn update_rules_and_index(store: &ProjectStore, args: &Value) -> Result<Value> {
         let id = string_field(item, "id");
         let text = string_field(item, "text");
         let source = string_field(item, "source_ref");
+        if parse_source_ref_blocks(source).is_some_and(|(path, blocks)| {
+            let user_source = format!("{path}#{}", blocks.last().unwrap());
+            !active_sources.contains(&user_source)
+                && (inactive.contains(&user_source) || meta.inactive_rule_sources.contains(&user_source))
+        }) {
+            continue;
+        }
         if id.is_empty() || text.is_empty() {
             rejected_rules.push(json!({"id":id, "source_ref":source, "error":"规则缺少 id 或 text"}));
             continue;
@@ -1135,7 +1160,9 @@ fn update_rules_and_index(store: &ProjectStore, args: &Value) -> Result<Value> {
         let matching_change = tagged.filter(|p| p.kind != ChangeKind::Revoke && pending_matches_source(p, &source))
             .filter(|_| current.is_none() || target == id);
         let new_rule_change = pending.iter().find(|p| {
-            p.target_rule.is_none() && p.kind == ChangeKind::NewRule && pending_matches_source(p, &source)
+            p.target_rule.is_none()
+                && (p.kind == ChangeKind::NewRule || p.supersedes.is_some() && p.kind != ChangeKind::Revoke)
+                && pending_matches_source(p, &source)
         });
         let identical = current.is_some_and(|rule| {
             rule.text == text && rule.source_ref == source && rule.quote.as_deref() == Some(&quote)
@@ -1360,12 +1387,64 @@ fn update_rules_and_index(store: &ProjectStore, args: &Value) -> Result<Value> {
     }))
 }
 
-fn exec_clear_pending(store: &ProjectStore, ids: &[String]) -> (Value, usize) {
+fn exec_clear_pending(
+    store: &ProjectStore,
+    batch_pending: &[PendingChange],
+    ids: &[String],
+    resolved: &HashSet<String>,
+) -> (Value, usize) {
+    if batch_pending.is_empty() {
+        return (json!({"ok": true, "cleared": 0}), 0);
+    }
     let Ok(mut pending) = store.load_pending() else {
         return (json!({ "ok": false, "error": "读取 pending 失败" }), 0);
     };
+    let statuses = pending_statuses(&pending);
+    let batch_ids: HashSet<_> = batch_pending.iter().map(|p| p.id.as_str()).collect();
+    let cleared_tails: HashSet<_> = pending.iter().zip(&statuses)
+        .filter(|(p, status)| {
+            batch_ids.contains(p.id.as_str()) && status.status == FlagStatus::Current
+                && ((resolved.contains(&p.id) && (status.in_chain || ids.contains(&p.id)))
+                    || (status.in_chain && p.kind == ChangeKind::Revoke
+                        && p.supersedes.is_some() && p.target_rule.is_none()))
+        })
+        .map(|(p, _)| p.id.as_str())
+        .collect();
+    if cleared_tails.is_empty() {
+        return (json!({"ok": true, "cleared": 0}), 0);
+    }
+    let active_sources: HashSet<_> = pending.iter().zip(&statuses)
+        .filter(|(p, status)| status.status == FlagStatus::Current && p.kind != ChangeKind::Revoke)
+        .map(|(p, _)| p.source_ref()).collect();
+    let mut inactive_sources = Vec::new();
+    let cleared_ids: HashSet<_> = pending.iter().zip(&statuses).filter_map(|(p, status)| {
+        if status.superseded_by.is_some_and(|id| cleared_tails.contains(id))
+            || cleared_tails.contains(p.id.as_str())
+        {
+            if status.in_chain && (status.status == FlagStatus::Superseded || p.kind == ChangeKind::Revoke) {
+                let source = p.source_ref();
+                if !active_sources.contains(&source) {
+                    inactive_sources.push(source);
+                }
+            }
+            Some(p.id.clone())
+        } else {
+            None
+        }
+    }).collect();
+    if !inactive_sources.is_empty() {
+        // Save inactive sources before dropping pending IDs so later batches cannot revive them.
+        let save = (|| -> Result<()> {
+            let mut meta = store.load_index_meta()?;
+            meta.inactive_rule_sources.extend(inactive_sources);
+            store.write_index_and_meta(&meta)
+        })();
+        if let Err(err) = save {
+            return (json!({"ok": false, "error":err.to_string()}), 0);
+        }
+    }
     let before = pending.len();
-    pending.retain(|p| !ids.contains(&p.id));
+    pending.retain(|p| !cleared_ids.contains(&p.id));
     let cleared = before - pending.len();
     match store.save_pending(&mut pending) {
         Ok(()) => (

@@ -89,6 +89,52 @@ fn append_session(store: &ProjectStore, key: &str, date: &str) -> SessionIndexEn
 }
 
 #[test]
+fn dream_merges_only_the_chain_tail_and_keeps_old_sources_inactive_after_cleanup() {
+    use crate::flag::{record_flag, FlagRequest};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, store) = fixture(tmp.path());
+    let flag = |session: &str, date: &str, text: &str, kind, supersedes| {
+        store.append_message("codex", session, "user", text, parse_flexible_timestamp(date).unwrap()).unwrap();
+        record_flag(&cfg, FlagRequest {
+            project_id: cfg.projects[0].id.clone(), kind,
+            host_key: Some(format!("codex:{session}")), round_override: None,
+            target_rule: None, supersedes, note: None,
+        }).unwrap()
+    };
+    let first_text = "Use linen for the workshop samples.";
+    let tail_text = "Use cotton for the workshop samples.";
+    let first = flag("first", "2026-03-14", first_text, ChangeKind::NewRule, None);
+    let tail = flag("tail", "2026-03-15", tail_text, ChangeKind::Conflict, Some(first.id.clone()));
+    let withdrawn = flag("withdrawn", "2026-03-16", "Use wool for the display samples.", ChangeKind::NewRule, None);
+    let revoke = flag("revoke", "2026-03-17", "Withdraw the plan to use wool for the display samples.", ChangeKind::Revoke, Some(withdrawn.id.clone()));
+    let other = flag("other", "2026-03-18", "Display samples on the top shelf.", ChangeKind::NewRule, None);
+    let rule = |id, change: &PendingChange, text| {
+        json!({"id":id, "text":text, "source_ref":change.source_ref(), "quote":text})
+    };
+    let plan = json!({"upsert_rules":[
+        rule("first", &first, first_text), rule("tail", &tail, tail_text),
+        rule("withdrawn", &withdrawn, "Use wool for the display samples."),
+        rule("revoke", &revoke, "Withdraw the plan to use wool for the display samples.")
+    ]});
+    let result = update_rules_and_index(&store, &plan).unwrap();
+    assert!(update_is_clean(&result));
+    let resolved: HashSet<_> = resolved_pending(&result).collect();
+    assert_eq!(resolved, HashSet::from([tail.id.clone()]));
+    let (result, cleared) = exec_clear_pending(&store, &[tail.clone(), revoke], &[], &resolved);
+    assert_eq!(result["ok"], true);
+    assert_eq!(cleared, 4);
+    assert_eq!(store.load_pending().unwrap()[0].id, other.id);
+
+    // Another batch, or a later run, can still read the old transcript.
+    assert!(update_is_clean(&update_rules_and_index(&store, &plan).unwrap()));
+    let meta = store.load_index_meta().unwrap();
+    assert_eq!(meta.rules.len(), 1);
+    assert_eq!(meta.rules[0].source_ref, tail.source_ref());
+    assert!(meta.candidate_rules.is_empty());
+}
+
+#[test]
 fn rules_update_rejects_false_sources_and_empty_replacement_and_preserves_audit() {
     let tmp = tempfile::tempdir().unwrap();
     let (_, store) = fixture(tmp.path());
@@ -111,7 +157,7 @@ fn rules_update_rejects_false_sources_and_empty_replacement_and_preserves_audit(
         id: "replace-old".into(), kind: ChangeKind::Conflict, session_id: a.session_id.clone(),
         session_rel_path: a.raw_rel_path.clone(), block_id: "U1".into(), round: 1,
         user_timestamp: "2025-07-07T00:00:00Z".into(), target_rule: Some("old".into()),
-        note: None, created_at: "2025-07-07T00:00:00Z".into(),
+        note: None, created_at: "2025-07-07T00:00:00Z".into(), supersedes: None,
     }]).unwrap();
 
     let result = exec_update_rules_and_index(
@@ -336,6 +382,7 @@ fn unresolved_pending_escalates_with_six_low_effort_turns() {
             round: 1,
             user_timestamp: timestamp.into(),
             target_rule: None,
+            supersedes: None,
             note: None,
             created_at: timestamp.into(),
         }])

@@ -1,5 +1,6 @@
 use crate::config::{atomic_write, TbrainConfig};
 use crate::contract::{inspect_git_state, load_contract, path_matches_any, FeatureSpec, GitSnapshot};
+use crate::flag::pending_statuses;
 use crate::storage::{CandidateRule, LongTermRule, PendingChange, ProjectStore};
 use crate::verify::{load_latest_verify, load_ratchet, resolve_project_and_repo, RatchetState};
 use anyhow::{anyhow, Result};
@@ -233,10 +234,15 @@ pub fn render_rules_text(report: &EffectiveRulesReport) -> String {
         report.project_name, report.git.branch, report.git.head_sha
     ));
     if !report.pending_overrides.is_empty() {
-        out.push_str("\n[L1 · 尚未夜间合并的最新变更 — 严格以时间最靠近现在为准]\n");
-        for p in &report.pending_overrides {
+        out.push_str("\n[L1 · 尚未夜间合并的变更]\n");
+        for (p, status) in report.pending_overrides.iter().zip(pending_statuses(&report.pending_overrides)) {
+            let label = match status.superseded_by {
+                Some(id) => format!(" {}（已被 {id} 取代，勿用）", p.id),
+                None if status.in_chain => format!(" {}（现行）", p.id),
+                None => String::new(),
+            };
             out.push_str(&format!(
-                "  - [{} | {}] {} 第{}轮({}) {}\n",
+                "  - [{} | {}]{label} {} 第{}轮({}) {}\n",
                 p.kind.label(),
                 p.user_timestamp,
                 p.session_rel_path,

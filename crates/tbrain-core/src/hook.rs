@@ -73,16 +73,16 @@ pub fn handle_hook(cfg: &TbrainConfig, host: &str, event: &str, payload: &Value)
         wrap_host_output(host, event, &context)
     });
     if usage.enabled() {
-        if matches!(event, "user_prompt" | "pre_invocation") {
-            usage.set_query(&extract_prompt(payload));
-        }
         usage.project = project.map(|project| project.id.clone());
-        usage.event = Some(event.into());
+        usage.event = Some(match event {
+            "session_start" | "post_compact" | "user_prompt" | "pre_invocation" | "stop"
+            | "session_end" => event.into(),
+            _ => "other".into(),
+        });
         usage.out_chars = result.as_ref().map_or(3, |out| out.to_string().chars().count() + 1);
         usage.injected_chars.get_or_insert(0);
         usage.push_recall.get_or_insert(false);
-        usage.error = result.as_ref().err().map(|e| format!("{e:#}"));
-        usage.finish(&cfg.memory_root, &role, caller);
+        usage.finish(&role, caller, result.as_ref().err());
     }
     result
 }
@@ -203,17 +203,15 @@ pub fn build_startup_context(
     let statuses = pending_statuses(&pending);
     let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
     let command = current_injected_command();
+    let id = &project.id;
 
     let mut lines = Vec::new();
     lines.push(format!(
-        "[Tbrain 项目记忆 · {}] 总目录文档：{}",
+        "[Tbrain 项目记忆 · {}] {}",
         project.name,
         store.index_path().display()
     ));
-    lines.push(format!(
-        "请在本会话开始前先快速过一遍下方《长期规则》与《未合并变更》（如需核对原话细节，请直接按出处路径读取原文档）。当前会话 ID：`{}`。",
-        session_id
-    ));
+    lines.push(format!("当前会话 `{session_id}`，先看长期规则与未合并变更。"));
 
     if !meta.rules.is_empty() {
         lines.push("【已沉淀长期规则】".to_string());
@@ -230,32 +228,34 @@ pub fn build_startup_context(
         let ids = recent.iter().take(5).map(|r| r.id.as_str()).collect::<Vec<_>>().join(", ");
         lines.push(format!("【今日生效规则（{} 条）】{ids}", recent.len()));
         lines.push(format!(
-            "如需撤销，请先在会话中说明，再执行 `{command} flag --project \"{}\" --host-key \"{host_key}\" --kind revoke --target-rule <ID>`。",
-            project.id
+            "撤销前先在会话说明，再执行 `{command} flag --project \"{id}\" --host-key \"{host_key}\" --kind revoke --target-rule <ID>`。"
         ));
     }
 
     if !meta.candidate_rules.is_empty() {
-        lines.push(format!("【待审批规则（{} 条）】", meta.candidate_rules.len()));
+        lines.push(format!(
+            "【待审批规则（{} 条）】`{command} rules --project \"{id}\"` 加以下选项",
+            meta.candidate_rules.len()
+        ));
         for rule in meta.candidate_rules.iter().take(5) {
             let text: String = collapse_whitespace(&rule.text).chars().take(100).collect();
             lines.push(format!(
-                "- {} {} ({})\n  `{command} rules --project \"{}\" --approve {}` / `{command} rules --project \"{}\" --reject {}`",
-                rule.id, text, rule.reason, project.id, rule.id, project.id, rule.id
+                "- {text} ({}) `--approve {}` / `--reject {}`",
+                rule.reason, rule.id, rule.id
             ));
         }
     }
 
+    let mut read_example = None;
     if !pending.is_empty() {
         lines.push(format!(
-            "【⚠️ 尚未夜间合并的变更（共 {} 条，优先级高于上方旧长期规则；同一事项以标为“现行”的条目为准）】",
+            "【未合并变更（{} 条）】优先于旧规则，同一事项以“现行”为准，按出处核对原话。",
             pending.len()
         ));
         let items = pending.iter().zip(&statuses);
         for (p, status) in items.clone().filter(|(_, s)| s.status == FlagStatus::Current)
             .chain(items.filter(|(_, s)| s.status == FlagStatus::Superseded)).take(10)
         {
-            let abs = store.root.join(&p.session_rel_path);
             let state = match status.superseded_by {
                 Some(id) => format!("（已被 {id} 取代，勿用）"),
                 None if status.in_chain => "（现行）".into(),
@@ -266,7 +266,7 @@ pub fn build_startup_context(
                 p.id,
                 p.kind.label(),
                 p.user_timestamp,
-                abs.display(),
+                p.session_id,
                 p.round,
                 p.block_id
             );
@@ -276,29 +276,33 @@ pub fn build_startup_context(
             if let Some(n) = &p.note {
                 item.push_str(&format!(" | 摘要: {}", n));
             }
-            let quote = p.user_text(store).map_or_else(|| "（无法读取）".into(), |text| pending_quote(&text, 120));
+            let quote = if let Some(text) = p.user_text(store) {
+                if status.status == FlagStatus::Current && read_example.is_none() {
+                    read_example = Some(format!("\"{}\" --around-block {}", p.session_id, p.block_id));
+                }
+                pending_quote(&text, 120)
+            } else {
+                "（无法读取）".into()
+            };
             item.push_str(&format!(" | 原话: {quote}"));
             lines.push(item);
         }
-        lines
-            .push("读取记忆时，如涉及上述主题，请优先查看对应打标文档的具体轮次原话。".to_string());
     }
 
     lines.push(format!(
-        "【确定性命令】\n- 查询当前已仲裁规则与功能地图：`{command} rules --project \"{}\"`\n- 本轮决策与旧规则冲突/新增/撤销时打标：`{command} flag --project \"{}\" --host-key \"{}\" --kind conflict|new|revoke [--supersedes <chg_id>]`\n  修改同一事项的旧决定时，用 `--supersedes` 指向旧变更 ID。\n- 任务收尾必跑确定性门禁与棘轮验货：`{command} verify --project \"{}\"`",
-        project.id, project.id, host_key, project.id
+        "规则冲突/新增/撤销时打标，改判时指明旧 ID：`{command} flag --project \"{id}\" --host-key \"{host_key}\" --kind conflict|new|revoke [--supersedes <chg_id>]`"
     ));
     let total_facts: usize = meta.sessions.iter().map(|s| s.key_facts.len()).sum();
-    let facts_hint = if total_facts > 0 {
-        format!(
-            "\n- 已索引 {total_facts} 条历史事实摘要（通过搜索按需命中，关键细节请读取原话）"
-        )
-    } else {
-        String::new()
-    };
+    if total_facts > 0 {
+        lines.push(format!("可搜 {total_facts} 条历史事实摘要，细节以原话为准。"));
+    }
+    // A new session may not have a U1 block yet.
+    let target = read_example.unwrap_or_else(|| format!("\"{session_id}\""));
     lines.push(format!(
-        "- 会话目录：`{command} list --project \"{id}\" --json`{facts_hint}\n- 搜索记忆：`{command} search --project \"{id}\" --query \"<关键词>\" --role all|user|assistant --json`\n- 读取原话：`{command} read --project \"{id}\" --target \"<path_or_session_id>\" [--around-block <U#>] --role all|user|assistant --json`\n请区分 [USER] 原话与 [ASSISTANT] 回复，助手估算不能作为用户事实。",
-        id = project.id
+        "搜索示例：`{command} search --project \"{id}\" --query \"部署\" --json`\n\
+         多跳问题拆成多个关键词分别搜索。若 `unexpanded_sessions` 或 `coverage_summary` 显示还有未展开会话，加 `--page 2` 翻页，或对具体会话用 `read --around-block`。\n\
+         原话示例：`{command} read --project \"{id}\" --target {target} --view raw --json`\n\
+         区分 [USER] 原话与 [ASSISTANT] 回复，助手估算不能作为用户事实。"
     ));
     if command.starts_with('"') {
         lines.push(POWERSHELL_COMMAND_HINT.into());

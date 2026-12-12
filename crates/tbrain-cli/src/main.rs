@@ -22,7 +22,7 @@ use tbrain_core::search::{
     ReadBatchItem, ReadRequest, SearchRequest,
 };
 use tbrain_core::storage::{ChangeKind, ProjectStore};
-use tbrain_core::usage::Usage;
+use tbrain_core::usage::{message_kind, summarize, Usage};
 use tbrain_core::verify::{
     approve_ratchet, install_git_pre_commit, remove_git_pre_commit, resolve_project_and_repo,
     run_verify,
@@ -41,6 +41,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// 只读汇总最近 N 天的本地使用日志
+    Usage {
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..))]
+        days: u32,
+        #[arg(long)]
+        json: bool,
+    },
     /// 宿主 Hook 入口（读取 stdin JSON，输出宿主消费 JSON）
     Hook {
         #[arg(long)]
@@ -320,23 +327,17 @@ fn with_usage(
 ) -> Result<()> {
     let mut usage = Usage::start(command);
     let cfg = load_config()?;
-    usage.project = Some(
-        cfg.projects
-            .iter()
-            .find(|p| p.id == project || p.name.eq_ignore_ascii_case(project))
-            .map_or(project, |p| p.id.as_str())
-            .to_string(),
-    );
+    usage.project = cfg.projects
+        .iter()
+        .find(|p| p.id == project || p.name.eq_ignore_ascii_case(project))
+        .map(|p| p.id.clone());
     let mut output = String::new();
     let result = execute(&cfg, &mut usage, &mut output);
     print!("{output}");
     if usage.enabled() {
-        if let Err(error) = &result {
-            usage.error = Some(format!("{error:#}"));
-        }
         usage.out_chars = output.chars().count();
         let (role, caller) = role_and_caller(None, &Value::Null, &cfg.role_policy);
-        usage.finish(&cfg.memory_root, &role, caller);
+        usage.finish(&role, caller, result.as_ref().err());
     }
     result
 }
@@ -344,6 +345,14 @@ fn with_usage(
 fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Commands::Usage { days, json } => {
+            let summary = summarize(days)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                print!("{summary}");
+            }
+        }
         Commands::Hook { host, event } => {
             let mut input = String::new();
             let _ = io::stdin().read_to_string(&mut input);
@@ -363,9 +372,6 @@ fn run() -> Result<()> {
             supersedes,
             note,
         } => with_usage("flag", &project, |cfg, usage, output| {
-            if let Some(note) = &note {
-                usage.set_query(note);
-            }
             let change_kind = match kind.to_ascii_lowercase().as_str() {
                 "new" | "new_rule" => ChangeKind::NewRule,
                 "revoke" | "delete" => ChangeKind::Revoke,
@@ -635,7 +641,6 @@ fn run() -> Result<()> {
             no_facts,
             json,
         } => with_usage("search", &project, |cfg, usage, output| {
-            usage.set_query(&query);
             let result = search_memory(
                 &project_store(cfg, &project)?,
                 &SearchRequest {
@@ -746,20 +751,6 @@ fn run() -> Result<()> {
                     })
                     .collect()
             };
-            if usage.enabled() {
-                let query: String = requests
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(i, request)| {
-                        (i != 0)
-                            .then_some(' ')
-                            .into_iter()
-                            .chain(request.target.chars())
-                    })
-                    .take(200)
-                    .collect();
-                usage.set_query(&query);
-            }
             let results = read_memory_batch(&project_store(cfg, &project)?, &requests);
             let successes = results
                 .iter()
@@ -767,6 +758,12 @@ fn run() -> Result<()> {
                 .count();
             usage.set_counts(successes, results.len());
             let failures = results.len() - successes;
+            if failures > 0 {
+                usage.error_kind = results.iter().find_map(|item| match item {
+                    ReadBatchItem::Error { error, .. } => Some(message_kind(error)),
+                    _ => None,
+                });
+            }
             if json || stdin_json {
                 if !stdin_json && results.len() == 1 {
                     writeln!(output, "{}", serde_json::to_string_pretty(&results[0])?)?;
@@ -801,11 +798,8 @@ fn run() -> Result<()> {
                     }
                 }
             }
-            if failures > 0 {
-                if successes == 0 {
-                    anyhow::bail!("所有读取项均失败（{failures} 项）");
-                }
-                usage.error = Some(format!("{failures} 项读取失败"));
+            if failures > 0 && successes == 0 {
+                anyhow::bail!("所有读取项均失败（{failures} 项）");
             }
             Ok(())
         })?,
@@ -870,7 +864,7 @@ fn run() -> Result<()> {
                 usage.set_counts(total, total);
                 passed = artifact.passed;
                 if !passed {
-                    usage.error = Some("验货未通过".into());
+                    usage.error_kind = Some("verification_failed");
                 }
                 if json {
                     writeln!(output, "{}", serde_json::to_string_pretty(&artifact)?)?;

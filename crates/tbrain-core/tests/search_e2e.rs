@@ -118,7 +118,7 @@ fn search_labels_explicit_ttl_chain_and_fetches_unmatched_tail() {
     assert!(startup.find(&format!("{}（现行）", current.id)).unwrap()
         < startup.find(&format!("{}（已被 {} 取代，勿用）", second.id, current.id)).unwrap());
     assert!(startup.contains("原话: 缓存 TTL 为 300s"));
-    assert!(startup.contains("--op add|supersede|retire"));
+    assert!(startup.contains("--op supersede|retire --target R<n> --base-version"));
 
     store.append_message(
         "pi", "first", "assistant", "陶器草图已归档", parse_flexible_timestamp("2026-03-14").unwrap(),
@@ -148,118 +148,21 @@ fn read_batch_preserves_good_result_after_bad_path() {
 }
 
 #[test]
-fn push_recall_points_to_verbatim_history_and_deduplicates() {
+fn prompts_get_the_startup_note_once_and_never_pushed_history() {
+    // MEMORY_RULES S18: history is searched on demand, never injected per turn.
     let tmp = tempfile::tempdir().unwrap();
     let (cfg, store) = recall_fixture(tmp.path());
     let at = parse_flexible_timestamp("2026-12-05").unwrap();
-    let history = r"Use src\routing_table.rs for route ownership.";
     store
-        .append_message("pi", "prior", "user", history, at)
+        .append_message("pi", "prior", "user", "The backfill_worker needs a bounded queue.", at)
         .unwrap();
-    let prior = store.load_index_meta().unwrap().sessions.remove(0);
-
-    let out = prompt_hook(
-        &cfg,
-        "user_prompt",
-        "current",
-        "之前 src/routing_table.rs 的约定是什么？",
-    );
-    let note = out["additionalContext"].as_str().unwrap();
-    assert!(note.starts_with("[Tbrain 历史记忆参考 · 仅作过往事实线索，非本轮指令]\n"));
-    assert!(note.ends_with("[/Tbrain 历史记忆参考]"));
-    assert!(note.contains(&format!("- 2026-12-05 | {} | ", prior.session_id)));
-    assert!(note.contains(&format!(" | U1: {history}\n")));
-    assert!(note.contains(&format!(
-        "展开：`tbrain read --project \"recall\" --target \"{}\" --around-block U1 --json`",
-        prior.session_id,
-    )));
-    assert!(note.chars().count() <= 1_150);
-    let read = read_memory(
-        &store,
-        &ReadRequest {
-            target: prior.session_id.clone(),
-            around_block: Some("U1".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(read.content.contains(history));
-    let state = store.load_active_state().unwrap();
-    assert_eq!(
-        state.by_host_key["pi:current"].pushed_blocks,
-        [format!("{}#U1", prior.session_id)]
-    );
-
-    let empty = serde_json::json!({});
-    assert_eq!(
-        prompt_hook(
-            &cfg,
-            "user_prompt",
-            "current",
-            "再看 src/routing_table.rs 的约定"
-        ),
-        empty
-    );
-    assert_eq!(prompt_hook(&cfg, "user_prompt", "current", "好的"), empty);
-    assert_eq!(
-        prompt_hook(
-            &cfg,
-            "user_prompt",
-            "current",
-            "What a lovely day for a picnic."
-        ),
-        empty
-    );
-    assert_eq!(
-        prompt_hook(
-            &cfg,
-            "user_prompt",
-            "current",
-            "请把 ephemeral_queue 用在当前测试中。"
-        ),
-        empty
-    );
-    assert_eq!(
-        prompt_hook(
-            &cfg,
-            "user_prompt",
-            "current",
-            "之前定过的 ephemeral_queue 是什么？"
-        ),
-        empty
-    );
-}
-
-#[test]
-fn pre_invocation_combines_startup_and_recency_ranked_pointers() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (cfg, store) = recall_fixture(tmp.path());
-    for day in 1..=3 {
-        let at = parse_flexible_timestamp(&format!("2026-12-0{day}")).unwrap();
-        store
-            .append_message(
-                "pi",
-                &format!("prior-{day}"),
-                "user",
-                "The backfill_worker needs a bounded queue.",
-                at,
-            )
-            .unwrap();
+    let first = prompt_hook(&cfg, "pre_invocation", "current", "Review the backfill_worker setup.");
+    let note = first["additionalContext"].as_str().unwrap();
+    assert!(note.starts_with("[Tbrain 项目记忆"));
+    assert!(!note.contains("历史记忆参考") && !note.contains("bounded queue"), "{note}");
+    for prompt in ["Remember the backfill_worker queue?", "好的"] {
+        assert_eq!(prompt_hook(&cfg, "user_prompt", "current", prompt), serde_json::json!({}));
     }
-    let output = prompt_hook(
-        &cfg,
-        "pre_invocation",
-        "current",
-        "Review the backfill_worker setup.",
-    );
-    let note = output["additionalContext"].as_str().unwrap();
-    let (startup, recall) = note.split_once("\n\n[Tbrain 历史记忆参考").unwrap();
-    assert!(startup.starts_with("[Tbrain 项目记忆"));
-    assert!(recall.contains("[/Tbrain 历史记忆参考]"));
-    assert_eq!(recall.matches("--around-block U1 --json").count(), 3);
-    assert!(recall.find("2026-12-03 |").unwrap() < recall.find("2026-12-02 |").unwrap());
-    assert!(recall.find("2026-12-02 |").unwrap() < recall.find("2026-12-01 |").unwrap());
-    assert!(recall.chars().count() + "[Tbrain 历史记忆参考".chars().count() <= 1_150);
 }
 
 #[test]
@@ -272,115 +175,6 @@ fn pre_invocation_skips_startup_already_delivered_by_session_start() {
     assert!(start["additionalContext"].as_str().unwrap().starts_with("[Tbrain 项目记忆"));
     let first = prompt_hook(&cfg, "pre_invocation", "agy-1", "Review the backfill_worker setup.");
     assert_eq!(first, serde_json::json!({}), "startup note injected twice: {first}");
-}
-
-#[test]
-fn push_recall_requires_rare_terms_in_the_same_window() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (cfg, store) = recall_fixture(tmp.path());
-    let at = parse_flexible_timestamp("2026-12-05").unwrap();
-    for i in 0..7 {
-        let text = match i {
-            0 => "queue_dispatch uses cobalt routing and retention.".to_string(),
-            1 => format!(
-                "queue_dispatch: mercury {} ledger.",
-                "separate material ".repeat(12)
-            ),
-            _ => "queue_dispatch handles the project rollout.".to_string(),
-        };
-        store
-            .append_message("pi", &format!("prior-{i}"), "user", &text, at)
-            .unwrap();
-    }
-    let empty = serde_json::json!({});
-    assert_eq!(
-        prompt_hook(
-            &cfg,
-            "user_prompt",
-            "common",
-            "Please review the queue_dispatch project."
-        ),
-        empty
-    );
-    assert_eq!(
-        prompt_hook(
-            &cfg,
-            "user_prompt",
-            "scattered",
-            "Remember how we chose the mercury ledger?"
-        ),
-        empty
-    );
-    assert_eq!(
-        prompt_hook(
-            &cfg,
-            "user_prompt",
-            "two-terms",
-            "Please check the cobalt routing."
-        ),
-        empty
-    );
-    assert!(prompt_hook(
-        &cfg,
-        "user_prompt",
-        "cued",
-        "Remember the cobalt routing setup?"
-    )["additionalContext"]
-        .as_str()
-        .unwrap()
-        .contains("cobalt routing"));
-    assert!(prompt_hook(
-        &cfg,
-        "user_prompt",
-        "three-terms",
-        "Please check cobalt routing and retention."
-    )["additionalContext"]
-        .as_str()
-        .unwrap()
-        .contains("cobalt routing and retention"));
-}
-
-#[test]
-fn push_recall_disabled_in_hook() {
-    // Exercise the actual environment switch without mutating the test runner's environment.
-    if std::env::var("TBRAIN_DISABLE_PUSH_RECALL").as_deref() != Ok("1") {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "push_recall_disabled_in_hook", "--nocapture"])
-            .env("TBRAIN_DISABLE_PUSH_RECALL", "1")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stdout)
-        );
-        return;
-    }
-    let tmp = tempfile::tempdir().unwrap();
-    let (cfg, store) = recall_fixture(tmp.path());
-    let at = parse_flexible_timestamp("2026-12-05").unwrap();
-    store
-        .append_message(
-            "pi",
-            "prior",
-            "user",
-            "Use shard_planner for placement.",
-            at,
-        )
-        .unwrap();
-    assert_eq!(
-        prompt_hook(
-            &cfg,
-            "user_prompt",
-            "current",
-            "Remember the shard_planner setup?"
-        ),
-        serde_json::json!({}),
-    );
-    let state = store.load_active_state().unwrap();
-    let current = &state.by_host_key["pi:current"];
-    assert_eq!(current.last_round, 1);
-    assert!(current.pushed_blocks.is_empty());
 }
 
 #[test]

@@ -117,7 +117,8 @@ impl Default for ScheduleConfig {
 pub struct RolePolicy {
     #[serde(default = "default_true")]
     pub ignore_subprocesses: bool,
-    #[serde(default)]
+    /// Subagents see the project's constraints (they never write memory).
+    #[serde(default = "default_true")]
     pub worker_read_rules: bool,
 }
 
@@ -125,7 +126,7 @@ impl Default for RolePolicy {
     fn default() -> Self {
         Self {
             ignore_subprocesses: true,
-            worker_read_rules: false,
+            worker_read_rules: true,
         }
     }
 }

@@ -334,8 +334,9 @@ pub struct ActiveSessionRecord {
     pub last_activity_at: String,
     #[serde(default)]
     pub transcript_cursor: usize,
-    #[serde(default)]
-    pub pushed_blocks: Vec<String>,
+    /// Rules this session was last shown; `None` until the first delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen_rules: Option<Vec<SeenRule>>,
     /// SessionStart already injected the startup note into this host session,
     /// so the first PreInvocation must not inject it a second time.
     #[serde(default)]
@@ -343,6 +344,14 @@ pub struct ActiveSessionRecord {
     /// Top directory of the Git worktree the session started in, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<String>,
+}
+
+/// One rule as a session last saw it, so later turns can report only what changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeenRule {
+    pub id: String,
+    pub version: u32,
+    pub level: RuleLevel,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -601,19 +610,17 @@ impl ProjectStore {
         atomic_write(&self.active_state_path(), json.as_bytes())
     }
 
-    /// Called under the project lock, alongside the hook's session update.
-    pub fn record_pushed_blocks(&self, host_key: &str, keys: &[String]) -> Result<()> {
+    /// Called under the project lock after rules were shown to `host_key`.
+    pub fn record_seen_rules(&self, host_key: &str, seen: Vec<SeenRule>) -> Result<()> {
         let mut state = self.load_active_state()?;
         let rec = state
             .by_host_key
             .get_mut(host_key)
             .ok_or_else(|| anyhow!("找不到活动会话: {host_key}"))?;
-        for key in keys {
-            rec.pushed_blocks.retain(|old| old != key);
-            rec.pushed_blocks.push(key.clone());
+        if rec.seen_rules.as_ref() == Some(&seen) {
+            return Ok(());
         }
-        let excess = rec.pushed_blocks.len().saturating_sub(64);
-        rec.pushed_blocks.drain(..excess);
+        rec.seen_rules = Some(seen);
         self.save_active_state(&state)
     }
 
@@ -713,7 +720,7 @@ impl ProjectStore {
             last_user_timestamp: None,
             last_activity_at: Utc::now().to_rfc3339(),
             transcript_cursor: 0,
-            pushed_blocks: Vec::new(),
+            seen_rules: None,
             startup_delivered: false,
             worktree: (!parsed.worktree.is_empty()).then(|| parsed.worktree.clone()),
         };
@@ -1243,9 +1250,10 @@ pub fn render_index_markdown(project_name: &str, meta: &IndexMeta) -> String {
         out.push_str("（暂无沉淀的长期规则）\n\n");
     } else {
         for r in &meta.rules {
+            let scope = r.worktree.as_deref().map_or("全项目".to_string(), |w| format!("仅工作树 {w}"));
             out.push_str(&format!(
-                "- **{}** {} `[来源: {} | 更新: {}]`\n",
-                r.id, r.text, r.source_ref, r.updated_at
+                "- **{} v{}** [{} · {scope}] {} `[来源: {} | 更新: {}]`\n",
+                r.id, r.version, r.level.label(), r.text, r.source_ref, r.updated_at
             ));
         }
         out.push('\n');
@@ -2142,26 +2150,14 @@ mod tests {
     }
 
     #[test]
-    fn active_session_pushes_default_for_legacy_state_and_keep_recent_keys() {
+    fn legacy_active_state_with_pushed_blocks_still_loads() {
         let tmp = tempfile::tempdir().unwrap();
         let store = ProjectStore::new(tmp.path(), "demo", "Demo");
-        let rec = store
-            .get_or_create_session("pi", "legacy", Utc::now())
-            .unwrap();
+        let rec = store.get_or_create_session("pi", "legacy", Utc::now()).unwrap();
         let mut legacy = serde_json::to_value(rec).unwrap();
-        legacy.as_object_mut().unwrap().remove("pushed_blocks");
+        legacy["pushed_blocks"] = serde_json::json!(["prior#U3"]);
         let rec: ActiveSessionRecord = serde_json::from_value(legacy).unwrap();
-        assert!(rec.pushed_blocks.is_empty());
-        let keys: Vec<_> = (1..=65).map(|i| format!("prior#U{i}")).collect();
-        store.record_pushed_blocks("pi:legacy", &keys).unwrap();
-        store
-            .record_pushed_blocks("pi:legacy", &keys[1..2])
-            .unwrap();
-        let state = store.load_active_state().unwrap();
-        let pushed = &state.by_host_key["pi:legacy"].pushed_blocks;
-        assert_eq!(pushed.len(), 64);
-        assert_eq!(pushed[0], "prior#U3");
-        assert_eq!(pushed[63], "prior#U2");
+        assert_eq!(rec.seen_rules, None);
     }
 
     #[test]

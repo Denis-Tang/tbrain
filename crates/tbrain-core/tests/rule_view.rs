@@ -102,13 +102,15 @@ fn sessions_see_their_own_scope_and_only_what_changed() {
         r.base_version = Some(1);
         r.quote = Some("外部 API 的限制只在这个工作树里保留".into());
         r.scope = Some(RuleScope::Worktree);
+        r.title = Some("W1 专用：禁止外部 API".into());
     });
     let note = fx.hook("user_prompt", "m", &main, "继续。");
-    assert!(note.contains("R1 已不再适用于本工作树"), "{note}");
+    // The main worktree is told with the title it saw, not the one written for W1.
+    assert!(note.contains("R1 已不再适用于本工作树：禁止外部 API") && !note.contains("W1 专用"), "{note}");
 
     // The worktree that narrowed R1 is told about the new version on its next turn.
     let note = fx.hook("user_prompt", "w", &linked, "缓存那条不要了。");
-    assert!(note.contains("- 已修订 原 v1 → R1 v2 禁止外部 API（仅本工作树）"), "{note}");
+    assert!(note.contains("- 已修订 原 v1 → R1 v2 W1 专用：禁止外部 API（仅本工作树）"), "{note}");
 
     // S04: a retirement is announced once to sessions that had seen the rule.
     fx.flag("w", RuleOp::Retire, |r| {
@@ -119,6 +121,32 @@ fn sessions_see_their_own_scope_and_only_what_changed() {
     let note = fx.hook("user_prompt", "w", &linked, "继续。");
     assert!(note.contains("R2 已撤销，不再适用：本工作树关缓存"), "{note}");
     assert_eq!(fx.hook("user_prompt", "w", &linked, "好。"), "");
+}
+
+#[test]
+fn compaction_names_rules_that_went_away_and_a_moved_session_follows_its_worktree() {
+    let fx = fixture();
+    let (main, linked) = (fx.main.clone(), fx.linked.clone());
+    fx.hook("user_prompt", "a", &main, "以后禁止使用外部 API。");
+    fx.add("a", "禁止使用外部 API", "禁止外部 API", RuleLevel::Constraint, RuleScope::Project);
+    fx.hook("user_prompt", "w", &linked, "这个工作树里不许改数据库表结构。");
+    fx.add("w", "不许改数据库表结构", "本工作树禁改表结构", RuleLevel::Constraint, RuleScope::Worktree);
+    assert!(fx.hook("session_start", "m", &main, "").contains("R1 v1 禁止外部 API"));
+
+    // Session m moves into the linked worktree: its constraints now apply.
+    let note = fx.hook("user_prompt", "m", &linked, "去另一个工作树看看。");
+    assert!(note.contains("新增 R2 v1 本工作树禁改表结构"), "{note}");
+
+    // R1 is retired elsewhere; after m's context is compacted the full note says so.
+    fx.hook("user_prompt", "a", &main, "外部 API 的限制取消。");
+    fx.flag("a", RuleOp::Retire, |r| {
+        r.target = Some("R1".into());
+        r.base_version = Some(1);
+        r.quote = Some("外部 API 的限制取消".into());
+    });
+    let note = fx.hook("session_start", "m", &linked, "");
+    assert!(note.contains("R1 已撤销，不再适用：禁止外部 API"), "{note}");
+    assert!(note.contains("R2 v1 本工作树禁改表结构"), "{note}");
 }
 
 // S16

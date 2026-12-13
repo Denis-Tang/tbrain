@@ -154,12 +154,14 @@ fn handle_project_hook(
     let now = extract_event_timestamp(payload).unwrap_or_else(Utc::now);
     // Whichever write first creates the session records the worktree it runs in.
     let origin = crate::gitinfo::worktree_of(Path::new(cwd));
+    let here = origin.as_ref().map(|w| crate::gitinfo::display_path(&w.top));
 
     match event {
         "session_start" | "post_compact" => {
             // Also after compaction: the earlier constraints may have left the context.
             let rec = store.open_session(host, &host_session_id, now, origin.as_ref())?;
-            let context = deliver_startup(&store, project, &rec)?;
+            let worktree = here.or(rec.worktree.clone());
+            let context = deliver_startup(&store, project, &rec, worktree.as_deref())?;
             Ok((context, 0))
         }
         "user_prompt" | "pre_invocation" => {
@@ -174,12 +176,13 @@ fn handle_project_hook(
             };
             // Hosts without a SessionStart that reached the model get the full note once;
             // afterwards only rule changes are injected, and nothing when none happened.
+            let worktree = here.or(rec.worktree.clone());
             let context = match &rec.seen_rules {
-                None => deliver_startup(&store, project, rec)?,
+                None => deliver_startup(&store, project, rec, worktree.as_deref())?,
                 Some(seen) => {
                     let meta = store.load_index_meta()?;
-                    let worktree = rec.worktree.as_deref();
-                    let (changes, now_seen) = render_rule_changes(&store, project, &meta, seen, worktree);
+                    let (changes, now_seen) =
+                        render_rule_changes(&store, project, &meta, seen, worktree.as_deref(), false);
                     if !changes.is_empty() {
                         store.record_seen_rules(&host_key, now_seen)?;
                     }
@@ -234,18 +237,25 @@ pub fn build_startup_context(
     host: &str,
     host_session_id: &str,
 ) -> Result<String> {
+    let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
+    let worktree = store.load_active_state()?.by_host_key.remove(&host_key).and_then(|rec| rec.worktree);
+    startup_note(store, project, session_id, host, host_session_id, worktree.as_deref())
+}
+
+fn startup_note(
+    store: &ProjectStore,
+    project: &ProjectConfig,
+    session_id: &str,
+    host: &str,
+    host_session_id: &str,
+    worktree: Option<&str>,
+) -> Result<String> {
     let meta = store.load_index_meta()?;
     let pending = store.load_pending()?;
     let statuses = pending_statuses(&pending);
     let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
     let command = current_injected_command();
     let id = &project.id;
-
-    let worktree = store
-        .load_active_state()?
-        .by_host_key
-        .remove(&host_key)
-        .and_then(|rec| rec.worktree);
 
     let mut lines = Vec::new();
     lines.push(format!(
@@ -254,7 +264,7 @@ pub fn build_startup_context(
         store.index_path().display()
     ));
     lines.push(format!("当前会话 `{session_id}`。"));
-    lines.push(render_rules(store, project, &meta, worktree.as_deref()));
+    lines.push(render_rules(store, project, &meta, worktree));
     lines.push(format!(
         "用户提出、修改或取消长期要求，或纠正你违反了要求时，用 flag 记录（依据是用户原话）：\n\
          新增 `{command} flag --project \"{id}\" --host-key \"{host_key}\" --op add --level constraint|principle|decision --scope project|worktree --title \"<短标题>\" --quote \"<原话片段>\"`\n\
@@ -342,12 +352,25 @@ pub fn build_startup_context(
 const CONSTRAINT_BUDGET: usize = 3000;
 
 /// Builds the startup note for `rec` and remembers which rules it showed.
-fn deliver_startup(store: &ProjectStore, project: &ProjectConfig, rec: &ActiveSessionRecord) -> Result<String> {
-    let context = build_startup_context(store, project, &rec.session_id, &rec.host, &rec.host_session_id)?;
+fn deliver_startup(
+    store: &ProjectStore,
+    project: &ProjectConfig,
+    rec: &ActiveSessionRecord,
+    worktree: Option<&str>,
+) -> Result<String> {
+    let mut context = startup_note(store, project, &rec.session_id, &rec.host, &rec.host_session_id, worktree)?;
     let host_key = format!("{}:{}", rec.host.to_ascii_lowercase(), rec.host_session_id);
     store.mark_startup_delivered(&host_key)?;
     let meta = store.load_index_meta()?;
-    store.record_seen_rules(&host_key, seen_rules(&visible_rules(&meta, rec.worktree.as_deref())))?;
+    if let Some(seen) = &rec.seen_rules {
+        // A compaction summary may still quote a rule that has since gone; say so.
+        let (gone, _) = render_rule_changes(store, project, &meta, seen, worktree, true);
+        if !gone.is_empty() {
+            context.push_str("\n");
+            context.push_str(&gone);
+        }
+    }
+    store.record_seen_rules(&host_key, seen_rules(&visible_rules(&meta, worktree)))?;
     Ok(context)
 }
 
@@ -404,11 +427,11 @@ pub(crate) fn render_rules(store: &ProjectStore, project: &ProjectConfig, meta: 
     let mut used = 0;
     let mut overflow = Vec::new();
     for rule in constraints {
-        let entry = render_constraint(store, project, rule, "");
-        let len = entry.chars().count();
         // The most recent constraint is always shown in full; once one does not fit,
         // every older one is listed by title so the order stays "newest first".
-        if overflow.is_empty() && (used == 0 || used + len <= CONSTRAINT_BUDGET) {
+        let entry = overflow.is_empty().then(|| render_constraint(store, project, rule, ""));
+        let len = entry.as_ref().map_or(0, |e| e.chars().count());
+        if let Some(entry) = entry.filter(|_| used == 0 || used + len <= CONSTRAINT_BUDGET) {
             used += len;
             out.push('\n');
             out.push_str(&entry);
@@ -436,6 +459,7 @@ pub(crate) fn render_rule_changes(
     meta: &IndexMeta,
     seen: &[SeenRule],
     worktree: Option<&str>,
+    removals_only: bool,
 ) -> (String, Vec<SeenRule>) {
     let visible = visible_rules(meta, worktree);
     let now = seen_rules(&visible);
@@ -444,31 +468,41 @@ pub(crate) fn render_rule_changes(
         return (String::new(), now);
     }
     let mut lines = vec!["[Tbrain 项目规则更新] 本会话开始后规则有变化，以下列内容为准：".to_string()];
-    for rule in &visible {
+    let mut used = 0;
+    for rule in visible.iter().filter(|_| !removals_only) {
         let before = seen.iter().find(|s| s.id == rule.id);
         let head = match before {
             None => "新增 ".to_string(),
             Some(s) if s.version != rule.version || s.level != rule.level => format!("已修订 原 v{} → ", s.version),
             Some(_) => continue,
         };
-        if rule.level == RuleLevel::Constraint {
-            lines.push(render_constraint(store, project, rule, &head));
+        if rule.level == RuleLevel::Constraint && used <= CONSTRAINT_BUDGET {
+            let entry = render_constraint(store, project, rule, &head);
+            used += entry.chars().count();
+            lines.push(entry);
+        } else if rule.level == RuleLevel::Constraint {
+            let read = read_command(project, &rule.source_ref);
+            lines.push(format!("- {head}{} v{} {}（{}）原话 {read}", rule.id, rule.version, rule.text, scope_label(rule)));
         } else {
             lines.push(format!("- {head}{} v{} {}（{} · {}）", rule.id, rule.version, rule.text, rule.level.label(), scope_label(rule)));
         }
     }
     for gone in seen.iter().filter(|s| !now.iter().any(|r| r.id == s.id)) {
+        // The title this session saw, not one written for another worktree.
+        let seen_title = meta.retired_rules.iter()
+            .find(|r| r.id == gone.id && r.version == gone.version)
+            .map(|r| r.text.as_str());
         let line = match meta.rules.iter().find(|r| r.id == gone.id) {
-            Some(r) if r.level == RuleLevel::Decision => {
-                format!("- {} 已改为普通决定，不再作为约束或原则显示：{}", r.id, r.text)
-            }
-            Some(r) => format!("- {} 已不再适用于本工作树：{}", r.id, r.text),
-            None => {
-                let title = meta.retired_rules.iter().rev().find(|r| r.id == gone.id).map_or("", |r| r.text.as_str());
-                format!("- {} 已撤销，不再适用：{title}", gone.id)
-            }
+            Some(r) if r.level == RuleLevel::Decision => format!(
+                "- {} 已改为普通决定，不再作为约束或原则显示：{}", r.id, seen_title.unwrap_or(&r.text)
+            ),
+            Some(r) => format!("- {} 已不再适用于本工作树：{}", r.id, seen_title.unwrap_or(&r.text)),
+            None => format!("- {} 已撤销，不再适用：{}", gone.id, seen_title.unwrap_or("")),
         };
         lines.push(line);
+    }
+    if lines.len() == 1 {
+        return (String::new(), now);
     }
     (lines.join("\n"), now)
 }

@@ -148,10 +148,18 @@ fn handle_project_hook(
     let _guard = store.lock()?;
     store.ensure_initialized()?;
     let now = extract_event_timestamp(payload).unwrap_or_else(Utc::now);
+    let origin = crate::gitinfo::worktree_of(Path::new(cwd));
+    if matches!(event, "user_prompt" | "pre_invocation" | "stop" | "session_end") {
+        // Whichever event first sees the session records the worktree it runs in.
+        let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
+        if !store.load_active_state()?.by_host_key.contains_key(&host_key) {
+            store.open_session(host, &host_session_id, now, origin.as_ref())?;
+        }
+    }
 
     match event {
         "session_start" | "post_compact" => {
-            let rec = store.get_or_create_session(host, &host_session_id, now)?;
+            let rec = store.open_session(host, &host_session_id, now, origin.as_ref())?;
             let context =
                 build_startup_context(&store, project, &rec.session_id, host, &host_session_id)?;
             if !context.trim().is_empty() {

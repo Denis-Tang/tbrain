@@ -1,4 +1,5 @@
 use crate::config::atomic_write;
+use crate::gitinfo::{display_path, Worktree};
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use fs2::FileExt;
@@ -269,6 +270,9 @@ pub struct ActiveSessionRecord {
     /// so the first PreInvocation must not inject it a second time.
     #[serde(default)]
     pub startup_delivered: bool,
+    /// Top directory of the Git worktree the session started in, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -294,6 +298,11 @@ pub struct ParsedSession {
     pub host: String,
     pub host_session_id: String,
     pub started_at: String,
+    /// Git worktree and branch the session started in; empty when unknown.
+    #[serde(default)]
+    pub worktree: String,
+    #[serde(default)]
+    pub branch: String,
     pub title: String,
     pub change_lines: Vec<String>,
     pub blocks: Vec<MessageBlock>,
@@ -557,6 +566,17 @@ impl ProjectStore {
         host_session_id: &str,
         now: DateTime<Utc>,
     ) -> Result<ActiveSessionRecord> {
+        self.open_session(host, host_session_id, now, None)
+    }
+
+    /// Like `get_or_create_session`, recording the Git worktree when it creates the session.
+    pub fn open_session(
+        &self,
+        host: &str,
+        host_session_id: &str,
+        now: DateTime<Utc>,
+        origin: Option<&Worktree>,
+    ) -> Result<ActiveSessionRecord> {
         self.ensure_initialized()?;
         let mut state = self.load_active_state()?;
         let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
@@ -582,6 +602,8 @@ impl ProjectStore {
             host: host.to_string(),
             host_session_id: host_session_id.to_string(),
             started_at: now.to_rfc3339(),
+            worktree: origin.map(|w| display_path(&w.top)).unwrap_or_default(),
+            branch: origin.and_then(|w| w.head.clone()).unwrap_or_default(),
             title: format!("{} 会话 ({})", host, now.format("%m-%d %H:%M")),
             change_lines: Vec::new(),
             blocks: Vec::new(),
@@ -622,6 +644,7 @@ impl ProjectStore {
             transcript_cursor: 0,
             pushed_blocks: Vec::new(),
             startup_delivered: false,
+            worktree: (!parsed.worktree.is_empty()).then(|| parsed.worktree.clone()),
         };
         state.by_host_key.insert(host_key.clone(), rec.clone());
         state.latest_host_key = Some(host_key);
@@ -1192,6 +1215,14 @@ pub fn render_session_markdown(session: &ParsedSession) -> String {
         "- session_id: `{}`\n- host: `{}`\n- host_session_id: `{}`\n- started_at: `{}`\n\n",
         session.session_id, session.host, session.host_session_id, session.started_at
     ));
+    if !session.worktree.is_empty() {
+        out.insert_str(
+            out.len() - 1,
+            &format!("- worktree: `{}`
+- branch: `{}`
+", session.worktree, session.branch),
+        );
+    }
     out.push_str("## 变更区\n\n");
     if session.change_lines.is_empty() {
         out.push_str("（无）\n\n");
@@ -1228,6 +1259,8 @@ fn parse_session(raw: &str) -> ParsedSession {
     let mut host = String::new();
     let mut host_session_id = String::new();
     let mut started_at = String::new();
+    let mut worktree = String::new();
+    let mut branch = String::new();
     let mut change_lines = Vec::new();
     let (transcript, layout) = transcript_layout(raw);
     let mut changes = false;
@@ -1250,6 +1283,10 @@ fn parse_session(raw: &str) -> ParsedSession {
             host_session_id = val;
         } else if let Some(val) = extract_meta(line, "started_at") {
             started_at = val;
+        } else if let Some(val) = extract_meta(line, "worktree") {
+            worktree = val;
+        } else if let Some(val) = extract_meta(line, "branch") {
+            branch = val;
         }
     }
 
@@ -1258,6 +1295,8 @@ fn parse_session(raw: &str) -> ParsedSession {
         host,
         host_session_id,
         started_at,
+        worktree,
+        branch,
         title,
         change_lines,
         blocks: layout

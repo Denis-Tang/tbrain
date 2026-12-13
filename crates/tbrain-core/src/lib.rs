@@ -2,6 +2,7 @@ pub mod config;
 pub mod contract;
 pub mod dream;
 pub mod flag;
+pub mod gitinfo;
 pub mod hook;
 pub mod hosts;
 pub mod reindex;

@@ -268,7 +268,22 @@ impl TbrainConfig {
                 }
             }
         }
-        best.map(|(p, _)| p)
+        best.map(|(p, _)| p).or_else(|| self.project_sharing_repository(cwd))
+    }
+
+    /// A worktree of a registered repository belongs to that project wherever it lives.
+    /// Only a path registered as a worktree's top directory claims its repository, so
+    /// registering a subfolder never pulls in the rest of a larger repository.
+    fn project_sharing_repository(&self, cwd: &str) -> Option<&ProjectConfig> {
+        let common_dir = crate::gitinfo::worktree_of(Path::new(cwd.trim()))?.common_dir;
+        self.projects.iter().find(|proj| {
+            proj.paths.iter().any(|p| {
+                let path = Path::new(p.trim());
+                crate::gitinfo::worktree_of(path).is_some_and(|w| {
+                    w.common_dir == common_dir && path.canonicalize().is_ok_and(|p| p == w.top)
+                })
+            })
+        })
     }
 
     pub fn project_memory_dir(&self, project_id: &str) -> PathBuf {
@@ -335,5 +350,44 @@ mod tests {
         assert_eq!(found_root.name, "Root");
 
         assert!(cfg.resolve_project_for_cwd(r"D:\Work2\Foo").is_none());
+    }
+
+    fn fake_repo(root: &Path, name: &str) -> PathBuf {
+        let repo = root.join(name);
+        std::fs::create_dir_all(repo.join(".git").join("worktrees")).unwrap();
+        std::fs::write(repo.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        repo
+    }
+
+    fn fake_worktree(root: &Path, repo: &Path, name: &str) -> PathBuf {
+        let admin = repo.join(".git").join("worktrees").join(name);
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+        std::fs::write(admin.join("HEAD"), format!("ref: refs/heads/{name}\n")).unwrap();
+        let dir = root.join(name);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        dir
+    }
+
+    // MEMORY_RULES S14, S15
+    #[test]
+    fn linked_worktrees_of_a_registered_repository_resolve_to_its_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = fake_repo(&root, "app");
+        let sibling = fake_worktree(&root, &repo, "app-v2");
+        let other = fake_repo(&root, "other");
+        let other_wt = fake_worktree(&root, &other, "other-wt");
+        let mut cfg = TbrainConfig::default();
+        cfg.upsert_project("App".into(), vec![repo.display().to_string()]);
+        // A registered subfolder must not claim the rest of its repository.
+        cfg.upsert_project("Docs".into(), vec![other.join("docs").display().to_string()]);
+        std::fs::create_dir_all(other.join("docs")).unwrap();
+
+        let found = cfg.resolve_project_for_cwd(&sibling.join("src").display().to_string());
+        assert_eq!(found.map(|p| p.name.as_str()), Some("App"));
+        assert!(cfg.resolve_project_for_cwd(&other_wt.display().to_string()).is_none());
+        assert!(cfg.resolve_project_for_cwd(&root.join("app-v3").display().to_string()).is_none());
     }
 }

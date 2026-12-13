@@ -1,6 +1,6 @@
 use crate::flag::{pending_quote, pending_statuses, FlagStatus};
 use crate::storage::{
-    is_safe_relative_path, parse_session_markdown, parse_source_ref_blocks, transcript_layout, LongTermRule, MessageBlock,
+    is_safe_relative_path, parse_session_markdown, IndexMeta, parse_source_ref_blocks, transcript_layout, LongTermRule, MessageBlock,
     PendingChange, ProjectStore, RetiredRule, SessionFact, SessionIndexEntry, TopicsRegistry,
 };
 use anyhow::{anyhow, bail, Result};
@@ -1486,6 +1486,35 @@ struct HitFlag<'a> {
 
 type HitFlags<'a> = HashMap<&'a str, Vec<HitFlag<'a>>>;
 
+/// Labels for user blocks that were the evidence of a revised or retired rule version, as
+/// (session id, block id, status, prefix), so old words are not taken as today's rule.
+/// Current rules need no label: they are shown at the top of every session.
+fn rule_version_labels(meta: &IndexMeta) -> Vec<(String, String, FlagStatus, String)> {
+    let session_of: HashMap<String, &str> = meta
+        .sessions
+        .iter()
+        .map(|s| (s.raw_rel_path.replace('\\', "/"), s.session_id.as_str()))
+        .collect();
+    let mut labels = Vec::new();
+    let mut push = |source: &str, status: FlagStatus, prefix: String| {
+        let Some((path, blocks)) = parse_source_ref_blocks(source) else { return };
+        if let (Some(session), Some(block)) = (session_of.get(&path), blocks.last()) {
+            labels.push((session.to_string(), block.clone(), status, prefix));
+        }
+    };
+    for old in &meta.retired_rules {
+        let current = meta.rules.iter().find(|rule| rule.id == old.id);
+        if current.is_some_and(|rule| rule.source_ref == old.source_ref) {
+            continue; // The same words still back the current version.
+        }
+        let state = current.map_or("已撤销".to_string(), |rule| format!("已被 v{} 取代", rule.version));
+        let day = old.retired_at.get(..10).unwrap_or(&old.retired_at);
+        let prefix = format!("[SUPERSEDED 规则 {} v{} {state}（{day}）· 不是现行要求] ", old.id, old.version);
+        push(&old.source_ref, FlagStatus::Superseded, prefix);
+    }
+    labels
+}
+
 fn label_hit(hit: &mut SearchHit, flags: &HitFlags<'_>) -> Vec<usize> {
     let Some(labels) = flags.get(hit.session_id.as_str()) else {
         return vec![0; hit.windows.len()];
@@ -1957,6 +1986,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
     };
     let range = date_range(request.since.as_deref(), request.until.as_deref())?;
     let meta = store.load_index_meta()?;
+    let rule_labels = rule_version_labels(&meta);
     let mut ratified_sources = HashMap::<String, HashSet<(String, String)>>::new();
     if request.role == "all" {
         let sources = meta.rules.iter().map(|rule| &rule.source_ref)
@@ -2327,6 +2357,13 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
     let pending = store.load_pending()?;
     let statuses = pending_statuses(&pending);
     let mut flags = HitFlags::new();
+    for (session, block, status, prefix) in &rule_labels {
+        flags.entry(session.as_str()).or_default().push(HitFlag {
+            block,
+            status: *status,
+            prefix: prefix.clone(),
+        });
+    }
     for (change, status) in pending.iter().zip(&statuses).filter(|(_, status)| status.in_chain) {
         let prefix = match (status.superseded_by, status.superseded_at) {
             (Some(id), Some(at)) => format!(

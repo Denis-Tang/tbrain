@@ -336,3 +336,20 @@ fn losing_only_index_md_keeps_rules_and_never_reuses_an_id() {
     assert!(fx.rule("R1").is_some());
     assert!(fx.store.index_path().exists());
 }
+
+#[test]
+fn search_marks_the_words_behind_an_old_rule_version_as_not_current() {
+    use tbrain_core::search::{search_memory, SearchRequest};
+    let fx = fixture();
+    fx.say("a", "缓存 TTL 定为 300s。");
+    fx.add("a", "缓存 TTL 定为 300s", "缓存 TTL 300s", RuleLevel::Decision);
+    fx.say("b", "缓存 TTL 改成 600s。");
+    fx.supersede("b", "R1", 1, "缓存 TTL 改成 600s", "缓存 TTL 600s").unwrap();
+    let result = search_memory(&fx.store, &SearchRequest { query: "TTL".into(), ..Default::default() }).unwrap();
+    let excerpt = |session: &str| {
+        let id = fx.store.load_active_state().unwrap().by_host_key[&format!("codex:{session}")].session_id.clone();
+        result.hits.iter().find(|h| h.session_id == id).unwrap().windows[0].excerpt.clone()
+    };
+    assert!(excerpt("a").starts_with("[SUPERSEDED 规则 R1 v1 已被 v2 取代"), "{}", excerpt("a"));
+    assert!(!excerpt("b").contains("SUPERSEDED"), "{}", excerpt("b"));
+}

@@ -16,11 +16,11 @@ use tbrain_core::hosts::{
     connect_host, disconnect_host, status_all, HostActionResult, HostStatus, ALL_HOSTS,
 };
 use tbrain_core::rules::{
-    effective_rules, resolve_governance, resolve_memory_rules, review_candidate_rule, EffectiveRule,
-    HardeningSuggestion, MemoryRules, PendingRule,
+    effective_rules, resolve_governance, resolve_memory_rules, EffectiveRule, HardeningSuggestion,
+    MemoryRules,
 };
 use tbrain_core::scheduler::{query_windows_schedule, sync_windows_schedule, ScheduleStatus};
-use tbrain_core::storage::{CandidateRule, ProjectStore, SessionIndexEntry};
+use tbrain_core::storage::{ProjectStore, SessionIndexEntry};
 use tbrain_core::verify::{
     approve_ratchet, resolve_project_and_repo, run_verify, RatchetState,
     VerificationArtifact,
@@ -59,8 +59,6 @@ struct ProjectMemoryView {
     memory_dir: String,
     index_path: String,
     rules: Vec<EffectiveRule>,
-    pending: Vec<PendingRule>,
-    candidate_rules: Vec<CandidateRule>,
     sessions: Vec<SessionIndexEntry>,
     contract_present: bool,
     git: GitSnapshot,
@@ -263,8 +261,6 @@ fn build_project_view(cfg: &TbrainConfig, memory: MemoryRules) -> ProjectMemoryV
         memory_dir: store.root.display().to_string(),
         index_path: store.index_path().display().to_string(),
         rules: effective_rules(&memory.rules, gov.contract.as_ref()),
-        pending: memory.pending,
-        candidate_rules: memory.candidate_rules,
         sessions: memory.sessions,
         contract_present: gov.contract.is_some(),
         git: gov.git,
@@ -288,21 +284,6 @@ async fn approve_project_ratchet(project_id: String) -> Result<RatchetState, Str
     tauri::async_runtime::spawn_blocking(move || {
         let cfg = load_config().map_err(|e| e.to_string())?;
         approve_ratchet(&cfg, &project_id, None).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn review_candidate(
-    project_id: String,
-    candidate_id: String,
-    approve: bool,
-) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let cfg = load_config().map_err(|e| e.to_string())?;
-        review_candidate_rule(&cfg, &project_id, None, &candidate_id, approve)
-            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -554,7 +535,6 @@ fn main() {
             get_project_memory,
             run_project_verify,
             approve_project_ratchet,
-            review_candidate,
             save_settings,
             add_project,
             remove_project,
@@ -575,31 +555,25 @@ mod tests {
     use std::time::Instant;
 
     #[test]
-    fn project_view_keeps_candidates_and_sources_without_repo() {
+    fn project_view_lists_rules_read_only_without_repo() {
         let mut cfg = TbrainConfig {
             memory_root: std::env::temp_dir(),
             ..Default::default()
         };
         let project = cfg.upsert_project("Demo".into(), vec![]);
         let memory: MemoryRules = serde_json::from_value(serde_json::json!({
-            "project": project, "rules": [], "sessions": [],
-            "candidate_rules": [{
-                "id":"R1","text":"候选","source_ref":"sessions/a.md#U1",
-                "reason":"待审批","created_at":"2026-01-01"
-            }],
-            "pending": [{
-                "id":"chg_a","kind":"new_rule","session_id":"a","session_rel_path":"sessions/a.md",
-                "round":1,"block_id":"U1","user_timestamp":"2026-01-01","created_at":"2026-01-01",
-                "status":"current"
+            "project": project, "sessions": [],
+            "rules": [{
+                "id":"R1","text":"禁止外部 API","source_ref":"sessions/a.md#U1",
+                "updated_at":"2026-01-01","version":2,"level":"constraint"
             }]
         })).unwrap();
         let view = serde_json::to_value(build_project_view(&cfg, memory)).unwrap();
         assert_eq!(view["memory_dir"], cfg.memory_root.join("demo").to_string_lossy().as_ref());
         assert_eq!(view["contract_present"], false);
         assert!(view["latest_verify"].is_null());
-        assert_eq!(view["candidate_rules"][0]["id"], "R1");
-        assert_eq!(view["pending"][0]["session_rel_path"], "sessions/a.md");
-        assert_eq!(view["pending"][0]["status"], "current");
+        assert_eq!(view["rules"][0]["text"], "v2 · 硬约束 · 全项目 · 禁止外部 API");
+        assert!(view.get("candidate_rules").is_none() && view.get("pending").is_none());
     }
 
     #[test]

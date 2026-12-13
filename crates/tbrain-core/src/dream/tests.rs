@@ -156,13 +156,13 @@ fn reindex_does_not_revive_revoked_approval() {
     let (cfg, store) = fixture(tmp.path());
     let entry = append_session(&store, "a", "2025-07-07");
     let mut meta = store.load_index_meta().unwrap();
-    meta.candidate_rules.push(CandidateRule {
+    let rule = LongTermRule {
         id: "R1".into(), source_ref: format!("{}#U1", entry.raw_rel_path),
-        text: "Old rule".into(), quote: None, reason: "review".into(),
-        basis: "user_stated".into(), created_at: "2025-07-07".into(), supersedes_rule_id: None,
-    });
+        text: "Old rule".into(), ..Default::default()
+    };
+    RuleAction::Add { rule: rule.clone() }.record(&store).unwrap();
+    meta.rules.push(rule);
     store.write_index_and_meta(&meta).unwrap();
-    crate::rules::review_candidate_rule(&cfg, &store.project_id, None, "R1", true).unwrap();
     let change = record_flag(&cfg, FlagRequest {
         project_id: store.project_id.clone(), kind: ChangeKind::Revoke, host_key: "codex:a".into(),
         round_override: None, target_rule: Some("R1".into()), supersedes: None, note: None,
@@ -176,7 +176,7 @@ fn reindex_does_not_revive_revoked_approval() {
     fs::remove_file(store.pending_path()).unwrap();
     fs::remove_file(store.index_meta_path()).unwrap();
     let report = reindex(&store, Mode::Write).unwrap();
-    assert_eq!(report.decisions, ["approve R1", "revoke R1"]);
+    assert_eq!(report.decisions, ["add R1", "revoke R1"]);
     assert!(store.load_pending().unwrap().is_empty());
     let restored = store.load_index_meta().unwrap();
     assert!(restored.rules.is_empty());
@@ -734,23 +734,13 @@ fn unified_pipeline_preserves_long_ratified_proposal_tiers_rules_and_skips_escal
     assert!(cand_ids.contains(&"R-PASTED"), "pasted-content rule must go to candidate_rules");
     assert!(cand_ids.contains(&"R-STATED"), "implicit overwrite without pending must go to candidate_rules");
 
-    // Verify startup context surfaces candidates and approve/reject transitions work.
+    // Candidates are no longer shown to agents or approved by users.
     let startup = crate::hook::build_startup_context(&store, &cfg.projects[0], &entry.session_id, "codex", "ratify-1").unwrap();
-    assert!(startup.contains("待审批规则") && startup.contains("--approve R-RATIFIED"));
-
-    let pid = cfg.projects[0].id.clone();
-    crate::rules::review_candidate_rule(&cfg, &pid, None, "R-RATIFIED", true).unwrap();
-    crate::rules::review_candidate_rule(&cfg, &pid, None, "R-PASTED", false).unwrap();
-    let after = store.load_index_meta().unwrap();
-    assert!(after.rules.iter().any(|r| r.id == "R-RATIFIED" && r.basis == "user_ratified"));
-    assert!(!after.candidate_rules.iter().any(|r| r.id == "R-PASTED"));
+    assert!(!startup.contains("待审批规则") && !startup.contains("--approve"));
     let session = read_and_parse_session(&store.root.join(&entry.raw_rel_path)).unwrap();
     let actions: Vec<_> = session.change_lines.iter()
         .filter_map(|line| line.strip_prefix("- [DECISION] "))
         .map(|json| serde_json::from_str::<crate::rules::Decision>(json).unwrap().action)
         .collect();
-    assert!(matches!(
-        &actions[..],
-        [RuleAction::Add { .. }, RuleAction::Approve { .. }, RuleAction::Reject { .. }]
-    ));
+    assert!(matches!(&actions[..], [RuleAction::Add { .. }]));
 }

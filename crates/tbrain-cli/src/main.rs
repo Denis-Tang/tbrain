@@ -14,7 +14,7 @@ use tbrain_core::dream::{
 use tbrain_core::hook::handle_hook;
 use tbrain_core::hosts::{connect_host, disconnect_host, status_all, ALL_HOSTS};
 use tbrain_core::role::role_and_caller;
-use tbrain_core::rules::{render_rules_text, resolve_effective_rules, review_candidate_rule};
+use tbrain_core::rules::{render_rules_text, resolve_effective_rules};
 use tbrain_core::ruleops::{apply_rule_request, RuleOp, RuleRequest, RuleScope};
 use tbrain_core::scheduler::{query_windows_schedule, sync_windows_schedule};
 use tbrain_core::search::{
@@ -172,7 +172,7 @@ enum Commands {
         #[arg(long)]
         run_on_boot: Option<bool>,
     },
-    /// 查看某项目的长期规则与待合并变更
+    /// 查看某项目的长期规则、退役规则与会话目录
     Inspect {
         project: String,
         #[arg(long)]
@@ -191,7 +191,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// 搜索会话、事实、长期规则和待合并变更
+    /// 搜索会话原话、事实与长期规则（命中的原话会标出对应规则是否现行）
     Search {
         #[arg(long)]
         project: String,
@@ -268,10 +268,6 @@ enum Commands {
         cwd: Option<String>,
         #[arg(long)]
         json: bool,
-        #[arg(long, value_name = "ID", conflicts_with = "reject")]
-        approve: Option<String>,
-        #[arg(long, value_name = "ID")]
-        reject: Option<String>,
     },
     /// 运行确定性门禁、结构防长歪扫描与单向棘轮验货，生成验货证据单
     Verify {
@@ -674,7 +670,6 @@ fn run() -> Result<()> {
             let store = ProjectStore::new(&cfg.memory_root, &proj.id, &proj.name);
             store.ensure_initialized()?;
             let meta = store.load_index_meta()?;
-            let pending = store.load_pending()?;
             if json {
                 println!(
                     "{}",
@@ -683,7 +678,6 @@ fn run() -> Result<()> {
                         "index_path": store.index_path(),
                         "rules": meta.rules,
                         "retired_rules": meta.retired_rules,
-                        "pending": pending,
                         "sessions": meta.sessions
                     }))?
                 );
@@ -933,17 +927,8 @@ fn run() -> Result<()> {
             }
             Ok(())
         })?,
-        Commands::Rules {
-            project,
-            cwd,
-            json,
-            approve,
-            reject,
-        } => with_usage("rules", &project, |cfg, usage, output| {
+        Commands::Rules { project, cwd, json } => with_usage("rules", &project, |cfg, usage, output| {
             let cwd_path = cwd.as_deref().map(std::path::Path::new);
-            if let Some(id) = approve.as_deref().or(reject.as_deref()) {
-                review_candidate_rule(cfg, &project, cwd_path, id, approve.is_some())?;
-            }
             let report = resolve_effective_rules(cfg, &project, cwd_path)?;
             usage.set_counts(report.effective_rules.len(), report.effective_rules.len());
             if json {

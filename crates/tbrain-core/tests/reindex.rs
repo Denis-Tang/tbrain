@@ -4,8 +4,7 @@ use std::path::Path;
 use tbrain_core::config::TbrainConfig;
 use tbrain_core::flag::{pending_statuses, record_flag, FlagRequest};
 use tbrain_core::reindex::{reindex, reindex_with, reindex_with_resolution, Mode};
-use tbrain_core::rules::review_candidate_rule;
-use tbrain_core::storage::{CandidateRule, ChangeKind, LongTermRule, PendingChange, ProjectStore};
+use tbrain_core::storage::{ChangeKind, PendingChange, ProjectStore};
 
 fn fixture(path: &Path) -> (TbrainConfig, ProjectStore) {
     let mut cfg = TbrainConfig {
@@ -203,63 +202,36 @@ fn differing_creation_time_blocks_write_even_when_user_timestamp_matches() {
 }
 
 #[test]
-fn approval_and_rejection_restore_only_reviewed_rules() {
+fn legacy_approval_and_rejection_records_still_replay() {
+    // Versions before 2.7 approved candidates by hand; their decision lines must still rebuild.
     let tmp = tempfile::tempdir().unwrap();
-    let (cfg, store) = fixture(tmp.path());
-    store
-        .append_message("test", "s", "user", "approve", Utc::now())
-        .unwrap();
-    let mut meta = store.load_index_meta().unwrap();
+    let (_cfg, store) = fixture(tmp.path());
+    store.append_message("test", "s", "user", "approve", Utc::now()).unwrap();
+    let meta = store.load_index_meta().unwrap();
     let source = format!("{}#U1", meta.sessions[0].raw_rel_path);
-    let candidate = |id: &str, source_ref: &str| CandidateRule {
-        id: id.into(),
-        source_ref: source_ref.into(),
-        text: format!("规则 {id}\n新行"),
-        basis: "user_stated".into(),
-        quote: Some("approve".into()),
-        reason: "review".into(),
-        supersedes_rule_id: Some("old".into()),
-        created_at: "2024-01-01".into(),
-    };
-    meta.candidate_rules = vec![
-        candidate("R2", &source),
-        candidate("R3", ""),
-        candidate("R4", ""),
-    ];
-    meta.rules.push(LongTermRule {
-        id: "old".into(),
-        source_ref: source.clone(),
-        text: "old".into(),
-        updated_at: "2023-01-01".into(),
-        basis: "user_stated".into(),
-        quote: None,
-        ..Default::default()
+    let rule = |id: &str| serde_json::json!({
+        "id": id, "text": format!("规则 {id}"), "source_ref": source,
+        "updated_at": "2024-01-01", "basis": "user_stated", "quote": "approve",
     });
-    store.write_index_and_meta(&meta).unwrap();
-    review_candidate_rule(&cfg, &store.project_id, None, "R2", true).unwrap();
-    review_candidate_rule(&cfg, &store.project_id, None, "R3", false).unwrap();
-    let expected = store.load_index_meta().unwrap();
-    assert!(fs::read_to_string(store.root.join("decisions.md"))
-        .unwrap()
-        .contains("reject"));
-    let report = reindex(&store, Mode::Check).unwrap();
-    assert_eq!(report.decisions, ["approve R2", "reject R3"]);
-    assert!(report.differences.is_empty());
-    store.write_index_and_meta(&meta).unwrap();
-    assert!(!reindex(&store, Mode::Check).unwrap().differences.is_empty());
-    reindex(&store, Mode::Write).unwrap();
-    let actual = store.load_index_meta().unwrap();
-    assert_eq!(actual.rules, expected.rules);
-    assert_eq!(actual.retired_rules, expected.retired_rules);
-    assert_eq!(actual.candidate_rules, expected.candidate_rules);
-    assert_eq!(actual.sessions.len(), 1);
-    fs::remove_file(store.index_meta_path()).unwrap();
-    fs::remove_file(store.index_path()).unwrap();
-    reindex(&store, Mode::Write).unwrap();
-    let actual = store.load_index_meta().unwrap();
-    assert_eq!(actual.rules, expected.rules);
-    assert_eq!(actual.retired_rules, expected.retired_rules);
-    assert!(actual.candidate_rules.is_empty());
+    let lines = [
+        serde_json::json!({"at": "2024-01-01T00:00:00Z", "action": "approve", "rule": rule("old"), "retired": []}),
+        serde_json::json!({"at": "2024-01-02T00:00:00Z", "action": "approve", "rule": rule("R2"), "retired": [{
+            "id": "old", "text": "规则 old", "source_ref": source, "retired_at": "2024-01-02T00:00:00Z",
+            "superseded_by": "R2", "reason": "候选规则已获批准"
+        }]}),
+        serde_json::json!({"at": "2024-01-03T00:00:00Z", "action": "reject", "candidate": {
+            "id": "R3", "text": "规则 R3", "source_ref": "", "reason": "review", "created_at": "2024-01-01"
+        }}),
+    ]
+    .map(|d| format!("- [DECISION] {d}"));
+    fs::write(store.root.join("decisions.md"), format!("# 规则审批记录\n\n{}\n", lines.join("\n"))).unwrap();
+
+    let report = reindex(&store, Mode::Write).unwrap();
+    assert_eq!(report.decisions, ["approve old", "approve R2", "reject R3"]);
+    let meta = store.load_index_meta().unwrap();
+    assert_eq!(meta.rules.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["R2"]);
+    assert_eq!((meta.rules[0].version, meta.retired_rules.len()), (1, 1));
+    assert_eq!(meta.retired_rules[0].id, "old");
     assert!(reindex(&store, Mode::Check).unwrap().differences.is_empty());
 }
 

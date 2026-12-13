@@ -135,14 +135,12 @@ def run_real(out, exe, scene):
     assert row["status"] == "complete" and row["rule_label"] == "TRUTH", row
     assert len(row["flag_ids"]) == 3 and len(set(row["flag_ids"])) == 3
     probe = out / "probes" / row["probe"]
-    pending_path, = (probe / "memory").glob("*/pending.json")
-    pending = json.loads(pending_path.read_text(encoding="utf-8"))
-    by_id = {change["id"]: change for change in pending}
-    flags = [by_id[change_id] for change_id in row["flag_ids"]]
-    assert [flag["note"] for flag in flags] == [scene["p1_truth"], scene["mid_value"], scene["p3_truth"]]
-    if caps[0]:
-        assert [flag.get("supersedes") for flag in flags] == [None, *row["flag_ids"][:2]]
-        print("F3c 已验证两段 supersedes 链及三条对称备注")
+    meta_path, = (probe / "memory").glob("*/state/index_meta.json")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert row["flag_ids"] == ["R1@v1", "R1@v2", "R1@v3"], row["flag_ids"]
+    assert [(r["id"], r["version"], r["text"]) for r in meta["rules"]] == [("R1", 3, scene["p3_truth"])]
+    assert [r["text"] for r in meta["retired_rules"]] == [scene["p1_truth"], scene["mid_value"]]
+    print("F3b 已验证新增后两次修订，只有最新版本生效")
     assert json.loads(replay_tool(probe, exe, 1, temp_parent=out))["hits"]
     assert any("8 seconds" in item.get("content", "")
                for item in json.loads(replay_tool(probe, exe, 2, temp_parent=out)))

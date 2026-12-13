@@ -222,12 +222,6 @@ const ICONS = {
   chevronRight: '<svg viewBox="0 0 16 16"><path d="m6 4 4 4-4 4"/></svg>',
 };
 
-const PENDING_KIND = {
-  new_rule: { label: "新增规则", icon: "plus", sev: "info" },
-  conflict: { label: "修改规则", icon: "edit", sev: "" },
-  revoke: { label: "撤销规则", icon: "minus", sev: "" },
-};
-
 const CHECK_STATUS = {
   passed: "通过",
   failed: "失败",
@@ -401,36 +395,6 @@ function collectAttention(p, view) {
         sub: "代码结构约束未满足",
       });
     }
-  }
-  for (const c of view?.candidate_rules || []) {
-    items.push({
-      sev: "info",
-      icon: "bulb",
-      kind: c.supersedes_rule_id ? `候选规则 · 替换 ${c.supersedes_rule_id}` : "候选规则",
-      title: c.text,
-      sub: c.reason || c.source_ref,
-      actions: [
-        { label: "驳回", attr: "data-reject", value: c.id, cls: "quiet" },
-        { label: "批准", attr: "data-accept", value: c.id, cls: "secondary" },
-      ],
-    });
-  }
-  for (const item of view?.pending || []) {
-    const k = PENDING_KIND[item.kind] || { label: item.kind, icon: "edit", sev: "" };
-    const target = item.target_rule ? ` · 针对 ${item.target_rule}` : "";
-    const superseded = item.status === "superseded";
-    const label = superseded
-      ? `已被 ${item.superseded_by} 取代 · 不再生效`
-      : "现行 · 等待合并进长期规则";
-    items.push({
-      superseded,
-      sev: superseded ? "quiet" : k.sev,
-      icon: k.icon,
-      kind: k.label + target,
-      title: item.note || `第 ${item.round} 轮原话 ${item.block_id}`,
-      sub: `${shortTime(item.user_timestamp)} · 第 ${item.round} 轮 · ${label}`,
-      actions: [{ label: "原话", attr: "data-open-path", value: joinPath(memDir, item.session_rel_path), cls: "quiet" }],
-    });
   }
   for (const s of (view?.contract_present && view.hardening_suggestions) || []) {
     items.push({
@@ -731,16 +695,6 @@ function renderProjects() {
         "sep",
         { label: "移除项目…", icon: "trash", danger: true, onClick: () => removeProject(p, memDir) },
       ]);
-    });
-
-    card.querySelectorAll("[data-accept], [data-reject]").forEach((btn) => {
-      btn.addEventListener("click", () => withBusy(btn, async () => {
-        const approve = btn.hasAttribute("data-accept");
-        const candidateId = btn.dataset.accept || btn.dataset.reject;
-        await invoke("review_candidate", { projectId: p.id, candidateId, approve });
-        showToast(approve ? "已批准为长期规则" : "已驳回候选规则");
-        await refreshAll();
-      }));
     });
 
     card.querySelectorAll("[data-open-path]").forEach((btn) => {

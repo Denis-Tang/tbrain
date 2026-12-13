@@ -115,9 +115,7 @@ fn search_labels_explicit_ttl_chain_and_fetches_unmatched_tail() {
     assert_eq!(unrelated_result.matched_pending[0].status, FlagStatus::Current);
 
     let startup = build_startup_context(&store, &cfg.projects[0], &current.session_id, "pi", "current").unwrap();
-    assert!(startup.find(&format!("{}（现行）", current.id)).unwrap()
-        < startup.find(&format!("{}（已被 {} 取代，勿用）", second.id, current.id)).unwrap());
-    assert!(startup.contains("原话: 缓存 TTL 为 300s"));
+    assert!(!startup.contains("未合并变更") && !startup.contains("缓存 TTL"));
     assert!(startup.contains("--op supersede|retire --target R<n> --base-version"));
 
     store.append_message(

@@ -1,9 +1,8 @@
 use crate::config::{normalize_path_key, ProjectConfig, TbrainConfig};
-use crate::flag::{pending_quote, pending_statuses, FlagStatus};
 use crate::role::{detect_role, role_and_caller, AgentRole};
 use crate::ruleops::{evidence_excerpt, EXCERPT_CHARS};
 use crate::storage::{
-    collapse_whitespace, parse_flexible_timestamp, parse_source_ref_blocks, ActiveSessionRecord,
+    parse_flexible_timestamp, parse_source_ref_blocks, ActiveSessionRecord,
     IndexMeta, LongTermRule, ProjectStore, RuleLevel, SeenRule,
 };
 use crate::usage::Usage;
@@ -251,8 +250,6 @@ fn startup_note(
     worktree: Option<&str>,
 ) -> Result<String> {
     let meta = store.load_index_meta()?;
-    let pending = store.load_pending()?;
-    let statuses = pending_statuses(&pending);
     let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
     let command = current_injected_command();
     let id = &project.id;
@@ -272,69 +269,12 @@ fn startup_note(
          用户的指令与上面的硬约束冲突时，先向用户确认是否修改或撤销该约束。"
     ));
 
-    if !meta.candidate_rules.is_empty() {
-        lines.push(format!(
-            "【待审批规则（{} 条）】`{command} rules --project \"{id}\"` 加以下选项",
-            meta.candidate_rules.len()
-        ));
-        for rule in meta.candidate_rules.iter().take(5) {
-            let text: String = collapse_whitespace(&rule.text).chars().take(100).collect();
-            lines.push(format!(
-                "- {text} ({}) `--approve {}` / `--reject {}`",
-                rule.reason, rule.id, rule.id
-            ));
-        }
-    }
-
-    let mut read_example = None;
-    if !pending.is_empty() {
-        lines.push(format!(
-            "【未合并变更（{} 条）】优先于旧规则，同一事项以“现行”为准，按出处核对原话。",
-            pending.len()
-        ));
-        let items = pending.iter().zip(&statuses);
-        for (p, status) in items.clone().filter(|(_, s)| s.status == FlagStatus::Current)
-            .chain(items.filter(|(_, s)| s.status == FlagStatus::Superseded)).take(10)
-        {
-            let state = match status.superseded_by {
-                Some(id) => format!("（已被 {id} 取代，勿用）"),
-                None if status.in_chain => "（现行）".into(),
-                None => "（待合并）".into(),
-            };
-            let mut item = format!(
-                "- {}{state} [{} | {}] {} 第 {} 轮 ({})",
-                p.id,
-                p.kind.label(),
-                p.user_timestamp,
-                p.session_id,
-                p.round,
-                p.block_id
-            );
-            if let Some(t) = &p.target_rule {
-                item.push_str(&format!(" | 涉及规则: {}", t));
-            }
-            if let Some(n) = &p.note {
-                item.push_str(&format!(" | 摘要: {}", n));
-            }
-            let quote = if let Some(text) = p.user_text(store) {
-                if status.status == FlagStatus::Current && read_example.is_none() {
-                    read_example = Some(format!("\"{}\" --around-block {}", p.session_id, p.block_id));
-                }
-                pending_quote(&text, 120)
-            } else {
-                "（无法读取）".into()
-            };
-            item.push_str(&format!(" | 原话: {quote}"));
-            lines.push(item);
-        }
-    }
-
     let total_facts: usize = meta.sessions.iter().map(|s| s.key_facts.len()).sum();
     if total_facts > 0 {
         lines.push(format!("可搜 {total_facts} 条历史事实摘要，细节以原话为准。"));
     }
     // A new session may not have a U1 block yet.
-    let target = read_example.unwrap_or_else(|| format!("\"{session_id}\""));
+    let target = format!("\"{session_id}\"");
     lines.push(format!(
         "搜索示例：`{command} search --project \"{id}\" --query \"部署\" --json`\n\
          多跳问题拆成多个关键词分别搜索。若 `unexpanded_sessions` 或 `coverage_summary` 显示还有未展开会话，加 `--page 2` 翻页，或对具体会话用 `read --around-block`。\n\

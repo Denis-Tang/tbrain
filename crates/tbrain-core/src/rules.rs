@@ -2,40 +2,23 @@ use crate::config::{atomic_write, ProjectConfig, TbrainConfig};
 use crate::contract::{
     inspect_git_state, load_contract, path_matches_any, FeatureSpec, GitSnapshot, RepoContract,
 };
-use crate::flag::{pending_statuses, FlagStatus};
 use crate::storage::{
-    parse_source_ref_blocks, CandidateRule, IndexMeta, LongTermRule, PendingChange, ProjectStore,
-    RetiredRule, SessionIndexEntry,
+    parse_source_ref_blocks, CandidateRule, IndexMeta, LongTermRule, ProjectStore, RetiredRule,
+    SessionIndexEntry,
 };
 use crate::verify::{
     load_latest_verify, load_ratchet, resolve_project_and_repo, RatchetState, VerificationArtifact,
 };
 use anyhow::{anyhow, Result};
-use chrono::{Local, Utc};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PendingRule {
-    #[serde(flatten)]
-    pub change: PendingChange,
-    #[serde(default)]
-    pub status: FlagStatus,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub superseded_by: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub superseded_at: Option<String>,
-    #[serde(skip)]
-    in_chain: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryRules {
     pub project: ProjectConfig,
     pub rules: Vec<LongTermRule>,
-    pub pending: Vec<PendingRule>,
-    pub candidate_rules: Vec<CandidateRule>,
     pub sessions: Vec<SessionIndexEntry>,
 }
 
@@ -87,10 +70,7 @@ pub struct EffectiveRulesReport {
     pub git: GitSnapshot,
     pub contract_present: bool,
     pub ratchet: RatchetState,
-    pub pending_overrides: Vec<PendingRule>,
     pub effective_rules: Vec<EffectiveRule>,
-    #[serde(default)]
-    pub candidate_rules: Vec<CandidateRule>,
     pub features: Vec<FeatureSpec>,
     pub impacted_features: Vec<ImpactedFeatureView>,
     pub hardening_suggestions: Vec<HardeningSuggestion>,
@@ -134,25 +114,7 @@ pub fn resolve_memory_rules(cfg: &TbrainConfig, project_id: &str) -> Result<Memo
     let store = ProjectStore::new(&cfg.memory_root, &project.id, &project.name);
     store.ensure_initialized()?;
     let meta = store.load_index_meta()?;
-    let changes = store.load_pending()?;
-    let pending = changes
-        .iter()
-        .zip(pending_statuses(&changes))
-        .map(|(change, status)| PendingRule {
-            change: change.clone(),
-            status: status.status,
-            superseded_by: status.superseded_by.map(str::to_owned),
-            superseded_at: status.superseded_at.map(str::to_owned),
-            in_chain: status.in_chain,
-        })
-        .collect();
-    Ok(MemoryRules {
-        project: project.clone(),
-        rules: meta.rules,
-        pending,
-        candidate_rules: meta.candidate_rules,
-        sessions: meta.sessions,
-    })
+    Ok(MemoryRules { project: project.clone(), rules: meta.rules, sessions: meta.sessions })
 }
 
 pub fn resolve_governance(
@@ -245,10 +207,11 @@ pub fn effective_rules(rules: &[LongTermRule], contract: Option<&RepoContract>) 
             continue;
         }
         let is_l3 = l3_rule_ids.contains(&r.id);
+        let scope = r.worktree.as_deref().map_or("全项目".to_string(), |w| format!("仅工作树 {w}"));
         effective_rules.push(EffectiveRule {
             id: r.id.clone(),
             level: if is_l3 { "L3" } else { "L2" }.into(),
-            text: r.text.clone(),
+            text: format!("v{} · {} · {scope} · {}", r.version, r.level.label(), r.text),
             enforcement: if is_l3 { "hard_gate" } else { "prose_only" }.into(),
             source_ref: r.source_ref.clone(),
             linked_check: None,
@@ -276,9 +239,7 @@ pub fn resolve_effective_rules(
         git: gov.git,
         contract_present: gov.contract.is_some(),
         ratchet: gov.ratchet,
-        pending_overrides: memory.pending,
         effective_rules: effective_rules(&memory.rules, gov.contract.as_ref()),
-        candidate_rules: memory.candidate_rules,
         features: gov.contract.map(|c| c.features).unwrap_or_default(),
         impacted_features: gov.impacted_features,
         hardening_suggestions: gov.hardening_suggestions,
@@ -386,75 +347,12 @@ pub(crate) fn apply_decision(meta: &mut IndexMeta, decision: &Decision) {
     }
 }
 
-pub fn review_candidate_rule(
-    cfg: &TbrainConfig,
-    project_id: &str,
-    _repo_override: Option<&Path>,
-    candidate_id: &str,
-    approve: bool,
-) -> Result<()> {
-    let project = memory_project(cfg, project_id)?;
-    let store = ProjectStore::new(&cfg.memory_root, &project.id, &project.name);
-    let _guard = store.lock()?;
-    let mut meta = store.load_index_meta()?;
-    let index = meta.candidate_rules.iter().position(|rule| rule.id == candidate_id)
-        .ok_or_else(|| anyhow!("找不到候选规则: {candidate_id}"))?;
-    let candidate = meta.candidate_rules.remove(index);
-    if approve {
-        let before = meta.retired_rules.len();
-        let now = Utc::now();
-        for id in candidate.supersedes_rule_id.as_deref().into_iter()
-            .filter(|id| *id != candidate.id)
-            .chain(std::iter::once(candidate.id.as_str()))
-        {
-            meta.retire_rule(id, Some(candidate.id.clone()), Some("候选规则已获批准".into()), now);
-        }
-        let rule = LongTermRule {
-            id: candidate.id,
-            text: candidate.text,
-            source_ref: candidate.source_ref,
-            updated_at: now.with_timezone(&Local).date_naive().to_string(),
-            basis: candidate.basis,
-            quote: candidate.quote,
-            ..Default::default()
-        };
-        RuleAction::Approve {
-            rule: rule.clone(), retired: meta.retired_rules[before..].to_vec(),
-        }.record(&store)?;
-        meta.rules.push(rule);
-    } else {
-        RuleAction::Reject { candidate }.record(&store)?;
-    }
-    store.write_index_and_meta(&meta)
-}
-
 pub fn render_rules_text(report: &EffectiveRulesReport) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "=== TBRAIN RULES · {} ({} @ {}) ===\n",
         report.project_name, report.git.branch, report.git.head_sha
     ));
-    if !report.pending_overrides.is_empty() {
-        out.push_str("\n[L1 · 尚未夜间合并的变更]\n");
-        for status in &report.pending_overrides {
-            let p = &status.change;
-            let label = match &status.superseded_by {
-                Some(id) => format!(" {}（已被 {id} 取代，勿用）", p.id),
-                None if status.in_chain => format!(" {}（现行）", p.id),
-                None => String::new(),
-            };
-            out.push_str(&format!(
-                "  - [{} | {}]{label} {} 第{}轮({}) {}\n",
-                p.kind.label(),
-                p.user_timestamp,
-                p.session_rel_path,
-                p.round,
-                p.block_id,
-                p.note.as_deref().unwrap_or("")
-            ));
-        }
-    }
-
     out.push_str("\n[已沉淀规则（L3=程序硬门禁 / L2=待加固文字）]\n");
     if report.effective_rules.is_empty() {
         out.push_str("  （暂无）\n");
@@ -463,20 +361,6 @@ pub fn render_rules_text(report: &EffectiveRulesReport) -> String {
             out.push_str(&format!(
                 "  - [{} | {}] {} {} (出处: {})\n",
                 r.level, r.enforcement, r.id, r.text, r.source_ref
-            ));
-        }
-    }
-
-    if !report.candidate_rules.is_empty() {
-        out.push_str("\n[待审批规则]\n");
-        for rule in &report.candidate_rules {
-            out.push_str(&format!(
-                "  - {} {} ({} | {}; 出处: {})\n",
-                rule.id, rule.text, rule.basis, rule.reason, rule.source_ref
-            ));
-            out.push_str(&format!(
-                "    tbrain rules --project \"{}\" --approve {} | tbrain rules --project \"{}\" --reject {}\n",
-                report.project_id, rule.id, report.project_id, rule.id
             ));
         }
     }

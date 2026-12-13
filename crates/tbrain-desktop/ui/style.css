@@ -233,32 +233,26 @@ body.is-ready .shell {
 }
 
 /* Auto-hiding ultra-slim scrollbar without native arrow triangles */
-.main::-webkit-scrollbar,
-.log-box::-webkit-scrollbar {
+.main::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
-.main::-webkit-scrollbar-button,
-.log-box::-webkit-scrollbar-button {
+.main::-webkit-scrollbar-button {
   display: none;
   width: 0;
   height: 0;
 }
-.main::-webkit-scrollbar-track,
-.log-box::-webkit-scrollbar-track {
+.main::-webkit-scrollbar-track {
   background: transparent;
 }
-.main::-webkit-scrollbar-thumb,
-.log-box::-webkit-scrollbar-thumb {
+.main::-webkit-scrollbar-thumb {
   background: transparent;
   border-radius: 999px;
 }
-.main:hover::-webkit-scrollbar-thumb,
-.log-box:hover::-webkit-scrollbar-thumb {
+.main:hover::-webkit-scrollbar-thumb {
   background: rgba(130, 142, 160, .24);
 }
-.main::-webkit-scrollbar-thumb:hover,
-.log-box::-webkit-scrollbar-thumb:hover {
+.main::-webkit-scrollbar-thumb:hover {
   background: rgba(130, 142, 160, .48);
 }
 
@@ -653,21 +647,6 @@ button, input, select { font: inherit; color: inherit; }
 .agent-name { font-size: 14px; font-weight: 600; }
 .agent-hint { font-size: 12px; color: var(--muted); }
 
-/* Parallel Manual / Auto Dreaming layout */
-.dream-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 14px;
-  align-items: stretch;
-}
-.dream-col-card {
-  display: flex;
-  flex-direction: column;
-}
-.dream-col-body {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
 }
 
 /* Unified strictly-aligned key-value rows across Dreaming & Settings */
@@ -774,30 +753,6 @@ select option {
 
 .tabular-num { font-variant-numeric: tabular-nums; font-weight: 600; font-size: 13px; color: var(--muted); }
 
-/* Progress & Log */
-.progress-card .card-head { margin-bottom: 10px; }
-.progress-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.progress-stage-inline {
-  font-size: 12px;
-  color: var(--muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.pulse-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--blue);
-  flex-shrink: 0;
-  animation: pulse 1.4s ease-in-out infinite;
-}
-@keyframes pulse {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: .35; transform: scale(.82); }
-}
-
 .progress-track {
   height: 6px;
   border-radius: 999px;
@@ -810,40 +765,11 @@ select option {
   border-radius: 999px;
   transition: width 240ms var(--curve);
 }
-.progress-card.is-running .progress-fill {
-  background: linear-gradient(90deg, var(--blue), #54c0ff, var(--blue));
-  background-size: 200% 100%;
-  animation: shimmer 1.6s linear infinite;
-}
+
 @keyframes shimmer {
   0% { background-position: 200% 0; }
   100% { background-position: -200% 0; }
 }
-
-.log-box {
-  margin-top: 12px;
-  background: var(--surface-soft);
-  border: 1px solid var(--line-subtle);
-  border-radius: 10px;
-  padding: 10px 12px;
-  font-family: Consolas, monospace;
-  font-size: 12px;
-  max-height: 220px;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  user-select: text;
-}
-.log-box:empty { display: none; }
-.log-line.err { color: var(--danger); }
-
-.report-list {
-  margin-top: 12px;
-  display: grid;
-  gap: 8px;
-}
-.report-list:empty { display: none; }
 
 /* Segmented Control */
 .segmented {
@@ -1303,7 +1229,6 @@ dialog.modal h2 { font-size: 16px; font-weight: 600; margin-bottom: 16px; }
   .attn-row { flex-wrap: wrap; }
   .attn-row .item-actions { margin-left: 36px; }
   .field-grid { grid-template-columns: 1fr; }
-  .dream-grid { grid-template-columns: 1fr; }
   .kv-row { flex-wrap: wrap; }
   .input-row { flex-wrap: wrap; }
   .input-row input { flex: 1 1 200px; }

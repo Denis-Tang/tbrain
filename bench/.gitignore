@@ -6,3 +6,4 @@ __pycache__/
 !/dev_oracle10_qids.json
 !/holdout40_qids.json
 !/qids_20.json
+!/flag_scenarios.json

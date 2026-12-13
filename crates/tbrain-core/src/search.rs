@@ -1,10 +1,6 @@
-use crate::config::ProjectConfig;
-use crate::flag::{pending_quote, pending_statuses, FlagStatus};
-use crate::hook::{current_injected_command, POWERSHELL_COMMAND_HINT};
 use crate::storage::{
-    engineering_entity_occurrences, extract_engineering_entities, is_safe_relative_path,
-    parse_session_markdown, parse_source_ref_blocks, transcript_layout, LongTermRule, MessageBlock,
-    PendingChange, ProjectStore, RetiredRule, SessionFact, SessionIndexEntry, TopicsRegistry,
+    is_safe_relative_path, parse_session_markdown, IndexMeta, parse_source_ref_blocks, transcript_layout, LongTermRule, MessageBlock,
+    ProjectStore, RetiredRule, SessionFact, SessionIndexEntry, TopicsRegistry,
 };
 use anyhow::{anyhow, bail, Result};
 use chrono::NaiveDate;
@@ -109,7 +105,6 @@ pub struct SearchResult {
     pub hits: Vec<SearchHit>,
     pub matched_facts: Vec<SessionFact>,
     pub matched_rules: Vec<LongTermRule>,
-    pub matched_pending: Vec<MatchedPending>,
     pub total_sessions_scanned: usize,
     pub total_matching_sessions: usize,
     pub truncated_hits: bool,
@@ -135,18 +130,13 @@ fn default_match_mode() -> String {
     "exact".into()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MatchedPending {
-    #[serde(flatten)]
-    pub change: PendingChange,
-    #[serde(default)]
-    pub status: FlagStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub superseded_by: Option<String>,
-    #[serde(default)]
-    pub quote: String,
-    #[serde(default)]
-    pub source: String,
+/// Whether a hit shows words behind the current rule or a superseded version.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlagStatus {
+    #[default]
+    Current,
+    Superseded,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -336,14 +326,12 @@ pub struct FactsResult {
     pub total_sessions_with_facts: usize,
     pub rules: Vec<LongTermRule>,
     pub retired_rules: Vec<RetiredRule>,
-    pub pending: Vec<PendingChange>,
     pub facts: Vec<FactTimelineEntry>,
 }
 
 pub fn list_facts(store: &ProjectStore, request: &FactsRequest) -> Result<FactsResult> {
     let range = date_range(request.since.as_deref(), request.until.as_deref())?;
     let meta = store.load_index_meta()?;
-    let pending = store.load_pending()?;
     let mut facts = Vec::new();
     let mut sessions_with_facts = 0usize;
     for entry in &meta.sessions {
@@ -388,7 +376,6 @@ pub fn list_facts(store: &ProjectStore, request: &FactsRequest) -> Result<FactsR
         total_sessions_with_facts: sessions_with_facts,
         rules: meta.rules,
         retired_rules: meta.retired_rules,
-        pending,
         facts,
     })
 }
@@ -1489,6 +1476,35 @@ struct HitFlag<'a> {
 
 type HitFlags<'a> = HashMap<&'a str, Vec<HitFlag<'a>>>;
 
+/// Labels for user blocks that were the evidence of a revised or retired rule version, as
+/// (session id, block id, status, prefix), so old words are not taken as today's rule.
+/// Current rules need no label: they are shown at the top of every session.
+fn rule_version_labels(meta: &IndexMeta) -> Vec<(String, String, FlagStatus, String)> {
+    let session_of: HashMap<String, &str> = meta
+        .sessions
+        .iter()
+        .map(|s| (s.raw_rel_path.replace('\\', "/"), s.session_id.as_str()))
+        .collect();
+    let mut labels = Vec::new();
+    let mut push = |source: &str, status: FlagStatus, prefix: String| {
+        let Some((path, blocks)) = parse_source_ref_blocks(source) else { return };
+        if let (Some(session), Some(block)) = (session_of.get(&path), blocks.last()) {
+            labels.push((session.to_string(), block.clone(), status, prefix));
+        }
+    };
+    for old in &meta.retired_rules {
+        let current = meta.rules.iter().find(|rule| rule.id == old.id);
+        if current.is_some_and(|rule| rule.source_ref == old.source_ref) {
+            continue; // The same words still back the current version.
+        }
+        let state = current.map_or("已撤销".to_string(), |rule| format!("已被 v{} 取代", rule.version));
+        let day = old.retired_at.get(..10).unwrap_or(&old.retired_at);
+        let prefix = format!("[SUPERSEDED 规则 {} v{} {state}（{day}）· 不是现行要求] ", old.id, old.version);
+        push(&old.source_ref, FlagStatus::Superseded, prefix);
+    }
+    labels
+}
+
 fn label_hit(hit: &mut SearchHit, flags: &HitFlags<'_>) -> Vec<usize> {
     let Some(labels) = flags.get(hit.session_id.as_str()) else {
         return vec![0; hit.windows.len()];
@@ -1503,8 +1519,7 @@ fn label_hit(hit: &mut SearchHit, flags: &HitFlags<'_>) -> Vec<usize> {
                 line.starts_with(&prev) || line.starts_with(&next)
             })).then_some(index)
         }).collect();
-        let indices = if matches.is_empty() { &[0][..] } else { &matches };
-        for &index in indices {
+        for &index in &matches {
             if index < first {
                 hit.flag_status = Some(label.status);
                 first = index;
@@ -1944,438 +1959,6 @@ fn build_chronology(hits: &[SearchHit]) -> Vec<ChronologyEntry> {
     rows.into_iter().map(|(_, _, _, entry)| entry).collect()
 }
 
-struct RecallBlock {
-    block: MessageBlock,
-    terms: Terms,
-    entity_hits: Vec<(usize, usize)>,
-}
-
-struct RecallSession {
-    entry: SessionIndexEntry,
-    blocks: Vec<RecallBlock>,
-    indexed_entities: HashSet<usize>,
-}
-
-const RECALL_EXCERPT_CHARS: usize = 120;
-const RECALL_CONTEXT_CHARS: usize = 1_150;
-const RECALL_CUES_ZH: &[&str] = &[
-    "之前",
-    "上次",
-    "忘了",
-    "定过",
-    "说过",
-    "改用",
-    "换成",
-    "不用了",
-    "推翻",
-    "改为",
-    "取消",
-    "算了",
-    "去掉",
-    "以前",
-];
-const RECALL_CUES_EN: &[&str] = &[
-    "remember",
-    "previously",
-    "earlier",
-    "switched",
-    "replaced",
-    "instead",
-];
-
-pub fn build_push_recall(
-    store: &ProjectStore,
-    project: &ProjectConfig,
-    current_session_id: &str,
-    prompt: &str,
-    already_pushed: &HashSet<String>,
-) -> Result<Option<(String, Vec<String>)>> {
-    if std::env::var("TBRAIN_DISABLE_PUSH_RECALL").is_ok_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes"
-        )
-    }) {
-        return Ok(None);
-    }
-    let prompt = prompt.trim();
-    if prompt.chars().count() < 12 {
-        return Ok(None);
-    }
-    let command = current_injected_command();
-    let entities = extract_engineering_entities(prompt);
-    if entities.is_empty()
-        && matches!(
-            prompt
-                .trim_end_matches(['.', '!', '?', '。', '！', '？'])
-                .to_ascii_lowercase()
-                .as_str(),
-            "好" | "好的"
-                | "可以"
-                | "行"
-                | "继续"
-                | "收到"
-                | "开干"
-                | "确认"
-                | "同意"
-                | "你好"
-                | "ok"
-                | "okay"
-                | "yes"
-                | "a"
-                | "b"
-                | "c"
-                | "sounds good"
-                | "good morning"
-                | "good afternoon"
-                | "thanks very much"
-                | "please continue"
-        )
-    {
-        return Ok(None);
-    }
-    let has_cue = RECALL_CUES_ZH.iter().any(|cue| prompt.contains(*cue))
-        || prompt
-            .split(|c: char| !c.is_ascii_alphabetic())
-            .any(|word| RECALL_CUES_EN.contains(&word.to_ascii_lowercase().as_str()));
-    let mut cue_terms = HashSet::new();
-    for cue in RECALL_CUES_ZH.iter().chain(RECALL_CUES_EN) {
-        tokenize(cue, false, |term, _| {
-            cue_terms.insert(term);
-        });
-    }
-    let mut lexical = HashSet::new();
-    tokenize(prompt, false, |term, _| {
-        if term.chars().nth(1).is_some()
-            && !stop_word(&term)
-            && !cue_terms.contains(&term)
-            && !matches!(
-                term.as_str(),
-                "ok" | "okay"
-                    | "yes"
-                    | "hello"
-                    | "hi"
-                    | "please"
-                    | "thank"
-                    | "good"
-                    | "run"
-                    | "check"
-                    | "git"
-                    | "cargo"
-                    | "npm"
-                    | "pytest"
-                    | "tbrain"
-                    | "json"
-                    | "http"
-                    | "https"
-                    | "localhost"
-            )
-        {
-            lexical.insert(term);
-        }
-    });
-    if entities.is_empty() && lexical.len() < 2 {
-        return Ok(None);
-    }
-    let mut terms = lexical.clone();
-    for entity in &entities {
-        tokenize(entity, false, |term, _| {
-            if !stop_word(&term) {
-                terms.insert(term);
-            }
-        });
-    }
-    let mut terms: Vec<_> = terms.into_iter().collect();
-    terms.sort_unstable();
-    let query = Query::from_terms(terms, String::new(), false);
-    let entity_ids: HashMap<_, _> = entities
-        .iter()
-        .enumerate()
-        .map(|(id, entity)| (entity.to_lowercase(), id))
-        .collect();
-    let mut entity_df = vec![0; entities.len()];
-    let mut term_df = vec![0; query.terms.len()];
-    let mut prior = Vec::new();
-    for entry in store
-        .load_index_meta()?
-        .sessions
-        .into_iter()
-        .filter(|entry| entry.session_id != current_session_id)
-    {
-        let raw = read_file(store, &entry.raw_rel_path.replace('\\', "/"))?;
-        let indexed_entities: HashSet<_> = entry
-            .entities
-            .iter()
-            .filter_map(|entity| {
-                entity_ids
-                    .get(&entity.replace('\\', "/").to_lowercase())
-                    .copied()
-            })
-            .collect();
-        let mut session_entities = indexed_entities.clone();
-        let mut session_terms = HashSet::new();
-        for entity in &entry.entities {
-            session_terms.extend(term_ids(entity, &query));
-        }
-        let blocks = parse_session_markdown(&raw)?
-            .blocks
-            .into_iter()
-            .map(|block| {
-                let terms = Terms::new(&block.content, &query);
-                session_terms.extend(terms.counts.keys().copied());
-                let mut block_entities = HashSet::new();
-                let entity_hits = if entities.is_empty() || terms.counts.is_empty() {
-                    Vec::new()
-                } else {
-                    engineering_entity_occurrences(&block.content)
-                        .filter_map(|(pos, entity)| {
-                            let &id = entity_ids.get(&entity.to_lowercase())?;
-                            session_entities.insert(id);
-                            block_entities.insert(id).then_some((pos, id))
-                        })
-                        .collect()
-                };
-                RecallBlock {
-                    block,
-                    terms,
-                    entity_hits,
-                }
-            })
-            .collect();
-        for id in session_entities {
-            entity_df[id] += 1;
-        }
-        for id in session_terms {
-            term_df[id] += 1;
-        }
-        prior.push(RecallSession {
-            entry,
-            blocks,
-            indexed_entities,
-        });
-    }
-
-    let n = prior.len();
-    let max_df = (n * 45 / 100).max(3);
-    let discriminative = |df| (1..=max_df).contains(&df);
-    let entity_parts: HashMap<_, _> = entities
-        .iter()
-        .enumerate()
-        .filter(|(id, _)| discriminative(entity_df[*id]))
-        .map(|(id, entity)| (id, term_ids(entity, &query)))
-        .collect();
-    let mut lexical_ids: Vec<_> = lexical
-        .iter()
-        .map(|term| query.terms[term])
-        .filter(|&id| discriminative(term_df[id]))
-        .collect();
-    lexical_ids.sort_unstable_by_key(|&id| (term_df[id], id));
-    lexical_ids.truncate(8);
-    if entity_parts.is_empty() && lexical_ids.len() < 2 {
-        return Ok(None);
-    }
-    let focused: HashSet<_> = lexical_ids
-        .iter()
-        .copied()
-        .chain(entity_parts.values().flatten().copied())
-        .collect();
-    let session_idf: Vec<_> = term_df
-        .into_iter()
-        .map(|df| inverse_document_frequency(n, df))
-        .collect();
-    let mut block_df = vec![0; query.terms.len()];
-    let mut block_count = 0;
-    let mut block_length = 0;
-    for block in prior.iter_mut().flat_map(|session| &mut session.blocks) {
-        block.terms.counts.retain(|id, _| focused.contains(id));
-        block
-            .terms
-            .hits
-            .retain(|hit| focused.contains(&hit.term_id));
-        for &id in block.terms.counts.keys() {
-            block_df[id] += 1;
-        }
-        block_count += 1;
-        block_length += block.terms.length;
-    }
-    let block_idf: Vec<_> = block_df
-        .into_iter()
-        .map(|df| inverse_document_frequency(block_count, df))
-        .collect();
-    let average = block_length as f64 / block_count.max(1) as f64;
-    let mut candidates = Vec::new();
-    for session in prior {
-        // The emitted read command uses auto view. Every selected block must be visible there.
-        let visible = session
-            .entry
-            .pruned_rel_path
-            .as_ref()
-            .map(|path| -> Result<HashSet<String>> {
-                let text = read_file(store, &path.replace('\\', "/"))?;
-                Ok(parse_session_markdown(&text)?
-                    .blocks
-                    .into_iter()
-                    .map(|b| b.block_id)
-                    .collect())
-            })
-            .transpose()?;
-        let mut best = None;
-        for recall in &session.blocks {
-            let block = &recall.block;
-            let key = format!("{}#{}", session.entry.session_id, block.block_id);
-            if recall.terms.hits.is_empty()
-                || already_pushed.contains(&key)
-                || visible
-                    .as_ref()
-                    .is_some_and(|ids| !ids.contains(&block.block_id))
-            {
-                continue;
-            }
-            let role_weight = weight("all", &block.role);
-            let bm25 = block_score(&recall.terms, average, &block_idf, role_weight);
-            let total = block.content.chars().count();
-            let (mut prev_byte, mut char_pos) = (0, 0);
-            let entity_positions: Vec<_> = recall
-                .entity_hits
-                .iter()
-                .filter(|(_, id)| entity_parts.contains_key(id))
-                .map(|&(byte, id)| {
-                    char_pos += block.content[prev_byte..byte].chars().count();
-                    prev_byte = byte;
-                    (char_pos, id)
-                })
-                .collect();
-            let centers =
-                pick_block_centers(&recall.terms.hits, total, &block_idf, RECALL_EXCERPT_CHARS);
-            for center in centers
-                .into_iter()
-                .map(|(hit, _)| hit.char_pos)
-                .chain(entity_positions.iter().map(|&(pos, _)| pos))
-            {
-                let start = window_start(center, total, RECALL_EXCERPT_CHARS);
-                let window = start..start + RECALL_EXCERPT_CHARS;
-                let hits: HashSet<_> = recall
-                    .terms
-                    .hits
-                    .iter()
-                    .filter(|hit| window.contains(&hit.char_pos))
-                    .map(|hit| hit.term_id)
-                    .collect();
-                let entity_idf = entity_parts
-                    .iter()
-                    .filter(|(id, parts)| {
-                        entity_positions
-                            .iter()
-                            .any(|(pos, matched)| matched == *id && window.contains(pos))
-                            || (session.indexed_entities.contains(*id)
-                                && !parts.is_empty()
-                                && parts.is_subset(&hits))
-                    })
-                    .map(|(&id, _)| inverse_document_frequency(n, entity_df[id]))
-                    .fold(0.0_f64, f64::max);
-                let lexical_hits: Vec<_> = lexical_ids
-                    .iter()
-                    .copied()
-                    .filter(|id| hits.contains(id))
-                    .collect();
-                let lexical_idf: f64 = lexical_hits.iter().map(|&id| session_idf[id]).sum();
-                // Count non-overlapping lexical spans so overlapping CJK bigrams from one 4-char
-                // phrase (e.g. "简单直白" -> 简单/单直/直白) are not inflated into 3 distinct terms.
-                let mut span_starts: Vec<(usize, usize)> = recall
-                    .terms
-                    .hits
-                    .iter()
-                    .filter(|hit| window.contains(&hit.char_pos) && lexical_hits.contains(&hit.term_id))
-                    .map(|hit| {
-                        let len = query
-                            .terms
-                            .iter()
-                            .find_map(|(term, &tid)| (tid == hit.term_id).then(|| term.chars().count()))
-                            .unwrap_or(2)
-                            .max(1);
-                        (hit.char_pos, hit.char_pos + len)
-                    })
-                    .collect();
-                span_starts.sort_unstable();
-                let mut non_overlapping_lexical = 0usize;
-                let mut last_end = 0usize;
-                for (s_pos, e_pos) in span_starts {
-                    if non_overlapping_lexical == 0 || s_pos >= last_end {
-                        non_overlapping_lexical += 1;
-                        last_end = e_pos;
-                    }
-                }
-                if !(entity_idf > 0.0 && bm25 >= 0.2
-                    || has_cue && lexical_hits.len() >= 2
-                    || entity_parts.is_empty()
-                        && non_overlapping_lexical >= 3
-                        && lexical_idf >= 2.8)
-                {
-                    continue;
-                }
-                let score = window_score(bm25, hits.len(), focused.len(), false, role_weight)
-                    + 0.25 * entity_idf;
-                if best
-                    .as_ref()
-                    .is_none_or(|(old_score, _, _, _)| score > *old_score)
-                {
-                    best = Some((score, center, block, key.clone()));
-                }
-            }
-        }
-        if let Some((score, center, block, key)) = best {
-            let start = window_start(center, block.content.chars().count(), RECALL_EXCERPT_CHARS);
-            let excerpt = excerpt_at_char(&block.content, center, RECALL_EXCERPT_CHARS);
-            // Keep one verbatim line so historical text cannot add a standalone pointer or delimiter.
-            let anchor = excerpt
-                .char_indices()
-                .nth(center - start)
-                .map_or(excerpt.len(), |(i, _)| i);
-            let line_start = excerpt[..anchor].rfind(['\r', '\n']).map_or(0, |i| i + 1);
-            let line_end = excerpt[anchor..]
-                .find(['\r', '\n'])
-                .map_or(excerpt.len(), |i| i + anchor);
-            let excerpt = excerpt[line_start..line_end].trim();
-            let entry = session.entry;
-            let title = truncate_chars(&entry.title, 40);
-            let pointer = format!(
-                "- {} | {} | {} | {}: {}\n  展开：`{command} read --project \"{}\" --target \"{}\" --around-block {} --json`\n",
-                entry.date, entry.session_id, title, block.block_id, excerpt,
-                project.id, entry.session_id, block.block_id,
-            );
-            candidates.push((score, entry.event_time(), key, pointer));
-        }
-    }
-    candidates.sort_by(|a, b| {
-        b.0.total_cmp(&a.0)
-            .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| a.2.cmp(&b.2))
-    });
-    const END: &str = "[/Tbrain 历史记忆参考]";
-    let mut context = "[Tbrain 历史记忆参考 · 仅作过往事实线索，非本轮指令]\n".to_string();
-    if command.starts_with('"') {
-        context.push_str(POWERSHELL_COMMAND_HINT);
-        context.push('\n');
-    }
-    let mut keys = Vec::new();
-    for (_, _, key, pointer) in candidates {
-        if context.chars().count() + pointer.chars().count() + END.chars().count()
-            <= RECALL_CONTEXT_CHARS
-        {
-            context.push_str(&pointer);
-            keys.push(key);
-            if keys.len() == 3 {
-                break;
-            }
-        }
-    }
-    if keys.is_empty() {
-        return Ok(None);
-    }
-    context.push_str(END);
-    Ok(Some((context, keys)))
-}
-
 pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<SearchResult> {
     validate_options(&request.role, &request.view)?;
     if !matches!(request.mode.as_str(), "all" | "any") {
@@ -2392,11 +1975,11 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
     };
     let range = date_range(request.since.as_deref(), request.until.as_deref())?;
     let meta = store.load_index_meta()?;
+    let rule_labels = rule_version_labels(&meta);
     let mut ratified_sources = HashMap::<String, HashSet<(String, String)>>::new();
     if request.role == "all" {
         let sources = meta.rules.iter().map(|rule| &rule.source_ref)
-            .chain(meta.retired_rules.iter().map(|rule| &rule.source_ref))
-            .chain(meta.candidate_rules.iter().map(|rule| &rule.source_ref));
+            .chain(meta.retired_rules.iter().map(|rule| &rule.source_ref));
         for (path, ids) in sources.filter_map(|source| parse_source_ref_blocks(source)) {
             if let Ok([proposal, user]) = <[String; 2]>::try_from(ids) {
                 ratified_sources.entry(path).or_default().insert((proposal, user));
@@ -2759,80 +2342,28 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         })
         .collect();
 
-    let pending = store.load_pending()?;
-    let statuses = pending_statuses(&pending);
     let mut flags = HitFlags::new();
-    for (change, status) in pending.iter().zip(&statuses).filter(|(_, status)| status.in_chain) {
-        let prefix = match (status.superseded_by, status.superseded_at) {
-            (Some(id), Some(at)) => format!(
-                "[SUPERSEDED 已被 {id} 于 {} 取代 · 不是现行值] ", at.get(..10).unwrap_or(at)
-            ),
-            _ => format!(
-                "[CURRENT 现行决定 · {} · {}] ",
-                change.id, change.user_timestamp.get(..10).unwrap_or(&change.user_timestamp)
-            ),
-        };
-        flags.entry(&change.session_id).or_default().push(HitFlag {
-            block: &change.block_id,
-            status: status.status,
-            prefix,
+    for (session, block, status, prefix) in &rule_labels {
+        flags.entry(session.as_str()).or_default().push(HitFlag {
+            block,
+            status: *status,
+            prefix: prefix.clone(),
         });
     }
-
     let mut matched_rules = Vec::new();
-    let mut matched_pending = Vec::new();
-    let mut matched_chain = false;
     if request.role != "assistant" {
         matched_rules.extend(meta.rules.into_iter().filter(|rule| {
             query.matches(Terms::new(&rule.text, &query).counts.len())
         }));
-        let mut matches = HashMap::new();
-        let mut tails = HashSet::new();
-        for (change, status) in pending.iter().zip(&statuses) {
-            if !eligible.contains(&change.session_id) {
-                continue;
-            }
-            let Some(user_text) = change.user_text(store) else {
-                continue;
-            };
-            let text = format!(
-                "{} {} {}\n{}",
-                change.kind.label(),
-                change.target_rule.as_deref().unwrap_or(""),
-                change.note.as_deref().unwrap_or(""),
-                user_text
-            );
-            if query.matches(Terms::new(&text, &query).counts.len()) {
-                matches.insert(change.id.as_str(), pending_quote(&user_text, 160));
-                tails.extend(status.superseded_by);
-            }
-        }
-        for (change, status) in pending.iter().zip(&statuses) {
-            let quote = matches.remove(change.id.as_str()).or_else(|| {
-                tails.contains(change.id.as_str()).then(|| {
-                    pending_quote(&change.user_text(store).unwrap_or_default(), 160)
-                })
-            });
-            if let Some(quote) = quote {
-                matched_chain |= status.in_chain;
-                matched_pending.push(MatchedPending {
-                    change: change.clone(),
-                    status: status.status,
-                    superseded_by: status.superseded_by.map(str::to_string),
-                    quote,
-                    source: change.source_ref(),
-                });
-            }
-        }
     }
     let docs: Vec<_> = exact_scored.into_iter().skip(offset).take(limit).collect();
     let partial_fallback = page == 1 && total_matching_sessions == 0 && query.require_all
         && !partial_scored.is_empty();
-    let labelled = matched_chain || docs.iter()
+    let labelled = docs.iter()
         .chain(partial_scored.iter().filter(|_| partial_fallback))
         .any(|doc| flags.contains_key(doc.session_id.as_str()));
     let metadata_cost = if labelled {
-        serde_json::to_vec(&matched_pending)?.len() + serde_json::to_vec(&matched_rules)?.len()
+        serde_json::to_vec(&matched_rules)?.len()
             + serde_json::to_vec(&unexpanded_sessions)?.len()
     } else {
         0
@@ -2910,7 +2441,6 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         chronology,
         matched_facts,
         matched_rules,
-        matched_pending,
         total_sessions_scanned: scanned,
         total_matching_sessions,
         page,

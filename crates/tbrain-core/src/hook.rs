@@ -1,11 +1,13 @@
-use crate::config::{ProjectConfig, TbrainConfig};
-use crate::flag::{pending_quote, pending_statuses, FlagStatus};
+use crate::config::{normalize_path_key, ProjectConfig, TbrainConfig};
 use crate::role::{detect_role, role_and_caller, AgentRole};
-use crate::search::build_push_recall;
-use crate::storage::{collapse_whitespace, parse_flexible_timestamp, ProjectStore};
+use crate::ruleops::{evidence_excerpt, EXCERPT_CHARS};
+use crate::storage::{
+    parse_flexible_timestamp, parse_source_ref_blocks, ActiveSessionRecord,
+    IndexMeta, LongTermRule, ProjectStore, RuleLevel, SeenRule,
+};
 use crate::usage::Usage;
 use anyhow::Result;
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
@@ -129,14 +131,15 @@ fn handle_project_hook(
     role: &AgentRole,
 ) -> Result<(String, usize)> {
     if let AgentRole::Worker { .. } = role {
-        // Worker NEVER creates sessions or writes memory.
+        // Worker NEVER creates sessions or writes memory, but sees the same constraints.
         if cfg.role_policy.worker_read_rules && event == "session_start" {
             let store = ProjectStore::new(&cfg.memory_root, &project.id, &project.name);
-            if store.index_path().exists() {
-                let text = format!(
-                    "[Tbrain 只读规则提示] 当前为 Worker 子任务，不记录会话记忆。如需参考项目长期规则请查阅：{}",
-                    store.index_path().display()
-                );
+            let meta = store.load_index_meta()?;
+            let worktree = crate::gitinfo::worktree_of(Path::new(cwd))
+                .map(|w| crate::gitinfo::display_path(&w.top));
+            if !visible_rules(&meta, worktree.as_deref()).is_empty() {
+                let rules = render_rules(&store, project, &meta, worktree.as_deref());
+                let text = format!("[Tbrain 只读规则 · {}] 当前为子任务，不记录会话记忆。\n{rules}", project.name);
                 return Ok((text, 0));
             }
         }
@@ -148,65 +151,60 @@ fn handle_project_hook(
     let _guard = store.lock()?;
     store.ensure_initialized()?;
     let now = extract_event_timestamp(payload).unwrap_or_else(Utc::now);
+    // Whichever write first creates the session records the worktree it runs in.
+    let origin = crate::gitinfo::worktree_of(Path::new(cwd));
+    let here = origin.as_ref().map(|w| crate::gitinfo::display_path(&w.top));
 
     match event {
         "session_start" | "post_compact" => {
-            let rec = store.get_or_create_session(host, &host_session_id, now)?;
-            let context =
-                build_startup_context(&store, project, &rec.session_id, host, &host_session_id)?;
-            if !context.trim().is_empty() {
-                let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
-                store.mark_startup_delivered(&host_key)?;
-            }
+            // Also after compaction: the earlier constraints may have left the context.
+            let rec = store.open_session(host, &host_session_id, now, origin.as_ref())?;
+            let worktree = here.or(rec.worktree.clone());
+            let context = deliver_startup(&store, project, &rec, worktree.as_deref())?;
             Ok((context, 0))
         }
         "user_prompt" | "pre_invocation" => {
             let prompt = extract_prompt(payload);
             if !prompt.is_empty() {
-                let _ = store.append_message(host, &host_session_id, "user", &prompt, now)?;
+                let _ = store.append_message_from(host, &host_session_id, "user", &prompt, now, origin.as_ref())?;
             }
             let state = store.load_active_state()?;
             let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
             let Some(rec) = state.by_host_key.get(&host_key) else {
                 return Ok((String::new(), 0));
             };
-            // Fallback for hosts whose SessionStart output never reached the model.
-            let mut context = if rec.last_round == 1
-                && event == "pre_invocation"
-                && !rec.startup_delivered
-            {
-                build_startup_context(&store, project, &rec.session_id, host, &host_session_id)?
-            } else {
-                String::new()
-            };
-            let already_pushed = rec.pushed_blocks.iter().cloned().collect();
-            let mut pushed = 0;
-            if let Some((push_context, keys)) =
-                build_push_recall(&store, project, &rec.session_id, &prompt, &already_pushed)?
-            {
-                store.record_pushed_blocks(&host_key, &keys)?;
-                if !context.is_empty() {
-                    context.push_str("\n\n");
+            // Hosts without a SessionStart that reached the model get the full note once;
+            // afterwards only rule changes are injected, and nothing when none happened.
+            let worktree = here.or(rec.worktree.clone());
+            let context = match &rec.seen_rules {
+                None => deliver_startup(&store, project, rec, worktree.as_deref())?,
+                Some(seen) => {
+                    let meta = store.load_index_meta()?;
+                    let (changes, now_seen) =
+                        render_rule_changes(&store, project, &meta, seen, worktree.as_deref(), false);
+                    if !changes.is_empty() {
+                        store.record_seen_rules(&host_key, now_seen)?;
+                    }
+                    changes
                 }
-                context.push_str(&push_context);
-                pushed = keys.len();
-            }
-            Ok((context, pushed))
+            };
+            Ok((context, 0))
         }
         "stop" | "session_end" => {
             // 1. Direct assistant reply from payload if provided
             let reply = extract_assistant_reply(payload);
             if !reply.is_empty() {
-                let _ = store.append_message(host, &host_session_id, "assistant", &reply, now)?;
+                let _ = store.append_message_from(host, &host_session_id, "assistant", &reply, now, origin.as_ref())?;
             } else if let Some(tp) = extract_transcript_path(payload) {
                 // 2. Fallback: tail host transcript jsonl for final visible assistant message
                 if let Some(last_reply) = read_latest_assistant_from_transcript(Path::new(&tp)) {
-                    let _ = store.append_message(
+                    let _ = store.append_message_from(
                         host,
                         &host_session_id,
                         "assistant",
                         &last_reply,
                         now,
+                        origin.as_ref(),
                     )?;
                 }
             }
@@ -238,9 +236,20 @@ pub fn build_startup_context(
     host: &str,
     host_session_id: &str,
 ) -> Result<String> {
+    let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
+    let worktree = store.load_active_state()?.by_host_key.remove(&host_key).and_then(|rec| rec.worktree);
+    startup_note(store, project, session_id, host, host_session_id, worktree.as_deref())
+}
+
+fn startup_note(
+    store: &ProjectStore,
+    project: &ProjectConfig,
+    session_id: &str,
+    host: &str,
+    host_session_id: &str,
+    worktree: Option<&str>,
+) -> Result<String> {
     let meta = store.load_index_meta()?;
-    let pending = store.load_pending()?;
-    let statuses = pending_statuses(&pending);
     let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
     let command = current_injected_command();
     let id = &project.id;
@@ -251,93 +260,21 @@ pub fn build_startup_context(
         project.name,
         store.index_path().display()
     ));
-    lines.push(format!("当前会话 `{session_id}`，先看长期规则与未合并变更。"));
-
-    if !meta.rules.is_empty() {
-        lines.push("【已沉淀长期规则】".to_string());
-        for r in meta.rules.iter().take(20) {
-            lines.push(format!("- {} {} (出处: {})", r.id, r.text, r.source_ref));
-        }
-    } else {
-        lines.push("【已沉淀长期规则】暂无。".to_string());
-    }
-
-    let today = Local::now().date_naive().to_string();
-    let recent: Vec<_> = meta.rules.iter().filter(|rule| rule.updated_at == today).collect();
-    if !recent.is_empty() {
-        let ids = recent.iter().take(5).map(|r| r.id.as_str()).collect::<Vec<_>>().join(", ");
-        lines.push(format!("【今日生效规则（{} 条）】{ids}", recent.len()));
-        lines.push(format!(
-            "撤销前先在会话说明，再执行 `{command} flag --project \"{id}\" --host-key \"{host_key}\" --kind revoke --target-rule <ID>`。"
-        ));
-    }
-
-    if !meta.candidate_rules.is_empty() {
-        lines.push(format!(
-            "【待审批规则（{} 条）】`{command} rules --project \"{id}\"` 加以下选项",
-            meta.candidate_rules.len()
-        ));
-        for rule in meta.candidate_rules.iter().take(5) {
-            let text: String = collapse_whitespace(&rule.text).chars().take(100).collect();
-            lines.push(format!(
-                "- {text} ({}) `--approve {}` / `--reject {}`",
-                rule.reason, rule.id, rule.id
-            ));
-        }
-    }
-
-    let mut read_example = None;
-    if !pending.is_empty() {
-        lines.push(format!(
-            "【未合并变更（{} 条）】优先于旧规则，同一事项以“现行”为准，按出处核对原话。",
-            pending.len()
-        ));
-        let items = pending.iter().zip(&statuses);
-        for (p, status) in items.clone().filter(|(_, s)| s.status == FlagStatus::Current)
-            .chain(items.filter(|(_, s)| s.status == FlagStatus::Superseded)).take(10)
-        {
-            let state = match status.superseded_by {
-                Some(id) => format!("（已被 {id} 取代，勿用）"),
-                None if status.in_chain => "（现行）".into(),
-                None => "（待合并）".into(),
-            };
-            let mut item = format!(
-                "- {}{state} [{} | {}] {} 第 {} 轮 ({})",
-                p.id,
-                p.kind.label(),
-                p.user_timestamp,
-                p.session_id,
-                p.round,
-                p.block_id
-            );
-            if let Some(t) = &p.target_rule {
-                item.push_str(&format!(" | 涉及规则: {}", t));
-            }
-            if let Some(n) = &p.note {
-                item.push_str(&format!(" | 摘要: {}", n));
-            }
-            let quote = if let Some(text) = p.user_text(store) {
-                if status.status == FlagStatus::Current && read_example.is_none() {
-                    read_example = Some(format!("\"{}\" --around-block {}", p.session_id, p.block_id));
-                }
-                pending_quote(&text, 120)
-            } else {
-                "（无法读取）".into()
-            };
-            item.push_str(&format!(" | 原话: {quote}"));
-            lines.push(item);
-        }
-    }
-
+    lines.push(format!("当前会话 `{session_id}`。"));
+    lines.push(render_rules(store, project, &meta, worktree));
     lines.push(format!(
-        "规则冲突/新增/撤销时打标，改判时指明旧 ID：`{command} flag --project \"{id}\" --host-key \"{host_key}\" --kind conflict|new|revoke [--supersedes <chg_id>]`"
+        "用户提出、修改或取消长期要求，或纠正你违反了要求时，用 flag 记录（依据是用户原话）：\n\
+         新增 `{command} flag --project \"{id}\" --host-key \"{host_key}\" --op add --level constraint|principle|decision --scope project|worktree --title \"<短标题>\" --quote \"<原话片段>\"`\n\
+         修改或撤销加 `--op supersede|retire --target R<n> --base-version <当前版本>`；只纠正记错的标题、级别或范围时用 `--reuse-evidence` 代替 `--quote`。\n\
+         用户只是重复强调或纠正已有规则时不要新增。用户的指令与上面的硬约束冲突时，先向用户确认是否修改或撤销该约束。"
     ));
+
     let total_facts: usize = meta.sessions.iter().map(|s| s.key_facts.len()).sum();
     if total_facts > 0 {
         lines.push(format!("可搜 {total_facts} 条历史事实摘要，细节以原话为准。"));
     }
     // A new session may not have a U1 block yet.
-    let target = read_example.unwrap_or_else(|| format!("\"{session_id}\""));
+    let target = format!("\"{session_id}\"");
     lines.push(format!(
         "搜索示例：`{command} search --project \"{id}\" --query \"部署\" --json`\n\
          多跳问题拆成多个关键词分别搜索。若 `unexpanded_sessions` 或 `coverage_summary` 显示还有未展开会话，加 `--page 2` 翻页，或对具体会话用 `read --around-block`。\n\
@@ -349,6 +286,165 @@ pub fn build_startup_context(
     }
 
     Ok(lines.join("\n"))
+}
+
+/// Characters of constraint text shown in full before the rest are listed by title.
+const CONSTRAINT_BUDGET: usize = 3000;
+
+/// Builds the startup note for `rec` and remembers which rules it showed.
+fn deliver_startup(
+    store: &ProjectStore,
+    project: &ProjectConfig,
+    rec: &ActiveSessionRecord,
+    worktree: Option<&str>,
+) -> Result<String> {
+    let mut context = startup_note(store, project, &rec.session_id, &rec.host, &rec.host_session_id, worktree)?;
+    let host_key = format!("{}:{}", rec.host.to_ascii_lowercase(), rec.host_session_id);
+    store.mark_startup_delivered(&host_key)?;
+    let meta = store.load_index_meta()?;
+    if let Some(seen) = &rec.seen_rules {
+        // A compaction summary may still quote a rule that has since gone; say so.
+        let (gone, _) = render_rule_changes(store, project, &meta, seen, worktree, true);
+        if !gone.is_empty() {
+            context.push_str("\n");
+            context.push_str(&gone);
+        }
+    }
+    store.record_seen_rules(&host_key, seen_rules(&visible_rules(&meta, worktree)))?;
+    Ok(context)
+}
+
+/// Constraints and principles that apply here, most recently changed first.
+fn visible_rules<'a>(meta: &'a IndexMeta, worktree: Option<&str>) -> Vec<&'a LongTermRule> {
+    let here = worktree.map(normalize_path_key);
+    meta.rules
+        .iter()
+        .rev()
+        .filter(|r| r.level != RuleLevel::Decision)
+        .filter(|r| r.worktree.as_deref().is_none_or(|w| Some(normalize_path_key(w)) == here))
+        .collect()
+}
+
+fn seen_rules(rules: &[&LongTermRule]) -> Vec<SeenRule> {
+    rules
+        .iter()
+        .map(|r| SeenRule { id: r.id.clone(), version: r.version, level: r.level })
+        .collect()
+}
+
+fn scope_label(rule: &LongTermRule) -> &'static str {
+    if rule.worktree.is_some() { "仅本工作树" } else { "全项目" }
+}
+
+fn read_command(project: &ProjectConfig, source_ref: &str) -> String {
+    let command = current_injected_command();
+    match parse_source_ref_blocks(source_ref) {
+        Some((path, blocks)) => format!(
+            "`{command} read --project \"{}\" --target \"{path}\" --around-block {}`",
+            project.id,
+            blocks.last().map(String::as_str).unwrap_or("U1")
+        ),
+        None => format!("出处 {source_ref}"),
+    }
+}
+
+/// One constraint with its evidence: the whole message, or a window and a read command.
+fn render_constraint(store: &ProjectStore, project: &ProjectConfig, rule: &LongTermRule, head: &str) -> String {
+    let (excerpt, cut) = evidence_excerpt(store, rule, EXCERPT_CHARS);
+    let tail = if cut { format!("（已截断，全文 {}）", read_command(project, &rule.source_ref)) } else { String::new() };
+    format!("- {head}{} v{} {}（{}）\n  原话：「{excerpt}」{tail}", rule.id, rule.version, rule.text, scope_label(rule))
+}
+
+/// The rules block of the startup note (docs/MEMORY_RULES.md §4).
+pub(crate) fn render_rules(store: &ProjectStore, project: &ProjectConfig, meta: &IndexMeta, worktree: Option<&str>) -> String {
+    let visible = visible_rules(meta, worktree);
+    let (constraints, principles): (Vec<_>, Vec<_>) =
+        visible.into_iter().partition(|r| r.level == RuleLevel::Constraint);
+    let mut out = String::from("【项目硬约束】必须遵守，以用户原话为准：");
+    if constraints.is_empty() {
+        out.push_str("暂无。");
+    }
+    let mut used = 0;
+    let mut overflow = Vec::new();
+    for rule in constraints {
+        // The most recent constraint is always shown in full; once one does not fit,
+        // every older one is listed by title so the order stays "newest first".
+        let entry = overflow.is_empty().then(|| render_constraint(store, project, rule, ""));
+        let len = entry.as_ref().map_or(0, |e| e.chars().count());
+        if let Some(entry) = entry.filter(|_| used == 0 || used + len <= CONSTRAINT_BUDGET) {
+            used += len;
+            out.push('\n');
+            out.push_str(&entry);
+        } else {
+            overflow.push(format!(
+                "- {} v{} {}（{}）原话 {}",
+                rule.id, rule.version, rule.text, scope_label(rule), read_command(project, &rule.source_ref)
+            ));
+        }
+    }
+    if !overflow.is_empty() {
+        out.push_str(&format!("\n另有 {} 条硬约束因篇幅未展开原话，同样必须遵守：\n{}", overflow.len(), overflow.join("\n")));
+    }
+    if !principles.is_empty() {
+        let titles: Vec<_> = principles.iter().map(|r| format!("{} {}", r.id, r.text)).collect();
+        out.push_str(&format!("\n【长期原则】{}（原话用 `rules` 或 `read` 查看）", titles.join("；")));
+    }
+    out
+}
+
+/// What changed in the rules `seen` by a session; empty when nothing did.
+pub(crate) fn render_rule_changes(
+    store: &ProjectStore,
+    project: &ProjectConfig,
+    meta: &IndexMeta,
+    seen: &[SeenRule],
+    worktree: Option<&str>,
+    removals_only: bool,
+) -> (String, Vec<SeenRule>) {
+    let visible = visible_rules(meta, worktree);
+    let now = seen_rules(&visible);
+    let unchanged = now.len() == seen.len() && now.iter().all(|r| seen.contains(r));
+    if unchanged {
+        return (String::new(), now);
+    }
+    let mut lines = vec!["[Tbrain 项目规则更新] 本会话开始后规则有变化，以下列内容为准：".to_string()];
+    let mut used = 0;
+    for rule in visible.iter().filter(|_| !removals_only) {
+        let before = seen.iter().find(|s| s.id == rule.id);
+        let head = match before {
+            None => "新增 ".to_string(),
+            Some(s) if s.version != rule.version || s.level != rule.level => format!("已修订 原 v{} → ", s.version),
+            Some(_) => continue,
+        };
+        if rule.level == RuleLevel::Constraint && used <= CONSTRAINT_BUDGET {
+            let entry = render_constraint(store, project, rule, &head);
+            used += entry.chars().count();
+            lines.push(entry);
+        } else if rule.level == RuleLevel::Constraint {
+            let read = read_command(project, &rule.source_ref);
+            lines.push(format!("- {head}{} v{} {}（{}）原话 {read}", rule.id, rule.version, rule.text, scope_label(rule)));
+        } else {
+            lines.push(format!("- {head}{} v{} {}（{} · {}）", rule.id, rule.version, rule.text, rule.level.label(), scope_label(rule)));
+        }
+    }
+    for gone in seen.iter().filter(|s| !now.iter().any(|r| r.id == s.id)) {
+        // The title this session saw, not one written for another worktree.
+        let seen_title = meta.retired_rules.iter()
+            .find(|r| r.id == gone.id && r.version == gone.version)
+            .map(|r| r.text.as_str());
+        let line = match meta.rules.iter().find(|r| r.id == gone.id) {
+            Some(r) if r.level == RuleLevel::Decision => format!(
+                "- {} 已改为普通决定，不再作为约束或原则显示：{}", r.id, seen_title.unwrap_or(&r.text)
+            ),
+            Some(r) => format!("- {} 已不再适用于本工作树：{}", r.id, seen_title.unwrap_or(&r.text)),
+            None => format!("- {} 已撤销，不再适用：{}", gone.id, seen_title.unwrap_or("")),
+        };
+        lines.push(line);
+    }
+    if lines.len() == 1 {
+        return (String::new(), now);
+    }
+    (lines.join("\n"), now)
 }
 
 fn wrap_host_output(host: &str, event: &str, text: &str) -> Value {

@@ -8,20 +8,16 @@ use std::io::{self, Read};
 use std::path::PathBuf;
 use tbrain_core::config::{config_path, load_config, save_config, TbrainConfig};
 use tbrain_core::contract::write_default_contract;
-use tbrain_core::dream::{
-    ensure_dreaming_enabled, run_dream_all, test_llm_connection, DreamMode, DreamOptions,
-};
-use tbrain_core::flag::{record_flag, FlagRequest};
 use tbrain_core::hook::handle_hook;
 use tbrain_core::hosts::{connect_host, disconnect_host, status_all, ALL_HOSTS};
 use tbrain_core::role::role_and_caller;
-use tbrain_core::rules::{render_rules_text, resolve_effective_rules, review_candidate_rule};
-use tbrain_core::scheduler::{query_windows_schedule, sync_windows_schedule};
+use tbrain_core::rules::{render_rules_text, resolve_effective_rules};
+use tbrain_core::ruleops::{apply_rule_request, RuleOp, RuleRequest, RuleScope};
 use tbrain_core::search::{
     list_facts, list_sessions, read_memory_batch, search_memory, FactsRequest, ListRequest,
     ReadBatchItem, ReadRequest, SearchRequest,
 };
-use tbrain_core::storage::{ChangeKind, ProjectStore};
+use tbrain_core::storage::{ProjectStore, RuleLevel};
 use tbrain_core::usage::{message_kind, summarize, Usage};
 use tbrain_core::verify::{
     approve_ratchet, install_git_pre_commit, remove_git_pre_commit, resolve_project_and_repo,
@@ -55,60 +51,49 @@ enum Commands {
         #[arg(long)]
         event: String,
     },
-    /// 确定性变更打标（冲突 / 新增长期规则 / 撤销），立即可见
+    /// 记录长期规则的新增、修订或撤销，立即生效（规格见 docs/MEMORY_RULES.md）
     Flag {
         #[arg(long)]
         project: String,
-        #[arg(long, default_value = "conflict")]
-        kind: String,
+        /// 本会话的宿主键，见 Tbrain 启动提示；找不到该会话时报错，不改用其他会话
         #[arg(long)]
-        host_key: Option<String>,
+        host_key: String,
+        #[arg(long, value_parser = ["add", "supersede", "retire"])]
+        op: String,
+        /// 用户原话中表明这项要求的一段原文（逐字）
         #[arg(long)]
-        round: Option<u32>,
+        quote: Option<String>,
+        /// 依据所在的用户消息块，默认本会话最后一条用户消息
+        #[arg(long, value_name = "U<n>", conflicts_with = "reuse_evidence")]
+        block: Option<String>,
+        /// 沿用目标规则原有的依据，用来纠正记错的标题、级别或范围
         #[arg(long)]
-        target_rule: Option<String>,
-        #[arg(long, value_name = "CHG_ID")]
-        supersedes: Option<String>,
+        reuse_evidence: bool,
+        #[arg(long, value_parser = ["constraint", "principle", "decision"])]
+        level: Option<String>,
+        #[arg(long, value_parser = ["project", "worktree"])]
+        scope: Option<String>,
+        /// 短标题，仅用于导航
         #[arg(long)]
-        note: Option<String>,
+        title: Option<String>,
+        #[arg(long, value_name = "R<n>")]
+        target: Option<String>,
+        /// 你看到的目标规则版本；与当前版本不符时拒绝修改
+        #[arg(long)]
+        base_version: Option<u32>,
+        #[arg(long)]
+        json: bool,
     },
-    /// 从会话 Markdown 检查或重建待合并变更与审批结果
+    /// 从会话 Markdown 里的决定记录检查或重建规则索引
     Reindex {
         #[arg(long)]
         project: String,
         /// 只读比较（默认）
-        #[arg(long, conflicts_with_all = ["write", "migrate"])]
+        #[arg(long, conflicts_with = "write")]
         check: bool,
-        /// 备份将覆盖的待办和索引文件后按 Markdown 写回，默认拒绝有损差异
-        #[arg(long, conflicts_with = "migrate")]
+        /// 先备份，再按决定记录写回规则索引
+        #[arg(long)]
         write: bool,
-        /// 备份会话并从旧 pending.json 追加缺失字段，仅 Markdown 待合并的歧义项默认保留
-        #[arg(long)]
-        migrate: bool,
-        /// 与 --migrate 同用，将确认已处理的歧义项补录为 MERGED，省略 ID 时处理全部歧义项
-        #[arg(long, requires = "migrate", conflicts_with_all = ["write", "check"],
-            num_args = 0..=1, value_delimiter = ',', value_name = "chg_id,...", action = clap::ArgAction::Set,
-            value_parser = clap::builder::NonEmptyStringValueParser::new())]
-        resolve_legacy: Option<Vec<String>>,
-        /// 与 --write 同用，有损差异也按 Markdown 覆盖（会先备份）
-        #[arg(long, requires = "write")]
-        force: bool,
-        #[arg(long)]
-        json: bool,
-    },
-    /// [已冻结] 手动或定时触发统一 Dreaming 整理管线（默认单轮结构化提炼 + 遇未解 pending 按需升级工具循环；fast-batch 仅跑单轮提炼）
-    #[command(hide = true)]
-    Dream {
-        #[arg(long)]
-        project: Option<String>,
-        #[arg(long)]
-        force: bool,
-        #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u32).range(1..))]
-        batch_size: u32,
-        #[arg(long, default_value_t = 0)]
-        max_batches: usize,
-        #[arg(long, default_value = "agent", value_parser = ["agent", "fast-batch"])]
-        mode: String,
         #[arg(long)]
         json: bool,
     },
@@ -116,7 +101,7 @@ enum Commands {
     Connect { host: String },
     /// 清爽断开指定宿主（仅移除 Tbrain 块，零残留）
     Disconnect { host: String },
-    /// 查看五端接入状态与定时任务状态
+    /// 查看各宿主接入状态
     Status {
         #[arg(long)]
         json: bool,
@@ -131,32 +116,12 @@ enum Commands {
         #[command(subcommand)]
         action: ProjectAction,
     },
-    /// 查看或配置模型与记忆根目录
+    /// 查看或修改记忆根目录
     Config {
         #[arg(long)]
         memory_root: Option<String>,
-        #[arg(long)]
-        base_url: Option<String>,
-        #[arg(long)]
-        api_key: Option<String>,
-        #[arg(long)]
-        model: Option<String>,
-        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
-        timeout_secs: Option<u64>,
-        #[arg(long)]
-        test_llm: bool,
     },
-    /// [已冻结] 同步或查询 Windows 夜间定时整理任务（冻结期间仅允许关闭）
-    #[command(hide = true)]
-    Schedule {
-        #[arg(long)]
-        enable: Option<bool>,
-        #[arg(long)]
-        time: Option<String>,
-        #[arg(long)]
-        run_on_boot: Option<bool>,
-    },
-    /// 查看某项目的长期规则与待合并变更
+    /// 查看某项目的长期规则、退役规则与会话目录
     Inspect {
         project: String,
         #[arg(long)]
@@ -175,7 +140,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// 搜索会话、事实、长期规则和待合并变更
+    /// 搜索会话原话、事实与长期规则（命中的原话会标出对应规则是否现行）
     Search {
         #[arg(long)]
         project: String,
@@ -252,10 +217,6 @@ enum Commands {
         cwd: Option<String>,
         #[arg(long)]
         json: bool,
-        #[arg(long, value_name = "ID", conflicts_with = "reject")]
-        approve: Option<String>,
-        #[arg(long, value_name = "ID")]
-        reject: Option<String>,
     },
     /// 运行确定性门禁、结构防长歪扫描与单向棘轮验货，生成验货证据单
     Verify {
@@ -387,32 +348,21 @@ fn run() -> Result<()> {
                 .unwrap_or_else(|_| serde_json::json!({}));
             println!("{}", serde_json::to_string(&out)?);
         }
-        Commands::Reindex { project, write, migrate, resolve_legacy, force, json, .. } => {
-            use tbrain_core::reindex::{reindex_with_resolution, Mode};
+        Commands::Reindex { project, write, json, .. } => {
+            use tbrain_core::reindex::{reindex, Mode};
             let store = project_store(&load_config()?, &project)?;
-            let mode = if write { Mode::Write } else if migrate { Mode::Migrate } else { Mode::Check };
-            let report = reindex_with_resolution(&store, mode, force, resolve_legacy.as_deref())?;
+            let mode = if write { Mode::Write } else { Mode::Check };
+            let report = reindex(&store, mode)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 let result = match mode {
                     Mode::Check => "只读检查",
-                    Mode::Write => "已写回，以下为写前差异",
-                    Mode::Migrate => "已迁移，以下为剩余差异",
+                    Mode::Write => "已按决定记录写回，以下为写前差异",
                 };
-                println!("{result}。待合并 {} 条，审批与退役 {} 条，补充 {} 条，差异 {} 项",
-                    report.pending_count, report.decisions.len(), report.migrated, report.differences.len());
-                for (label, diffs) in [
-                    ("有损差异", report.lossy_differences.as_slice()),
-                    ("增补差异", report.additive_differences.as_slice()),
-                    ("其他差异", report.other_differences()),
-                ] {
-                    if !diffs.is_empty() {
-                        println!("{label}（{} 项）", diffs.len());
-                        for diff in diffs {
-                            println!("- {diff}");
-                        }
-                    }
+                println!("{result}。决定记录 {} 条，差异 {} 项", report.decisions.len(), report.differences.len());
+                for diff in &report.differences {
+                    println!("- {diff}");
                 }
                 for backup in report.backups {
                     println!("备份 {backup}");
@@ -421,63 +371,60 @@ fn run() -> Result<()> {
         }
         Commands::Flag {
             project,
-            kind,
             host_key,
-            round,
-            target_rule,
-            supersedes,
-            note,
+            op,
+            quote,
+            block,
+            reuse_evidence,
+            level,
+            scope,
+            title,
+            target,
+            base_version,
+            json,
         } => with_usage("flag", &project, |cfg, usage, output| {
-            let change_kind = match kind.to_ascii_lowercase().as_str() {
-                "new" | "new_rule" => ChangeKind::NewRule,
-                "revoke" | "delete" => ChangeKind::Revoke,
-                _ => ChangeKind::Conflict,
-            };
-            let chg = record_flag(
-                cfg,
-                FlagRequest {
-                    project_id: project.clone(),
-                    kind: change_kind,
-                    host_key,
-                    round_override: round,
-                    target_rule,
-                    supersedes,
-                    note,
+            let request = RuleRequest {
+                project_id: project.clone(),
+                host_key,
+                op: match op.as_str() {
+                    "add" => RuleOp::Add,
+                    "supersede" => RuleOp::Supersede,
+                    _ => RuleOp::Retire,
                 },
-            )?;
+                quote,
+                block,
+                reuse_evidence,
+                level: level.map(|level| match level.as_str() {
+                    "constraint" => RuleLevel::Constraint,
+                    "decision" => RuleLevel::Decision,
+                    _ => RuleLevel::Principle,
+                }),
+                scope: scope.map(|scope| match scope.as_str() {
+                    "worktree" => RuleScope::Worktree,
+                    _ => RuleScope::Project,
+                }),
+                title,
+                target,
+                base_version,
+                cwd: std::env::current_dir().ok(),
+            };
+            let outcome = apply_rule_request(cfg, &request)?;
             usage.set_counts(1, 1);
-            writeln!(output, "{}", serde_json::to_string_pretty(&chg)?)?;
+            if json {
+                writeln!(output, "{}", serde_json::to_string_pretty(&outcome)?)?;
+            } else {
+                let r = &outcome.rule;
+                let scope = r.worktree.as_deref().map_or("全项目".into(), |w| format!("仅工作树 {w}"));
+                let line = match outcome.action {
+                    "add" => format!("已新增 {} v{}（{} · {scope}）：{}", r.id, r.version, r.level.label(), r.text),
+                    "supersede" => format!("已修订 {} → v{}（{} · {scope}）：{}", r.id, r.version, r.level.label(), r.text),
+                    "retire" => format!("已撤销 {} v{}：{}", r.id, r.version, r.text),
+                    _ => format!("已有相同规则 {} v{}，未重复记录：{}", r.id, r.version, r.text),
+                };
+                writeln!(output, "{line}\n依据 {}", r.source_ref)?;
+            }
             Ok(())
         })?,
-        Commands::Dream {
-            project,
-            force,
-            batch_size,
-            max_batches,
-            mode,
-            json,
-        } => {
-            ensure_dreaming_enabled()?;
-            let cfg = load_config()?;
-            let opts = DreamOptions {
-                project_id: project,
-                force,
-                batch_size: batch_size as usize,
-                max_batches,
-                mode: if mode == "fast-batch" {
-                    DreamMode::FastBatch
-                } else {
-                    DreamMode::Agent
-                },
-                ..Default::default()
-            };
-            let reports = run_dream_all(&cfg, &opts, |ev| {
-                if !json {
-                    eprintln!("[{:>3}%] {}", ev.percent, ev.message);
-                }
-            })?;
-            println!("{}", serde_json::to_string_pretty(&reports)?);
-        }
         Commands::Connect { host } => {
             let exe = current_exe();
             if host.eq_ignore_ascii_case("all") {
@@ -506,7 +453,6 @@ fn run() -> Result<()> {
         Commands::Status { json } => {
             let exe = current_exe();
             let hosts = status_all(&exe);
-            let sched = query_windows_schedule();
             let cfg = load_config()?;
             if json {
                 println!(
@@ -515,14 +461,12 @@ fn run() -> Result<()> {
                         "version": tbrain_core::VERSION,
                         "memory_root": cfg.memory_root,
                         "projects": cfg.projects.len(),
-                        "hosts": hosts,
-                        "schedule": sched
+                        "hosts": hosts
                     }))?
                 );
             } else {
                 println!("Tbrain V2 ({})", tbrain_core::VERSION);
                 println!("记忆根目录: {}", cfg.memory_root.display());
-                println!("定时整理: {}", sched.detail);
                 for h in hosts {
                     let mark = match (h.connected, h.status.as_str()) {
                         (true, "stale") => "[需修复]",
@@ -555,34 +499,11 @@ fn run() -> Result<()> {
                 }
             }
         }
-        Commands::Config {
-            memory_root,
-            base_url,
-            api_key,
-            model,
-            timeout_secs,
-            test_llm,
-        } => {
+        Commands::Config { memory_root } => {
             let mut cfg = load_config()?;
             let mut changed = false;
             if let Some(m) = memory_root {
                 cfg.memory_root = PathBuf::from(m);
-                changed = true;
-            }
-            if let Some(u) = base_url {
-                cfg.llm.base_url = u;
-                changed = true;
-            }
-            if let Some(k) = api_key {
-                cfg.llm.api_key = k;
-                changed = true;
-            }
-            if let Some(m) = model {
-                cfg.llm.model = m;
-                changed = true;
-            }
-            if let Some(seconds) = timeout_secs {
-                cfg.llm.timeout_secs = seconds;
                 changed = true;
             }
             if changed {
@@ -592,36 +513,7 @@ fn run() -> Result<()> {
                 }
                 save_config(&cfg)?;
             }
-            if test_llm {
-                let msg = test_llm_connection(&cfg.llm)?;
-                println!("{}", serde_json::json!({ "ok": true, "message": msg }));
-            } else {
-                cfg.llm.api_key.clear();
-                println!("{}", serde_json::to_string_pretty(&cfg)?);
-            }
-        }
-        Commands::Schedule {
-            enable,
-            time,
-            run_on_boot,
-        } => {
-            let mut cfg = load_config()?;
-            if let Some(e) = enable {
-                cfg.dream_schedule.enabled = e;
-            }
-            if cfg.dream_schedule.enabled {
-                // 冻结期间只允许关闭定时任务
-                ensure_dreaming_enabled()?;
-            }
-            if let Some(t) = time {
-                cfg.dream_schedule.time = t;
-            }
-            if let Some(b) = run_on_boot {
-                cfg.dream_schedule.run_on_boot = b;
-            }
-            save_config(&cfg)?;
-            let status = sync_windows_schedule(&current_exe(), &cfg.dream_schedule)?;
-            println!("{}", serde_json::to_string_pretty(&status)?);
+            println!("{}", serde_json::to_string_pretty(&cfg)?);
         }
         Commands::Inspect { project, json } => {
             let cfg = load_config()?;
@@ -633,7 +525,6 @@ fn run() -> Result<()> {
             let store = ProjectStore::new(&cfg.memory_root, &proj.id, &proj.name);
             store.ensure_initialized()?;
             let meta = store.load_index_meta()?;
-            let pending = store.load_pending()?;
             if json {
                 println!(
                     "{}",
@@ -642,7 +533,6 @@ fn run() -> Result<()> {
                         "index_path": store.index_path(),
                         "rules": meta.rules,
                         "retired_rules": meta.retired_rules,
-                        "pending": pending,
                         "sessions": meta.sessions
                     }))?
                 );
@@ -747,18 +637,6 @@ fn run() -> Result<()> {
                 }
                 for rule in result.matched_rules {
                     writeln!(output, "[长期规则] {} ({})", rule.text, rule.source_ref)?;
-                }
-                for pending in result.matched_pending {
-                    let label = pending.superseded_by.map_or_else(
-                        || "[待合并]".into(),
-                        |id| format!("[待合并 · 已被 {id} 取代，勿用]"),
-                    );
-                    writeln!(
-                        output,
-                        "{label} {} {}",
-                        pending.source,
-                        pending.change.note.as_deref().unwrap_or("")
-                    )?;
                 }
                 if !result.unexpanded_sessions.is_empty() {
                     writeln!(output, "\n后续页会话")?;
@@ -892,17 +770,8 @@ fn run() -> Result<()> {
             }
             Ok(())
         })?,
-        Commands::Rules {
-            project,
-            cwd,
-            json,
-            approve,
-            reject,
-        } => with_usage("rules", &project, |cfg, usage, output| {
+        Commands::Rules { project, cwd, json } => with_usage("rules", &project, |cfg, usage, output| {
             let cwd_path = cwd.as_deref().map(std::path::Path::new);
-            if let Some(id) = approve.as_deref().or(reject.as_deref()) {
-                review_candidate_rule(cfg, &project, cwd_path, id, approve.is_some())?;
-            }
             let report = resolve_effective_rules(cfg, &project, cwd_path)?;
             usage.set_counts(report.effective_rules.len(), report.effective_rules.len());
             if json {
@@ -981,29 +850,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn flag_accepts_supersedes_for_a_revoke_without_replacement() {
+    fn flag_parses_a_supersede_and_rejects_unknown_ops_or_mixed_evidence() {
         let cli = Cli::try_parse_from([
-            "tbrain",
-            "flag",
-            "--project",
-            "demo",
-            "--kind",
-            "revoke",
-            "--supersedes",
-            "chg_old",
+            "tbrain", "flag", "--project", "demo", "--host-key", "codex:s1", "--op", "supersede",
+            "--target", "R3", "--base-version", "2", "--quote", "以后都用 pwsh", "--title", "脚本用 pwsh",
         ])
         .unwrap();
-        let Commands::Flag {
-            kind,
-            target_rule,
-            supersedes,
-            ..
-        } = cli.command
-        else {
+        let Commands::Flag { op, target, base_version, quote, .. } = cli.command else {
             panic!("expected flag command");
         };
-        assert_eq!(kind, "revoke");
-        assert_eq!(target_rule, None);
-        assert_eq!(supersedes.as_deref(), Some("chg_old"));
+        assert_eq!((op.as_str(), target.as_deref(), base_version), ("supersede", Some("R3"), Some(2)));
+        assert_eq!(quote.as_deref(), Some("以后都用 pwsh"));
+        let base = ["tbrain", "flag", "--project", "demo", "--host-key", "codex:s1"];
+        assert!(Cli::try_parse_from(["tbrain", "flag", "--project", "demo", "--op", "add"]).is_err());
+        assert!(Cli::try_parse_from([&base[..], &["--op", "new"]].concat()).is_err());
+        assert!(Cli::try_parse_from(
+            [&base[..], &["--op", "retire", "--block", "U2", "--reuse-evidence"]].concat()
+        )
+        .is_err());
     }
 }

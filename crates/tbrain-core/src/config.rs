@@ -12,10 +12,6 @@ pub struct TbrainConfig {
     #[serde(default)]
     pub projects: Vec<ProjectConfig>,
     #[serde(default)]
-    pub llm: LlmConfig,
-    #[serde(default)]
-    pub dream_schedule: ScheduleConfig,
-    #[serde(default)]
     pub role_policy: RolePolicy,
 }
 
@@ -28,8 +24,6 @@ impl Default for TbrainConfig {
         Self {
             memory_root: default_memory_root(),
             projects: Vec::new(),
-            llm: LlmConfig::default(),
-            dream_schedule: ScheduleConfig::default(),
             role_policy: RolePolicy::default(),
         }
     }
@@ -43,81 +37,16 @@ pub struct ProjectConfig {
     pub paths: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LlmConfig {
-    #[serde(default = "default_base_url")]
-    pub base_url: String,
-    #[serde(default)]
-    pub api_key: String,
-    #[serde(default = "default_model")]
-    pub model: String,
-    #[serde(default = "default_timeout_secs")]
-    pub timeout_secs: u64,
-}
-
-fn default_base_url() -> String {
-    "http://127.0.0.1:4000/v1".to_string()
-}
-
-fn default_model() -> String {
-    "deepseek-v4.1-flash".to_string()
-}
-
-fn default_timeout_secs() -> u64 {
-    90
-}
-
-impl Default for LlmConfig {
-    fn default() -> Self {
-        Self {
-            base_url: default_base_url(),
-            api_key: String::new(),
-            model: default_model(),
-            timeout_secs: default_timeout_secs(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ScheduleConfig {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default = "default_schedule_time")]
-    pub time: String,
-    #[serde(default = "default_true")]
-    pub run_on_boot: bool,
-    #[serde(default = "default_grace_mins")]
-    pub active_session_grace_mins: u64,
-}
-
 fn default_true() -> bool {
     true
-}
-
-fn default_schedule_time() -> String {
-    "23:30".to_string()
-}
-
-fn default_grace_mins() -> u64 {
-    15
-}
-
-impl Default for ScheduleConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            time: default_schedule_time(),
-            run_on_boot: true,
-            active_session_grace_mins: default_grace_mins(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RolePolicy {
     #[serde(default = "default_true")]
     pub ignore_subprocesses: bool,
-    #[serde(default)]
+    /// Subagents see the project's constraints (they never write memory).
+    #[serde(default = "default_true")]
     pub worker_read_rules: bool,
 }
 
@@ -125,7 +54,7 @@ impl Default for RolePolicy {
     fn default() -> Self {
         Self {
             ignore_subprocesses: true,
-            worker_read_rules: false,
+            worker_read_rules: true,
         }
     }
 }
@@ -268,7 +197,30 @@ impl TbrainConfig {
                 }
             }
         }
-        best.map(|(p, _)| p)
+        best.map(|(p, _)| p).or_else(|| self.project_sharing_repository(cwd))
+    }
+
+    /// A worktree of a registered repository belongs to that project wherever it lives.
+    /// Only a path registered as a worktree's top directory claims its repository, so
+    /// registering a subfolder never pulls in the rest of a larger repository.
+    fn project_sharing_repository(&self, cwd: &str) -> Option<&ProjectConfig> {
+        let here = crate::gitinfo::worktree_of(Path::new(cwd.trim()))?;
+        let mut same_repo = None;
+        for proj in &self.projects {
+            for p in &proj.paths {
+                let path = Path::new(p.trim());
+                let Some(w) = crate::gitinfo::worktree_of(path) else { continue };
+                if w.common_dir != here.common_dir || !path.canonicalize().is_ok_and(|p| p == w.top) {
+                    continue;
+                }
+                // A project registered for this very worktree wins over its siblings.
+                if w.top == here.top {
+                    return Some(proj);
+                }
+                same_repo.get_or_insert(proj);
+            }
+        }
+        same_repo
     }
 
     pub fn project_memory_dir(&self, project_id: &str) -> PathBuf {
@@ -335,5 +287,44 @@ mod tests {
         assert_eq!(found_root.name, "Root");
 
         assert!(cfg.resolve_project_for_cwd(r"D:\Work2\Foo").is_none());
+    }
+
+    fn fake_repo(root: &Path, name: &str) -> PathBuf {
+        let repo = root.join(name);
+        std::fs::create_dir_all(repo.join(".git").join("worktrees")).unwrap();
+        std::fs::write(repo.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        repo
+    }
+
+    fn fake_worktree(root: &Path, repo: &Path, name: &str) -> PathBuf {
+        let admin = repo.join(".git").join("worktrees").join(name);
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+        std::fs::write(admin.join("HEAD"), format!("ref: refs/heads/{name}\n")).unwrap();
+        let dir = root.join(name);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        dir
+    }
+
+    // MEMORY_RULES S14, S15
+    #[test]
+    fn linked_worktrees_of_a_registered_repository_resolve_to_its_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = fake_repo(&root, "app");
+        let sibling = fake_worktree(&root, &repo, "app-v2");
+        let other = fake_repo(&root, "other");
+        let other_wt = fake_worktree(&root, &other, "other-wt");
+        let mut cfg = TbrainConfig::default();
+        cfg.upsert_project("App".into(), vec![repo.display().to_string()]);
+        // A registered subfolder must not claim the rest of its repository.
+        cfg.upsert_project("Docs".into(), vec![other.join("docs").display().to_string()]);
+        std::fs::create_dir_all(other.join("docs")).unwrap();
+
+        let found = cfg.resolve_project_for_cwd(&sibling.join("src").display().to_string());
+        assert_eq!(found.map(|p| p.name.as_str()), Some("App"));
+        assert!(cfg.resolve_project_for_cwd(&other_wt.display().to_string()).is_none());
+        assert!(cfg.resolve_project_for_cwd(&root.join("app-v3").display().to_string()).is_none());
     }
 }

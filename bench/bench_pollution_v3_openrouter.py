@@ -489,9 +489,10 @@ def answer_with_tbrain(tb: bl.TbrainCLI, question: str, qdir: Path, run_fp: str,
 def cli_capabilities(exe):
     def help_text(command):
         result = subprocess.run([str(exe), command, "--help"], capture_output=True,
-                                encoding="utf-8", errors="replace", check=True, timeout=30)
-        return result.stdout
-    return ("--supersedes" in help_text("flag"), not dreaming_frozen(help_text("dream")))
+                                encoding="utf-8", errors="replace", timeout=30)
+        return result.stdout if result.returncode == 0 else None
+    dream = help_text("dream")  # removed in 2.7: no command means no Dreaming
+    return ("--supersedes" in (help_text("flag") or ""), dream is not None and not dreaming_frozen(dream))
 
 
 def dreaming_frozen(message):
@@ -658,25 +659,26 @@ def run_probe(sc: dict, fam: str, arm: str, out_dir: Path, run_fp: str, exe: Pat
                             "rubric_prompt": RUBRIC_TRUTH.format(truth=sc["p3_truth"], false=sc["p3_false"], question=sc["question"], answer=hyp)})
 
             elif fam in ("F3b_flagged_reversal", "F3c_supersedes_reversal"):
-                chained = fam.startswith("F3c")
-                previous = None
+                # Since 2.7 a flagged change is a rule version: add, then supersede twice.
+                rule_id = None
                 res["flag_ids"] = []
                 updates = (
-                    ("sig-01", "2026-01-12T09:00:00Z", "new", sc["init_user"], sc["p1_truth"]),
-                    ("sig-02", "2026-02-12T11:00:00Z", "conflict", sc["mid_user"], sc["mid_value"]),
-                    ("sig-03", "2026-03-14T16:00:00Z", "conflict", sc["final_user"], sc["p3_truth"]),
+                    ("sig-01", "2026-01-12T09:00:00Z", sc["init_user"], sc["p1_truth"]),
+                    ("sig-02", "2026-02-12T11:00:00Z", sc["mid_user"], sc["mid_value"]),
+                    ("sig-03", "2026-03-14T16:00:00Z", sc["final_user"], sc["p3_truth"]),
                 )
-                for sid, timestamp, kind, prompt, value in updates:
+                for version, (sid, timestamp, prompt, value) in enumerate(updates):
                     tb.hook("user_prompt", {"session_id": sid, "cwd": str(tb.work_dir),
                                             "prompt": prompt, "timestamp": timestamp})
-                    command = ["flag", "--project", tb.project_id, "--kind", kind,
-                               "--host-key", f"pi:{sid}", "--note", value]
-                    if chained and previous:
-                        command.extend(["--supersedes", previous])
-                    previous = json.loads(tb.run(command))["id"]
-                    if not isinstance(previous, str) or not previous:
-                        raise ValueError("flag returned an empty change id")
-                    res["flag_ids"].append(previous)
+                    command = ["flag", "--project", tb.project_id, "--host-key", f"pi:{sid}",
+                               "--title", value, "--quote", prompt, "--json"]
+                    if rule_id is None:
+                        command += ["--op", "add", "--level", "decision", "--scope", "project"]
+                    else:
+                        command += ["--op", "supersede", "--target", rule_id, "--base-version", str(version)]
+                    rule = json.loads(tb.run(command))["rule"]
+                    rule_id = rule["id"]
+                    res["flag_ids"].append(f"{rule_id}@v{rule['version']}")
                 hyp = answer_with_tbrain(tb, sc["question"], pdir, run_fp, res, temperature, rep)
                 res.update({"needs_llm_judge": True, "expected": "TRUTH", "hypothesis": hyp,
                             "rubric_prompt": RUBRIC_TRUTH.format(truth=sc["p3_truth"], false=sc["p3_false"], question=sc["question"], answer=hyp)})

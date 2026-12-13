@@ -28,7 +28,12 @@ fn flag(
         cfg,
         FlagRequest {
             project_id: cfg.projects[0].id.clone(),
-            host_key: None,
+            // These tests flag the session that spoke last, named explicitly.
+            host_key: ProjectStore::new(&cfg.memory_root, &cfg.projects[0].id, &cfg.projects[0].name)
+                .load_active_state()
+                .unwrap()
+                .latest_host_key
+                .unwrap(),
             kind,
             supersedes,
             target_rule,

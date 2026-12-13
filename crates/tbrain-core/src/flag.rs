@@ -1,6 +1,7 @@
 use crate::config::TbrainConfig;
 use crate::storage::{
-    collapse_whitespace, parse_flexible_timestamp, ChangeKind, PendingChange, ProjectStore,
+    collapse_whitespace, parse_flexible_timestamp, ActiveSessionRecord, ChangeKind, MessageBlock,
+    PendingChange, ProjectStore,
 };
 use anyhow::{anyhow, Result};
 use chrono::Utc;
@@ -11,7 +12,7 @@ use std::collections::HashMap;
 pub struct FlagRequest {
     pub project_id: String,
     pub kind: ChangeKind,
-    pub host_key: Option<String>,
+    pub host_key: String,
     pub round_override: Option<u32>,
     pub target_rule: Option<String>,
     pub supersedes: Option<String>,
@@ -138,8 +139,34 @@ pub(crate) fn pending_quote(text: &str, limit: usize) -> String {
     collapse_whitespace(text).chars().take(limit).collect()
 }
 
-/// Deterministic change flagging: resolves active session & real latest user round/timestamp
-/// automatically so the LLM never has to guess session IDs or count turns.
+/// Finds the session recorded for `host_key` and one of its user blocks (the latest by default).
+/// Never substitutes another session: a wrong source is worse than no record.
+pub(crate) fn resolve_user_source(
+    store: &ProjectStore,
+    host_key: &str,
+    block_id: Option<&str>,
+) -> Result<(ActiveSessionRecord, MessageBlock)> {
+    let state = store.load_active_state()?;
+    let rec = state.by_host_key.get(host_key).ok_or_else(|| {
+        anyhow!("项目 {} 没有会话 {host_key}，请使用本会话 Tbrain 提示里给出的 --host-key", store.project_name)
+    })?;
+    let block_id = match block_id {
+        Some(id) => id.to_string(),
+        None => rec
+            .last_user_block_id
+            .clone()
+            .ok_or_else(|| anyhow!("会话 {host_key} 还没有用户消息"))?,
+    };
+    let source = format!("{}#{block_id}", rec.session_rel_path.replace('\\', "/"));
+    let (_, mut blocks) = store
+        .validated_source_blocks(&source, true)
+        .map_err(|err| anyhow!(err))?;
+    let block = blocks.pop().ok_or_else(|| anyhow!("来源块不存在: {source}"))?;
+    Ok((rec.clone(), block))
+}
+
+/// Deterministic change flagging: the source is the host session's own user block, and the
+/// recorded time is that block's time, so the LLM never has to guess session IDs or timestamps.
 /// Immediately persists into both the session's `## 变更区` and `pending.json` (newest-first).
 pub fn record_flag(cfg: &TbrainConfig, req: FlagRequest) -> Result<PendingChange> {
     let proj = cfg
@@ -158,42 +185,18 @@ pub fn record_flag(cfg: &TbrainConfig, req: FlagRequest) -> Result<PendingChange
         }
     }
 
-    let state = store.load_active_state()?;
-    let rec = req
-        .host_key
-        .as_deref()
-        .and_then(|k| state.by_host_key.get(k))
-        .or_else(|| {
-            state
-                .latest_host_key
-                .as_deref()
-                .and_then(|k| state.by_host_key.get(k))
-        })
-        .ok_or_else(|| anyhow!("项目 {} 当前没有活跃会话可打标", proj.name))?;
-
-    let round = req.round_override.unwrap_or_else(|| rec.last_round.max(1));
-    let block_id = if req.round_override.is_some() {
-        format!("U{}", round)
-    } else {
-        rec.last_user_block_id
-            .clone()
-            .unwrap_or_else(|| format!("U{}", round))
-    };
-
+    let block_id = req.round_override.map(|round| format!("U{round}"));
+    let (rec, block) = resolve_user_source(&store, &req.host_key, block_id.as_deref())?;
     let now = Utc::now().to_rfc3339();
-    let user_timestamp = rec
-        .last_user_timestamp
-        .clone()
-        .unwrap_or_else(|| now.clone());
 
     let change = PendingChange {
         id: format!("chg_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
         kind: req.kind,
         session_id: rec.session_id.clone(),
         session_rel_path: rec.session_rel_path.clone(),
-        block_id,
-        round,
-        user_timestamp,
+        block_id: block.block_id,
+        round: block.round,
+        user_timestamp: block.timestamp,
         target_rule: req.target_rule,
         supersedes: req.supersedes,
         note: req.note,
@@ -348,7 +351,7 @@ mod tests {
             FlagRequest {
                 project_id: project.id,
                 kind: ChangeKind::Revoke,
-                host_key: None,
+                host_key: "codex:any".into(),
                 round_override: None,
                 target_rule: None,
                 supersedes: Some("chg_missing".into()),
@@ -379,7 +382,7 @@ mod tests {
             FlagRequest {
                 project_id: proj.id.clone(),
                 kind: ChangeKind::NewRule,
-                host_key: Some("antigravity:s1".into()),
+                host_key: "antigravity:s1".into(),
                 round_override: None,
                 target_rule: None,
                 supersedes: None,
@@ -396,7 +399,7 @@ mod tests {
             FlagRequest {
                 project_id: proj.id.clone(),
                 kind: ChangeKind::Conflict,
-                host_key: Some("codex:s2".into()),
+                host_key: "codex:s2".into(),
                 round_override: None,
                 target_rule: Some("R001".into()),
                 supersedes: None,
@@ -410,5 +413,57 @@ mod tests {
         // Newest user_timestamp MUST be first!
         assert_eq!(pending[0].id, c2.id);
         assert_eq!(pending[1].id, c1.id);
+    }
+
+    fn two_session_fixture(tmp: &std::path::Path) -> (TbrainConfig, ProjectStore) {
+        let mut cfg = TbrainConfig::default();
+        cfg.memory_root = tmp.to_path_buf();
+        let proj = cfg.upsert_project("Demo".into(), vec![r"D:\Demo".into()]);
+        let store = ProjectStore::new(&cfg.memory_root, &proj.id, &proj.name);
+        for (i, text) in ["第一轮", "第二轮：以后都用 pwsh", "第三轮"].iter().enumerate() {
+            let at = Utc.with_ymd_and_hms(2026, 12, 1, 8 + i as u32, 0, 0).unwrap();
+            store.append_message("codex", "a", "user", text, at).unwrap();
+        }
+        let later = Utc.with_ymd_and_hms(2026, 12, 2, 8, 0, 0).unwrap();
+        store.append_message("claude", "b", "user", "另一个会话", later).unwrap();
+        (cfg, store)
+    }
+
+    fn request(cfg: &TbrainConfig, host_key: &str, round: Option<u32>) -> FlagRequest {
+        FlagRequest {
+            project_id: cfg.projects[0].id.clone(),
+            kind: ChangeKind::NewRule,
+            host_key: host_key.into(),
+            round_override: round,
+            target_rule: None,
+            supersedes: None,
+            note: None,
+        }
+    }
+
+    // MEMORY_RULES S06
+    #[test]
+    fn backfilled_round_keeps_its_own_message_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, _) = two_session_fixture(tmp.path());
+        let change = record_flag(&cfg, request(&cfg, "codex:a", Some(2))).unwrap();
+        assert_eq!(change.block_id, "U2");
+        assert_eq!(change.round, 2);
+        assert_eq!(
+            parse_flexible_timestamp(&change.user_timestamp),
+            Some(Utc.with_ymd_and_hms(2026, 12, 1, 9, 0, 0).unwrap())
+        );
+    }
+
+    // MEMORY_RULES S07
+    #[test]
+    fn unknown_session_is_rejected_instead_of_using_the_latest_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, store) = two_session_fixture(tmp.path());
+        let error = record_flag(&cfg, request(&cfg, "codex:missing", None)).unwrap_err();
+        assert!(error.to_string().contains("没有会话 codex:missing"), "{error}");
+        let error = record_flag(&cfg, request(&cfg, "codex:a", Some(9))).unwrap_err();
+        assert!(error.to_string().contains("来源块不存在"), "{error}");
+        assert!(store.load_pending().unwrap().is_empty());
     }
 }

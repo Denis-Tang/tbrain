@@ -61,8 +61,9 @@ enum Commands {
         project: String,
         #[arg(long, default_value = "conflict")]
         kind: String,
+        /// 本会话的宿主键，见 Tbrain 启动提示；找不到该会话时报错，不改用其他会话
         #[arg(long)]
-        host_key: Option<String>,
+        host_key: String,
         #[arg(long)]
         round: Option<u32>,
         #[arg(long)]
@@ -987,12 +988,15 @@ mod tests {
             "flag",
             "--project",
             "demo",
+            "--host-key",
+            "codex:s1",
             "--kind",
             "revoke",
             "--supersedes",
             "chg_old",
         ])
         .unwrap();
+        assert!(Cli::try_parse_from(["tbrain", "flag", "--project", "demo"]).is_err());
         let Commands::Flag {
             kind,
             target_rule,

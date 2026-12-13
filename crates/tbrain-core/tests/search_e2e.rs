@@ -58,7 +58,7 @@ fn search_labels_explicit_ttl_chain_and_fetches_unmatched_tail() {
         let change = record_flag(&cfg, FlagRequest {
             project_id: cfg.projects[0].id.clone(),
             kind: if supersedes.is_some() { ChangeKind::Conflict } else { ChangeKind::NewRule },
-            host_key: Some(format!("pi:{session}")),
+            host_key: format!("pi:{session}"),
             round_override: None,
             target_rule: None,
             supersedes,

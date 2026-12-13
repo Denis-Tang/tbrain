@@ -98,7 +98,7 @@ fn dream_merges_only_the_chain_tail_and_keeps_old_sources_inactive_after_cleanup
         store.append_message("codex", session, "user", text, parse_flexible_timestamp(date).unwrap()).unwrap();
         record_flag(&cfg, FlagRequest {
             project_id: cfg.projects[0].id.clone(), kind,
-            host_key: Some(format!("codex:{session}")), round_override: None,
+            host_key: format!("codex:{session}"), round_override: None,
             target_rule: None, supersedes, note: None,
         }).unwrap()
     };
@@ -164,7 +164,7 @@ fn reindex_does_not_revive_revoked_approval() {
     store.write_index_and_meta(&meta).unwrap();
     crate::rules::review_candidate_rule(&cfg, &store.project_id, None, "R1", true).unwrap();
     let change = record_flag(&cfg, FlagRequest {
-        project_id: store.project_id.clone(), kind: ChangeKind::Revoke, host_key: None,
+        project_id: store.project_id.clone(), kind: ChangeKind::Revoke, host_key: "codex:a".into(),
         round_override: None, target_rule: Some("R1".into()), supersedes: None, note: None,
     }).unwrap();
     let result = update_rules_and_index(&store, &json!({"retire_rules":[{"id":"R1"}]})).unwrap();

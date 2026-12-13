@@ -140,7 +140,7 @@ fn built_in_tiny_dreaming_agent_full_closed_loop() {
         FlagRequest {
             project_id: proj.id.clone(),
             kind: ChangeKind::Conflict,
-            host_key: Some("antigravity:s1".into()),
+            host_key: "antigravity:s1".into(),
             round_override: None,
             target_rule: Some("R001".into()),
             supersedes: None,

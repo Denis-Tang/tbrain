@@ -315,7 +315,10 @@ impl Markdown {
                 });
             }
         }
-        for id in touched {
+        // Replay order, so a rebuilt index lists rules exactly as runtime writes left them.
+        let order = rebuilt.rules.iter().map(|r| r.id.as_str())
+            .chain(touched.iter().copied().filter(|id| !rebuilt.rules.iter().any(|r| r.id == *id)));
+        for id in order.collect::<Vec<_>>() {
             let rule = rebuilt.rules.iter().find(|r| r.id == id);
             let mut found = meta.rules.iter().filter(|r| r.id == id);
             if found.next() != rule || found.next().is_some() {

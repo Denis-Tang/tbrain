@@ -362,7 +362,14 @@ pub(crate) fn apply_decision(meta: &mut IndexMeta, decision: &Decision) {
         meta.rules.retain(|old| old.id != rule.id);
         meta.rules.push(rule.clone());
     }
+    // A version that has already been retired never comes back, whatever order equal or
+    // skewed timestamps put the decisions in.
+    let superseded = |meta: &IndexMeta, rule: &LongTermRule| {
+        meta.retired_rules.iter().any(|old| old.id == rule.id && old.version >= rule.version)
+    };
     match &decision.action {
+        RuleAction::Add { rule } if superseded(meta, rule) => {}
+        RuleAction::Replace { retired, rule } if superseded(meta, rule) => retire(meta, retired),
         RuleAction::Add { rule } | RuleAction::Reinstate { rule } => activate(meta, rule),
         RuleAction::Approve { rule, retired } => {
             for r in retired {
@@ -497,4 +504,36 @@ pub fn render_rules_text(report: &EffectiveRulesReport) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(version: u32) -> LongTermRule {
+        LongTermRule { id: "R1".into(), text: format!("v{version}"), version, ..Default::default() }
+    }
+
+    fn retired(version: u32) -> RetiredRule {
+        RetiredRule { id: "R1".into(), text: format!("v{version}"), version, retired_at: "t".into(), ..Default::default() }
+    }
+
+    fn at(action: RuleAction) -> Decision {
+        Decision { at: Utc::now(), action, reused_evidence: false }
+    }
+
+    #[test]
+    fn replay_order_cannot_revive_a_retired_version() {
+        // Revoke and the add it undoes, replayed in the wrong order.
+        let mut meta = IndexMeta::default();
+        apply_decision(&mut meta, &at(RuleAction::Revoke { retired: retired(1) }));
+        apply_decision(&mut meta, &at(RuleAction::Add { rule: rule(1) }));
+        assert!(meta.rules.is_empty());
+
+        // A later version replayed before the add of v1 still wins.
+        let mut meta = IndexMeta::default();
+        apply_decision(&mut meta, &at(RuleAction::Replace { retired: retired(1), rule: rule(2) }));
+        apply_decision(&mut meta, &at(RuleAction::Add { rule: rule(1) }));
+        assert_eq!(meta.rules, [rule(2)]);
+    }
 }

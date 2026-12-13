@@ -25,7 +25,7 @@
 | `quote` | 依据中的原文片段，仅定位 |
 | `evidence_at` | 那条用户消息的时间 |
 
-决定记录写在依据所在会话的 `## 变更区`，每行 `- [DECISION] {json}`：`add`、`replace`（对应 `supersede`）、`revoke`（对应 `retire`）。
+决定记录写在执行 `flag` 的那个会话的 `## 变更区`，每行 `- [DECISION] {json}`：`add`、`replace`（对应 `supersede`）、`revoke`（对应 `retire`）。
 旧版 `approve` / `reject` / `reinstate` 只读兼容。
 **回放顺序是决定的写入时间 `at`**（写入在项目锁内串行进行），与文件顺序、消息时间无关。
 版本过期而被拒的操作在会话里写一行 `- [CONFLICT] {json}`，只作证据，不进入顶层，也不需要谁去"解决"。
@@ -53,7 +53,11 @@ tbrain flag --project <ID> --host-key <K> --op add|supersede|retire
 4. `supersede` / `retire` 的目标必须存在且仍在生效。
 5. `base-version` 必须等于目标当前版本；不等时**不改规则**，写一行 CONFLICT 证据，并把当前版本和依据返回给 Agent。
 
-`--reuse-evidence`（仅 `supersede` / `retire`）：不取本轮消息，沿用目标规则现有的依据和片段，用来纠正此前记错的标题、级别或范围，或撤销一条本不该记下的规则。决定照常写在当前会话，并标明"沿用原依据"。
+`--reuse-evidence`（仅 `supersede` / `retire`）：不取本轮消息，沿用目标规则现有的依据和片段，用来纠正此前记错的标题、级别或范围。决定照常写在当前会话，并标明"沿用原依据"；此时 `--scope worktree` 指依据当初所在的工作树。
+
+**硬约束只能凭用户的新话语被削弱。** 对 `constraint` 的撤销、降级、缩小或改换工作树范围，依据必须是一条不同于原依据的用户消息；沿用原依据（含用 `--block` 指回原消息）一律拒绝。确属记错时，Agent 在正常对话里向用户确认，用用户的回答作为依据。
+
+`supersede` 未给的 `--title`、`--level`、`--scope` 沿用旧值；与旧版本完全相同的修订被拒绝。
 
 ## 4. 显示
 
@@ -85,7 +89,7 @@ tbrain flag --project <ID> --host-key <K> --op add|supersede|retire
 | S08 | `block` 指向助手消息 | 拒绝 |
 | S09 | `quote` 不在原话里，或空白归一后为空 | 拒绝 |
 | S10 | 目标不存在或已撤销 | 拒绝 |
-| S11 | 同一 `add`（相同出处、quote 和标题）重复提交 | 若已有生效中的同样规则，返回它，不重复生成；已撤销的不算 |
+| S11 | 同一 `add`（相同出处、quote 和标题）重复提交 | 若已有生效中的同样规则（级别、范围也相同），返回它，不重复生成；级别或范围不同则报错并提示用 `supersede`；已撤销的不算 |
 | S12 | 会话 A 建 R1，会话 B 修订为 v2，回到 A 修订为 v3；删除派生索引后 `reindex --write` | 结果仍是 v3，生效与退役规则与删除前完全一致 |
 | S13 | 工作树 W1 中的 `worktree` 规则 | 只在 W1 显示；`project` 规则在主工作树和 W1 都显示 |
 | S14 | 未注册仓库中的会话 | 不记录 |
@@ -94,5 +98,6 @@ tbrain flag --project <ID> --host-key <K> --op add|supersede|retire
 | S17 | 子代理启动 | 看到硬约束，不创建会话、不写入 |
 | S18 | 规则版本未变的普通一轮 | 不注入任何规则内容 |
 | S19 | 主工作树的会话看过 R1（project）；另一会话把 R1 修订为只在 W1 生效，或降为原则 | 主工作树会话下一轮收到"R1 已不再适用于本工作树"或"已降为原则"的提示 |
-| S20 | R1 当初范围记错；本轮用户消息与 R1 无关，Agent `supersede R1 --reuse-evidence --scope worktree` | 成功；新版本的依据仍是原来那条消息，决定写在本会话并标明沿用原依据 |
+| S20 | 原则 R1 在工作树 W1 里说出，却被记成全项目；另一会话 `supersede R1 --reuse-evidence --scope worktree` | 成功；R1 v2 只在 W1 生效，依据仍是原消息，决定写在本会话并标明沿用原依据 |
+| S22 | 硬约束 R2：沿用原依据撤销、降级，或用 `--block` 指回原消息撤销 | 全部拒绝；只改标题允许 |
 | S21 | 依据消息 400 字，前 320 字是日志，末句含"但是原始数据禁上传"，quote 只取前半句 | 顶层显示的原文窗口包含"但是原始数据禁上传"，并标明已截断 |

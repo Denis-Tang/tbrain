@@ -540,7 +540,8 @@ impl ProjectStore {
         fs::create_dir_all(self.root.join("pruned"))?;
         fs::create_dir_all(self.root.join("state"))?;
         if !self.index_path().exists() {
-            let meta = IndexMeta::default();
+            // Only INDEX.md lost: re-render it rather than resetting the rules behind it.
+            let meta = self.load_index_meta()?;
             self.write_index_and_meta(&meta)?;
         }
         if !self.pending_path().exists() {

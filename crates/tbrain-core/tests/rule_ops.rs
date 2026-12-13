@@ -224,8 +224,14 @@ fn repeating_an_add_returns_the_active_rule_but_not_a_retired_one() {
     let again = apply_rule_request(&fx.cfg, &req).unwrap();
     assert_eq!((again.action, again.rule.id.as_str()), ("unchanged", first.id.as_str()));
     assert_eq!(fx.store.load_index_meta().unwrap().rules.len(), 1);
+    let mut other_level = req.clone();
+    other_level.level = Some(RuleLevel::Decision);
+    let error = apply_rule_request(&fx.cfg, &other_level).unwrap_err().to_string();
+    assert!(error.contains("--op supersede --target R1"), "{error}");
 
-    fx.retire("a", "R1", 1, "以后都用 pwsh").unwrap();
+    fx.say("a", "pwsh 那条不要了。");
+    fx.retire("a", "R1", 1, "pwsh 那条不要了").unwrap();
+    req.block = Some("U1".into());
     let fresh = apply_rule_request(&fx.cfg, &req).unwrap();
     assert_eq!((fresh.action, fresh.rule.id.as_str()), ("add", "R2"));
 }
@@ -255,33 +261,54 @@ fn rebuilding_from_session_markdown_gives_the_same_rules() {
     assert_eq!(after.retired_rules, before.retired_rules);
 }
 
-// S20
+// S20, S22
 #[test]
-fn reused_evidence_corrects_scope_without_a_new_user_message() {
+fn reused_evidence_fixes_scope_but_never_weakens_a_constraint() {
     let fx = fixture();
-    fx.say("a", "这个实验工作树里先关掉缓存。");
-    fx.add("a", "先关掉缓存", "关掉缓存", RuleLevel::Constraint);
-    let top = PathBuf::from(r"D:\repo-exp");
-    let origin = Worktree { top: top.clone(), common_dir: PathBuf::from(r"D:\repo\.git"), head: Some("exp".into()) };
-    fx.say_in("w", "查一下登录 500 的问题。", Some(&origin));
+    let w1 = Worktree { top: PathBuf::from(r"D:\repo-exp"), common_dir: PathBuf::from(r"D:\repo\.git"), head: Some("exp".into()) };
+    fx.say_in("w", "这个实验工作树里先关掉缓存。", Some(&w1));
+    fx.add("w", "先关掉缓存", "关掉缓存", RuleLevel::Principle);
+    fx.say("m", "查一下登录 500 的问题。");
 
-    let mut req = fx.req("w", RuleOp::Supersede);
+    let mut req = fx.req("m", RuleOp::Supersede);
     req.target = Some("R1".into());
     req.base_version = Some(1);
     req.reuse_evidence = true;
     req.scope = Some(RuleScope::Worktree);
-    req.title = Some("实验工作树关掉缓存".into());
     let rule = apply_rule_request(&fx.cfg, &req).unwrap().rule;
-    assert_eq!(rule.version, 2);
-    assert_eq!(rule.source_ref, format!("{}#U1", session_path(&fx, "a")));
+    assert_eq!((rule.version, rule.text.as_str()), (2, "关掉缓存"));
+    assert_eq!(rule.source_ref, format!("{}#U1", session_path(&fx, "w")));
     assert_eq!(rule.worktree.as_deref(), Some(r"D:\repo-exp"));
-    let lines = fx.change_lines("w");
-    assert!(lines.iter().any(|l| l.contains(r#""reused_evidence":true"#)), "{lines:?}");
+    assert!(fx.change_lines("m").iter().any(|l| l.contains(r#""reused_evidence":true"#)));
 
-    // A session without a recorded worktree cannot narrow a rule to one.
-    req.host_key = "codex:a".into();
-    req.base_version = Some(2);
-    assert!(apply_rule_request(&fx.cfg, &req).unwrap_err().to_string().contains("没有记录工作树"));
+    // S22: a constraint cannot be retired, downgraded or narrowed on its old evidence.
+    fx.say_in("w", "所有接口必须鉴权。", Some(&w1));
+    fx.add("w", "所有接口必须鉴权", "接口必须鉴权", RuleLevel::Constraint);
+    let mut weaken = fx.req("m", RuleOp::Retire);
+    weaken.target = Some("R2".into());
+    weaken.base_version = Some(1);
+    weaken.reuse_evidence = true;
+    let refuse = |req: &RuleRequest| {
+        let error = apply_rule_request(&fx.cfg, req).unwrap_err().to_string();
+        assert!(error.contains("R2 是硬约束"), "{error}");
+    };
+    refuse(&weaken);
+    weaken.op = RuleOp::Supersede;
+    weaken.level = Some(RuleLevel::Principle);
+    refuse(&weaken);
+    weaken.level = None;
+    weaken.scope = Some(RuleScope::Worktree);
+    refuse(&weaken);
+    let mut same_block = fx.req("w", RuleOp::Retire);
+    same_block.target = Some("R2".into());
+    same_block.base_version = Some(1);
+    same_block.block = Some("U2".into());
+    same_block.quote = Some("所有接口必须鉴权".into());
+    refuse(&same_block);
+    weaken.scope = None;
+    weaken.title = Some("所有接口都要鉴权".into());
+    assert_eq!(apply_rule_request(&fx.cfg, &weaken).unwrap().rule.version, 2);
+    assert_eq!(fx.rule("R2").unwrap().level, RuleLevel::Constraint);
 }
 
 // S21
@@ -295,4 +322,17 @@ fn long_evidence_is_shown_as_a_window_around_the_quote() {
     assert!(cut);
     assert!(shown.contains("但是原始数据禁上传"), "{shown}");
     assert!(shown.starts_with('…'));
+}
+
+#[test]
+fn losing_only_index_md_keeps_rules_and_never_reuses_an_id() {
+    let fx = fixture();
+    fx.say("a", "以后都用 pwsh。");
+    fx.add("a", "以后都用 pwsh", "用 pwsh", RuleLevel::Constraint);
+    fs::remove_file(fx.store.index_path()).unwrap();
+    fx.say("a", "文档用中文。");
+    let second = fx.add("a", "文档用中文", "文档用中文", RuleLevel::Principle);
+    assert_eq!(second.id, "R2");
+    assert!(fx.rule("R1").is_some());
+    assert!(fx.store.index_path().exists());
 }

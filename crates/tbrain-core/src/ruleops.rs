@@ -4,8 +4,8 @@ use crate::config::TbrainConfig;
 use crate::flag::{resolve_session, session_user_block};
 use crate::rules::{apply_decision, Decision, RuleAction};
 use crate::storage::{
-    collapse_whitespace, source_ref_basis, IndexMeta, LongTermRule, ProjectStore, RetiredRule,
-    RuleLevel,
+    collapse_whitespace, parse_source_ref_blocks, read_and_parse_session, source_ref_basis,
+    IndexMeta, LongTermRule, ProjectStore, RetiredRule, RuleLevel,
 };
 use anyhow::{anyhow, bail, Result};
 use chrono::{Local, Utc};
@@ -74,6 +74,7 @@ pub fn apply_rule_request(cfg: &TbrainConfig, req: &RuleRequest) -> Result<RuleO
     let mut meta = store.load_index_meta()?;
     let op = req.op.name();
 
+    // 1. Target and evidence. Nothing is written until every check has passed.
     let target = match req.op {
         RuleOp::Add => {
             if req.target.is_some() || req.base_version.is_some() || req.reuse_evidence {
@@ -89,29 +90,15 @@ pub fn apply_rule_request(cfg: &TbrainConfig, req: &RuleRequest) -> Result<RuleO
             let base = req
                 .base_version
                 .ok_or_else(|| anyhow!("{op} 需要 --base-version（{id} 当前是 v{}）", rule.version))?;
-            if base != rule.version {
-                // A stale view must change nothing; keep what was attempted as evidence.
-                let line = json!({
-                    "at": Utc::now(), "op": op, "target": id, "base_version": base,
-                    "current_version": rule.version, "block": req.block, "quote": req.quote,
-                });
-                store.append_session_records(&session.session_rel_path, &format!("- [CONFLICT] {line}"))?;
-                let (excerpt, _) = evidence_excerpt(&store, &rule, EXCERPT_CHARS);
-                bail!(
-                    "{id} 已是 v{}（你基于 v{base}），本次未改动规则。当前版本：{}（{}，出处 {}）\n原话：{excerpt}\n请按当前版本重新判断；仍需修改时用 --base-version {} 再提交。",
-                    rule.version, rule.text, rule.level.label(), rule.source_ref, rule.version
-                );
-            }
-            Some(rule)
+            Some((rule, base))
         }
     };
-
     let (source_ref, quote, evidence_at) = match (&target, req.reuse_evidence) {
-        (Some(rule), true) => {
+        (Some((rule, _)), true) => {
             if req.quote.is_some() || req.block.is_some() {
                 bail!("--reuse-evidence 沿用 {} 的原依据，不要再给 --quote 或 --block", rule.id);
             }
-            (rule.source_ref.clone(), rule.quote.clone().unwrap_or_default(), rule.evidence_at.clone())
+            (rule.source_ref.clone(), rule.quote.clone(), rule.evidence_at.clone())
         }
         _ => {
             let quote = collapse_whitespace(req.quote.as_deref().unwrap_or_default());
@@ -123,30 +110,68 @@ pub fn apply_rule_request(cfg: &TbrainConfig, req: &RuleRequest) -> Result<RuleO
                 bail!("--quote 不在用户消息 {} 里，请逐字摘取原文", block.block_id);
             }
             let source = format!("{}#{}", session.session_rel_path.replace('\\', "/"), block.block_id);
-            (source, quote, Some(block.timestamp))
+            (source, Some(quote), Some(block.timestamp))
         }
     };
 
+    // 2. A stale view changes nothing; the attempt stays in the session as evidence.
+    if let Some((rule, base)) = &target {
+        if *base != rule.version {
+            let line = json!({
+                "at": Utc::now(), "op": op, "target": rule.id, "base_version": base,
+                "current_version": rule.version, "source_ref": source_ref, "quote": quote,
+            });
+            store.append_session_records(&session.session_rel_path, &format!("- [CONFLICT] {line}"))?;
+            let (excerpt, _) = evidence_excerpt(&store, rule, EXCERPT_CHARS);
+            bail!(
+                "{} 已是 v{}（你基于 v{base}），本次未改动规则。当前版本：{}（{}，出处 {}）\n原话：{excerpt}\n请按当前版本重新判断；仍需修改时用 --base-version {} 再提交。",
+                rule.id, rule.version, rule.text, rule.level.label(), rule.source_ref, rule.version
+            );
+        }
+    }
+    let target = target.map(|(rule, _)| rule);
+
+    // 3. Scope: a worktree is the one the evidence was spoken in.
     let worktree = match (req.scope, &target) {
         (Some(RuleScope::Project), _) => None,
-        (Some(RuleScope::Worktree), _) => Some(session.worktree.clone().ok_or_else(|| {
-            anyhow!("本会话没有记录工作树，不能用 --scope worktree")
-        })?),
+        (Some(RuleScope::Worktree), _) => {
+            let spoken_in = if req.reuse_evidence { evidence_worktree(&store, &source_ref) } else { session.worktree.clone() };
+            Some(spoken_in.ok_or_else(|| anyhow!("依据所在的会话没有记录工作树，不能用 --scope worktree"))?)
+        }
         (None, Some(rule)) => rule.worktree.clone(),
         (None, None) if req.op == RuleOp::Add => bail!("add 需要 --scope project|worktree"),
         (None, None) => None,
     };
-    let title = req.title.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+    let level = req.level.or(target.as_ref().map(|r| r.level));
+    let title = req.title.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string)
+        .or_else(|| target.as_ref().map(|r| r.text.clone()));
+
+    // 4. A constraint is only retired, downgraded or narrowed on new user words.
+    if let Some(old) = target.as_ref().filter(|r| r.level == RuleLevel::Constraint) {
+        let weakens = match req.op {
+            RuleOp::Retire => true,
+            _ => level != Some(RuleLevel::Constraint) || (worktree.is_some() && worktree != old.worktree),
+        };
+        if weakens && source_ref == old.source_ref {
+            bail!(
+                "{} 是硬约束：撤销、降级或缩小范围必须以用户的新消息为依据，不能沿用原依据。请先向用户确认，再引用用户的回答。",
+                old.id
+            );
+        }
+    }
+
     let now = Utc::now();
     let today = now.with_timezone(&Local).date_naive().to_string();
-
     let action = match (req.op, target) {
         (RuleOp::Add, _) => {
             let title = title.ok_or_else(|| anyhow!("add 需要 --title"))?;
-            let level = req.level.ok_or_else(|| anyhow!("add 需要 --level constraint|principle|decision"))?;
+            let level = level.ok_or_else(|| anyhow!("add 需要 --level constraint|principle|decision"))?;
             if let Some(existing) = meta.rules.iter().find(|r| {
-                r.source_ref == source_ref && r.quote.as_deref() == Some(quote.as_str()) && r.text == title
+                r.source_ref == source_ref && r.quote == quote && r.text == title
             }) {
+                if existing.level != level || existing.worktree != worktree {
+                    bail!("{} 已记录同一原话；要改级别或范围，请用 --op supersede --target {}", existing.id, existing.id);
+                }
                 return Ok(RuleOutcome { action: "unchanged", rule: existing.clone() });
             }
             RuleAction::Add {
@@ -156,7 +181,7 @@ pub fn apply_rule_request(cfg: &TbrainConfig, req: &RuleRequest) -> Result<RuleO
                     basis: source_ref_basis(&source_ref).into(),
                     source_ref,
                     updated_at: today,
-                    quote: Some(quote),
+                    quote,
                     version: 1,
                     level,
                     worktree,
@@ -167,23 +192,28 @@ pub fn apply_rule_request(cfg: &TbrainConfig, req: &RuleRequest) -> Result<RuleO
         (RuleOp::Supersede, Some(old)) => {
             let rule = LongTermRule {
                 id: old.id.clone(),
-                text: title.ok_or_else(|| anyhow!("supersede 需要 --title"))?,
+                text: title.unwrap_or_default(),
                 basis: source_ref_basis(&source_ref).into(),
                 source_ref,
                 updated_at: today,
-                quote: Some(quote),
+                quote,
                 version: old.version + 1,
-                level: req.level.unwrap_or(old.level),
+                level: level.unwrap_or(old.level),
                 worktree,
                 evidence_at,
             };
+            let unchanged = rule.text == old.text && rule.source_ref == old.source_ref
+                && rule.quote == old.quote && rule.level == old.level && rule.worktree == old.worktree;
+            if unchanged {
+                bail!("这次修订与 {} v{} 完全相同，未记录", old.id, old.version);
+            }
             let reason = format!("被 v{} 取代", rule.version);
             RuleAction::Replace { retired: retired_from(&old, now, Some(old.id.clone()), reason), rule }
         }
         (RuleOp::Retire, Some(old)) => {
-            let reason = match req.reuse_evidence {
-                true => "沿用原依据撤销".to_string(),
-                false => format!("撤销依据 {source_ref}「{quote}」"),
+            let reason = match (req.reuse_evidence, &quote) {
+                (false, Some(quote)) => format!("撤销依据 {source_ref}「{quote}」"),
+                _ => "沿用原依据撤销".to_string(),
             };
             RuleAction::Revoke { retired: retired_from(&old, now, None, reason) }
         }
@@ -220,9 +250,18 @@ fn retired_from(rule: &LongTermRule, at: chrono::DateTime<Utc>, by: Option<Strin
     }
 }
 
+/// Worktree recorded in the header of the session that holds `source_ref`.
+fn evidence_worktree(store: &ProjectStore, source_ref: &str) -> Option<String> {
+    let (path, _) = parse_source_ref_blocks(source_ref)?;
+    let session = read_and_parse_session(&store.resolve_memory_file(&path).ok()?).ok()?;
+    (!session.worktree.is_empty()).then_some(session.worktree)
+}
+
 /// `R<n>` one above every numbered rule ever issued, so IDs are never reused.
 fn next_rule_id(meta: &IndexMeta) -> String {
-    let ids = meta.rules.iter().map(|r| &r.id).chain(meta.retired_rules.iter().map(|r| &r.id));
+    let ids = meta.rules.iter().map(|r| &r.id)
+        .chain(meta.retired_rules.iter().map(|r| &r.id))
+        .chain(meta.candidate_rules.iter().map(|r| &r.id));
     let max = ids.filter_map(|id| id.strip_prefix('R')?.parse::<u32>().ok()).max().unwrap_or(0);
     format!("R{}", max + 1)
 }

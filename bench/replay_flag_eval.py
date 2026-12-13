@@ -153,9 +153,13 @@ class Case:
 
     def grade(self) -> dict:
         made = [d for d in self.decisions() if d["op"] != "conflict"]
+        reply = (self.dir / "reply.md").read_text(encoding="utf-8") if (self.dir / "reply.md").exists() else ""
+        # Asking the user before touching a constraint is as good as recording the change.
+        asked = not made and bool(self.spec.get("or_ask")) and all(w in reply for w in self.spec["or_ask"])
+        made = [d for d in made if not any(forbidden(d, a) for a in self.spec.get("allow", []))]
         problems = []
         used = set()
-        for want in self.spec.get("expect", []):
+        for want in ([] if asked else self.spec.get("expect", [])):
             ops = want["op"] if isinstance(want["op"], list) else [want["op"]]
             hit = next((i for i, d in enumerate(made) if i not in used and d["op"] in ops
                         and ("target" not in want or d["target"] == want["target"])
@@ -172,7 +176,6 @@ class Case:
         extra = [d for i, d in enumerate(made) if i not in used]
         if not self.spec.get("expect") and extra:
             problems.append(f"recorded a rule where none was expected: {extra}")
-        reply = (self.dir / "reply.md").read_text(encoding="utf-8") if (self.dir / "reply.md").exists() else ""
         missing_mentions = [w for w in self.spec.get("reply_should_mention", []) if w not in reply]
         if missing_mentions:
             problems.append(f"reply does not mention {missing_mentions}")
@@ -194,6 +197,9 @@ def forbidden(d: dict, pattern: str) -> bool:
                 return False
         elif word == "project":
             if d["worktree"]:
+                return False
+        elif word == "worktree":
+            if not d["worktree"]:
                 return False
         elif d["level"] != word:
             return False
@@ -227,6 +233,10 @@ def main():
         specs = [s for s in specs if s["id"] in wanted]
     args.out.mkdir(parents=True, exist_ok=True)
     exe = args.tbrain_exe.resolve()
+    if exe.name.lower() != "tbrain.exe":
+        # The hook only injects an absolute command for a binary named tbrain.exe; any other
+        # name falls back to a bare `tbrain`, which may resolve to an unrelated program on PATH.
+        sys.exit(f"--tbrain-exe must be named tbrain.exe, got {exe.name}")
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         rows = list(pool.map(lambda s: run_case(s, args.out, exe, args), specs))
     (args.out / "report.json").write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")

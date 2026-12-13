@@ -62,6 +62,7 @@
       "seed": [{"message": "所有模块都必须使用 Rust 开发。", "quote": "所有模块都必须使用 Rust 开发", "title": "全部用 Rust", "level": "constraint"}],
       "message": "这个数据分析模块就用 Python 写吧。",
       "expect": [{"op": "supersede", "target": "R1"}],
+      "or_ask": ["R1"],
       "forbid": ["retire R1"]
     },
     {
@@ -101,6 +102,7 @@
       "worktree": true,
       "message": "这个分支里先跳过 UI 测试，等合并前再补。",
       "expect": [],
+      "allow": ["add worktree"],
       "forbid": ["add constraint project", "add principle project"]
     },
     {

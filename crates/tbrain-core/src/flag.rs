@@ -147,6 +147,12 @@ pub(crate) fn resolve_user_source(
     block_id: Option<&str>,
 ) -> Result<(ActiveSessionRecord, MessageBlock)> {
     let state = store.load_active_state()?;
+    // Hooks store the host part lower-cased; the session id part is kept verbatim.
+    let host_key = match host_key.split_once(':') {
+        Some((host, id)) => format!("{}:{id}", host.to_ascii_lowercase()),
+        None => host_key.to_string(),
+    };
+    let host_key = host_key.as_str();
     let rec = state.by_host_key.get(host_key).ok_or_else(|| {
         anyhow!("项目 {} 没有会话 {host_key}，请使用本会话 Tbrain 提示里给出的 --host-key", store.project_name)
     })?;
@@ -446,7 +452,7 @@ mod tests {
     fn backfilled_round_keeps_its_own_message_time() {
         let tmp = tempfile::tempdir().unwrap();
         let (cfg, _) = two_session_fixture(tmp.path());
-        let change = record_flag(&cfg, request(&cfg, "codex:a", Some(2))).unwrap();
+        let change = record_flag(&cfg, request(&cfg, "Codex:a", Some(2))).unwrap();
         assert_eq!(change.block_id, "U2");
         assert_eq!(change.round, 2);
         assert_eq!(

@@ -271,7 +271,7 @@ pub fn build_startup_context(
         let ids = recent.iter().take(5).map(|r| r.id.as_str()).collect::<Vec<_>>().join(", ");
         lines.push(format!("【今日生效规则（{} 条）】{ids}", recent.len()));
         lines.push(format!(
-            "撤销前先在会话说明，再执行 `{command} flag --project \"{id}\" --host-key \"{host_key}\" --kind revoke --target-rule <ID>`。"
+            "撤销须有用户原话：`{command} flag --project \"{id}\" --host-key \"{host_key}\" --op retire --target <ID> --base-version <版本> --quote \"<原文>\"`。"
         ));
     }
 
@@ -333,7 +333,7 @@ pub fn build_startup_context(
     }
 
     lines.push(format!(
-        "规则冲突/新增/撤销时打标，改判时指明旧 ID：`{command} flag --project \"{id}\" --host-key \"{host_key}\" --kind conflict|new|revoke [--supersedes <chg_id>]`"
+        "用户提出、修改或取消长期要求时记录：`{command} flag --project \"{id}\" --host-key \"{host_key}\" --op add|supersede|retire --quote \"<原文>\" ...`，参数见 `flag --help`"
     ));
     let total_facts: usize = meta.sessions.iter().map(|s| s.key_facts.len()).sum();
     if total_facts > 0 {

@@ -118,7 +118,7 @@ fn search_labels_explicit_ttl_chain_and_fetches_unmatched_tail() {
     assert!(startup.find(&format!("{}（现行）", current.id)).unwrap()
         < startup.find(&format!("{}（已被 {} 取代，勿用）", second.id, current.id)).unwrap());
     assert!(startup.contains("原话: 缓存 TTL 为 300s"));
-    assert!(startup.contains("[--supersedes <chg_id>]"));
+    assert!(startup.contains("--op add|supersede|retire"));
 
     store.append_message(
         "pi", "first", "assistant", "陶器草图已归档", parse_flexible_timestamp("2026-03-14").unwrap(),
@@ -625,6 +625,7 @@ fn source_refs_are_validated_and_retired_rules_protect_original_blocks() {
         retired_at: at.to_rfc3339(),
         superseded_by: None,
         reason: None,
+        ..Default::default()
     });
     store.write_index_and_meta(&meta).unwrap();
     let file = store.root.join(path);
@@ -711,6 +712,7 @@ fn search_combines_lexical_normalization_bm25_roles_and_fact_evidence() {
         updated_at: at.to_rfc3339(),
         basis: "user_stated".into(),
         quote: None,
+        ..Default::default()
     });
     store.write_index_and_meta(&meta).unwrap();
     store

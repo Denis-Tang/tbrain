@@ -104,6 +104,29 @@ pub fn parse_change_line(line: &str, session_id: &str, session_rel_path: &str) -
     Ok(change)
 }
 
+/// How prominently a rule is shown: constraints in full at the top, principles by title,
+/// decisions only through search. See docs/MEMORY_RULES.md.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleLevel {
+    Constraint,
+    #[default]
+    Principle,
+    Decision,
+}
+
+impl RuleLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Constraint => "硬约束",
+            Self::Principle => "原则",
+            Self::Decision => "决定",
+        }
+    }
+}
+
+/// `text` is a navigation title only; the evidence is the whole user block at `source_ref`,
+/// and `quote` merely locates the relevant words inside it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LongTermRule {
     pub id: String,
@@ -114,6 +137,37 @@ pub struct LongTermRule {
     pub basis: String,
     #[serde(default)]
     pub quote: Option<String>,
+    #[serde(default = "first_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub level: RuleLevel,
+    /// Worktree top directory the rule is limited to; `None` applies to the whole project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    /// Time of the user message at `source_ref`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_at: Option<String>,
+}
+
+fn first_version() -> u32 {
+    1
+}
+
+impl Default for LongTermRule {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            text: String::new(),
+            source_ref: String::new(),
+            updated_at: String::new(),
+            basis: default_source_basis(),
+            quote: None,
+            version: first_version(),
+            level: RuleLevel::default(),
+            worktree: None,
+            evidence_at: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +195,22 @@ pub struct RetiredRule {
     pub superseded_by: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default = "first_version")]
+    pub version: u32,
+}
+
+impl Default for RetiredRule {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            text: String::new(),
+            source_ref: String::new(),
+            retired_at: String::new(),
+            superseded_by: None,
+            reason: None,
+            version: first_version(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1150,6 +1220,7 @@ impl IndexMeta {
             retired_at: now.to_rfc3339(),
             superseded_by,
             reason,
+            version: rule.version,
         });
         true
     }
@@ -2123,6 +2194,7 @@ mod tests {
         let rule = LongTermRule {
             id: "R1".into(), text: fact.text.clone(), source_ref: source_ref.clone(),
             updated_at: at.date_naive().to_string(), basis: fact.basis.clone(), quote: fact.quote.clone(),
+            ..Default::default()
         };
         let raw = fs::read(store.root.join(path)).unwrap();
         for kind in ["fact", "active", "retired", "candidate"] {
@@ -2216,6 +2288,7 @@ mod tests {
             updated_at: t3.to_rfc3339(),
             basis: "user_stated".into(),
             quote: None,
+            ..Default::default()
         });
         store.write_index_and_meta(&meta).unwrap();
 

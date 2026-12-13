@@ -1194,16 +1194,21 @@ fn update_rules_and_index(store: &ProjectStore, args: &Value) -> Result<Value> {
             let rule = LongTermRule {
                 id: id.into(), text: text.into(), source_ref: source, basis: basis.into(),
                 quote: Some(quote), updated_at: updated_at.clone(),
+                ..Default::default()
             };
-            if let Some(target) = supersedes {
-                if meta.retire_rule(&target, Some(id.into()), Some("用户打标更新规则".into()), now) {
-                    RuleAction::Replace {
-                        retired: meta.retired_rules.last().unwrap().clone(), rule: rule.clone(),
-                    }.record(store)?;
-                }
+            let replaced = supersedes.is_some_and(|target| {
+                meta.retire_rule(&target, Some(id.into()), Some("用户打标更新规则".into()), now)
+            });
+            if replaced {
+                RuleAction::Replace {
+                    retired: meta.retired_rules.last().unwrap().clone(), rule: rule.clone(),
+                }.record(store)?;
             } else if meta.retired_rules.iter().any(|old| old.id == id) {
                 // A later use of the same ID must survive replay of an earlier retirement.
                 RuleAction::Reinstate { rule: rule.clone() }.record(store)?;
+            } else {
+                // Every rule needs a decision, or a rebuilt index cannot bring it back.
+                RuleAction::Add { rule: rule.clone() }.record(store)?;
             }
             meta.rules.push(rule);
             meta.candidate_rules.retain(|rule| rule.id != id);

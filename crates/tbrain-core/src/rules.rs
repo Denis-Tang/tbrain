@@ -4,8 +4,8 @@ use crate::contract::{
 };
 use crate::flag::{pending_statuses, FlagStatus};
 use crate::storage::{
-    parse_source_ref_blocks, CandidateRule, LongTermRule, PendingChange, ProjectStore, RetiredRule,
-    SessionIndexEntry,
+    parse_source_ref_blocks, CandidateRule, IndexMeta, LongTermRule, PendingChange, ProjectStore,
+    RetiredRule, SessionIndexEntry,
 };
 use crate::verify::{
     load_latest_verify, load_ratchet, resolve_project_and_repo, RatchetState, VerificationArtifact,
@@ -287,16 +287,22 @@ pub fn resolve_effective_rules(
     })
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+/// One entry of the rule history. Replaying all decisions in `at` order with
+/// [`apply_decision`] yields the current rules; see docs/MEMORY_RULES.md.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Decision {
     pub at: chrono::DateTime<Utc>,
     #[serde(flatten)]
     pub action: RuleAction,
+    /// The change re-reads the target's existing evidence instead of a new user message.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reused_evidence: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(crate) enum RuleAction {
+    Add { rule: LongTermRule },
     Approve { rule: LongTermRule, retired: Vec<RetiredRule> },
     Reject { candidate: CandidateRule },
     Revoke { retired: RetiredRule },
@@ -305,19 +311,28 @@ pub(crate) enum RuleAction {
 }
 
 impl RuleAction {
+    /// Records the decision next to its evidence, or in `decisions.md` without one.
     pub(crate) fn record(self, store: &ProjectStore) -> Result<()> {
-        let decision = Decision { at: Utc::now(), action: self };
-        let source = match &decision.action {
-            Self::Approve { rule, .. } | Self::Replace { rule, .. } | Self::Reinstate { rule } => {
-                &rule.source_ref
-            }
-            Self::Reject { candidate } => &candidate.source_ref,
-            Self::Revoke { retired } => &retired.source_ref,
+        let source = match &self {
+            Self::Add { rule }
+            | Self::Approve { rule, .. }
+            | Self::Replace { rule, .. }
+            | Self::Reinstate { rule } => rule.source_ref.clone(),
+            Self::Reject { candidate } => candidate.source_ref.clone(),
+            Self::Revoke { retired } => retired.source_ref.clone(),
         };
-        let line = format!("- [DECISION] {}", serde_json::to_string(&decision)?);
-        if let Some((path, _)) = parse_source_ref_blocks(source) {
-            if store.root.join(&path).try_exists()? {
-                return store.append_session_records(&path, &line);
+        let session = parse_source_ref_blocks(&source).map(|(path, _)| path);
+        Decision { at: Utc::now(), action: self, reused_evidence: false }.write(store, session.as_deref())
+    }
+}
+
+impl Decision {
+    /// Appends the decision to `session`'s change section, or to `decisions.md`.
+    pub(crate) fn write(&self, store: &ProjectStore, session: Option<&str>) -> Result<()> {
+        let line = format!("- [DECISION] {}", serde_json::to_string(self)?);
+        if let Some(path) = session {
+            if store.root.join(path).try_exists()? {
+                return store.append_session_records(path, &line);
             }
         }
         let path = store.root.join("decisions.md");
@@ -328,6 +343,39 @@ impl RuleAction {
         };
         raw.push_str(&format!("\n{line}\n"));
         atomic_write(&path, raw.as_bytes())
+    }
+}
+
+/// Where rule state changes. `tbrain flag` and `reindex` both go through here, so the
+/// same decisions always produce the same rules.
+pub(crate) fn apply_decision(meta: &mut IndexMeta, decision: &Decision) {
+    fn retire(meta: &mut IndexMeta, retired: &RetiredRule) {
+        meta.rules.retain(|rule| rule.id != retired.id);
+        let known = meta.retired_rules.iter().any(|old| {
+            old.id == retired.id && old.version == retired.version && old.retired_at == retired.retired_at
+        });
+        if !known {
+            meta.retired_rules.push(retired.clone());
+        }
+    }
+    fn activate(meta: &mut IndexMeta, rule: &LongTermRule) {
+        meta.rules.retain(|old| old.id != rule.id);
+        meta.rules.push(rule.clone());
+    }
+    match &decision.action {
+        RuleAction::Add { rule } | RuleAction::Reinstate { rule } => activate(meta, rule),
+        RuleAction::Approve { rule, retired } => {
+            for r in retired {
+                retire(meta, r);
+            }
+            activate(meta, rule);
+        }
+        RuleAction::Replace { retired, rule } => {
+            retire(meta, retired);
+            activate(meta, rule);
+        }
+        RuleAction::Revoke { retired } => retire(meta, retired),
+        RuleAction::Reject { .. } => {}
     }
 }
 
@@ -361,6 +409,7 @@ pub fn review_candidate_rule(
             updated_at: now.with_timezone(&Local).date_naive().to_string(),
             basis: candidate.basis,
             quote: candidate.quote,
+            ..Default::default()
         };
         RuleAction::Approve {
             rule: rule.clone(), retired: meta.retired_rules[before..].to_vec(),

@@ -8,6 +8,7 @@ pub mod hosts;
 pub mod reindex;
 pub mod role;
 pub mod rules;
+pub mod ruleops;
 pub mod scheduler;
 pub mod storage;
 pub mod search;

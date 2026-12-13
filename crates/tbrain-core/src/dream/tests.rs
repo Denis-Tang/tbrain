@@ -361,7 +361,13 @@ fn fast_batch_uses_fenced_plan_and_one_request_with_sources_and_previews() {
         (1, 2, 1, 1)
     );
     assert_eq!((report.rules_count, report.total_tokens), (1, 22));
-    assert_eq!(std::fs::read(raw_path).unwrap(), raw);
+    // The transcript stays byte-identical; the change section gains only the add decision.
+    let before = crate::storage::parse_session_markdown(std::str::from_utf8(&raw).unwrap()).unwrap();
+    let after = read_and_parse_session(&raw_path).unwrap();
+    assert_eq!(after.blocks, before.blocks);
+    let added: Vec<_> = after.change_lines.iter().filter(|l| !before.change_lines.contains(l)).collect();
+    assert_eq!(added.len(), 1);
+    assert!(added[0].starts_with("- [DECISION] ") && added[0].contains(r#""action":"add""#));
     let meta = store.load_index_meta().unwrap();
     let entry = meta
         .sessions
@@ -743,5 +749,8 @@ fn unified_pipeline_preserves_long_ratified_proposal_tiers_rules_and_skips_escal
         .filter_map(|line| line.strip_prefix("- [DECISION] "))
         .map(|json| serde_json::from_str::<crate::rules::Decision>(json).unwrap().action)
         .collect();
-    assert!(matches!(&actions[..], [RuleAction::Approve { .. }, RuleAction::Reject { .. }]));
+    assert!(matches!(
+        &actions[..],
+        [RuleAction::Add { .. }, RuleAction::Approve { .. }, RuleAction::Reject { .. }]
+    ));
 }

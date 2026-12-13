@@ -132,8 +132,9 @@ $tbrain = "$env:LOCALAPPDATA\Tbrain\tbrain.exe"
 # 按 search 返回的相对路径（sessions/ 或 pruned/ 开头）或会话 ID 与块编号展开完整上下文
 & $tbrain read   --project Tbrain --target "sessions/2026-12-08_example.md" --around-block U12
 
-# 在主会话说出新决定后打标记录待合并变更（--host-key 见本会话 Tbrain 提示，找不到会话时报错）
-& $tbrain flag   --project Tbrain --host-key "codex:<会话 ID>" --kind conflict --note "改用 X 方案"
+# 用户提出、修改或取消长期要求时记录，立即生效（--host-key 见本会话 Tbrain 提示；规格见 docs/MEMORY_RULES.md）
+& $tbrain flag   --project Tbrain --host-key "codex:<会话 ID>" --op add --level constraint --scope project --title "禁止外部 API" --quote "禁止使用任何外部 API"
+& $tbrain flag   --project Tbrain --host-key "codex:<会话 ID>" --op supersede --target R1 --base-version 1 --title "仅放开地图 API" --quote "可以使用地图 API"
 
 # 查看当前生效的长期规则与硬门禁
 & $tbrain rules  --project Tbrain

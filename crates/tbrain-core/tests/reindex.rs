@@ -233,6 +233,7 @@ fn approval_and_rejection_restore_only_reviewed_rules() {
         updated_at: "2023-01-01".into(),
         basis: "user_stated".into(),
         quote: None,
+        ..Default::default()
     });
     store.write_index_and_meta(&meta).unwrap();
     review_candidate_rule(&cfg, &store.project_id, None, "R2", true).unwrap();

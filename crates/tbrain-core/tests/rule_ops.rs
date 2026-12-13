@@ -1,0 +1,298 @@
+//! docs/MEMORY_RULES.md cases for writing rules through `tbrain flag`.
+use chrono::{TimeZone, Utc};
+use std::fs;
+use std::path::PathBuf;
+use tbrain_core::config::TbrainConfig;
+use tbrain_core::gitinfo::Worktree;
+use tbrain_core::reindex::{reindex, Mode};
+use tbrain_core::ruleops::{apply_rule_request, evidence_excerpt, RuleOp, RuleRequest, RuleScope};
+use tbrain_core::storage::{read_and_parse_session, LongTermRule, ProjectStore, RuleLevel};
+
+struct Fx {
+    _tmp: tempfile::TempDir,
+    cfg: TbrainConfig,
+    store: ProjectStore,
+    clock: std::cell::Cell<u32>,
+}
+
+fn fixture() -> Fx {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = TbrainConfig::default();
+    cfg.memory_root = tmp.path().join("memory");
+    let project = cfg.upsert_project("Demo".into(), vec![tmp.path().join("repo").display().to_string()]);
+    let store = ProjectStore::new(&cfg.memory_root, &project.id, &project.name);
+    Fx { _tmp: tmp, cfg, store, clock: std::cell::Cell::new(0) }
+}
+
+impl Fx {
+    /// A user message in `session`; each call is one minute after the previous one.
+    fn say(&self, session: &str, text: &str) -> String {
+        self.say_in(session, text, None)
+    }
+
+    fn say_in(&self, session: &str, text: &str, origin: Option<&Worktree>) -> String {
+        let minute = self.clock.get() + 1;
+        self.clock.set(minute);
+        let at = Utc.with_ymd_and_hms(2026, 12, 1, 8, 0, 0).unwrap() + chrono::Duration::minutes(minute.into());
+        let block = self
+            .store
+            .append_message_from("codex", session, "user", text, at, origin)
+            .unwrap()
+            .unwrap();
+        block.timestamp
+    }
+
+    fn req(&self, session: &str, op: RuleOp) -> RuleRequest {
+        RuleRequest {
+            project_id: self.cfg.projects[0].id.clone(),
+            host_key: format!("codex:{session}"),
+            op,
+            quote: None,
+            block: None,
+            reuse_evidence: false,
+            level: None,
+            scope: None,
+            title: None,
+            target: None,
+            base_version: None,
+        }
+    }
+
+    fn add(&self, session: &str, quote: &str, title: &str, level: RuleLevel) -> LongTermRule {
+        let mut req = self.req(session, RuleOp::Add);
+        req.quote = Some(quote.into());
+        req.title = Some(title.into());
+        req.level = Some(level);
+        req.scope = Some(RuleScope::Project);
+        apply_rule_request(&self.cfg, &req).unwrap().rule
+    }
+
+    fn supersede(&self, session: &str, target: &str, base: u32, quote: &str, title: &str) -> anyhow::Result<LongTermRule> {
+        let mut req = self.req(session, RuleOp::Supersede);
+        req.target = Some(target.into());
+        req.base_version = Some(base);
+        req.quote = Some(quote.into());
+        req.title = Some(title.into());
+        apply_rule_request(&self.cfg, &req).map(|o| o.rule)
+    }
+
+    fn retire(&self, session: &str, target: &str, base: u32, quote: &str) -> anyhow::Result<()> {
+        let mut req = self.req(session, RuleOp::Retire);
+        req.target = Some(target.into());
+        req.base_version = Some(base);
+        req.quote = Some(quote.into());
+        apply_rule_request(&self.cfg, &req).map(|_| ())
+    }
+
+    fn rule(&self, id: &str) -> Option<LongTermRule> {
+        self.store.load_index_meta().unwrap().rules.into_iter().find(|r| r.id == id)
+    }
+
+    fn change_lines(&self, session: &str) -> Vec<String> {
+        let state = self.store.load_active_state().unwrap();
+        let rec = &state.by_host_key[&format!("codex:{session}")];
+        read_and_parse_session(&self.store.root.join(&rec.session_rel_path)).unwrap().change_lines
+    }
+}
+
+fn session_path(fx: &Fx, session: &str) -> String {
+    let state = fx.store.load_active_state().unwrap();
+    state.by_host_key[&format!("codex:{session}")].session_rel_path.replace('\\', "/")
+}
+
+// S01
+#[test]
+fn a_new_constraint_is_active_at_once_with_its_message_as_evidence() {
+    let fx = fixture();
+    let at = fx.say("a", "以后这个项目禁止使用任何外部 API。");
+    let rule = fx.add("a", "禁止使用任何外部 API", "禁止外部 API", RuleLevel::Constraint);
+    assert_eq!((rule.id.as_str(), rule.version, rule.level), ("R1", 1, RuleLevel::Constraint));
+    assert_eq!(rule.source_ref, format!("{}#U1", session_path(&fx, "a")));
+    assert_eq!(rule.evidence_at.as_deref(), Some(at.as_str()));
+    assert_eq!(rule.worktree, None);
+    assert_eq!(fx.rule("R1"), Some(rule));
+    assert!(fx.change_lines("a").iter().any(|l| l.starts_with("- [DECISION] ") && l.contains(r#""action":"add""#)));
+}
+
+fn three_constraints(fx: &Fx) {
+    fx.say("a", "以后禁止使用外部 API。");
+    fx.add("a", "禁止使用外部 API", "禁止外部 API", RuleLevel::Constraint);
+    fx.say("a", "所有功能必须本地运行。");
+    fx.add("a", "必须本地运行", "必须本地运行", RuleLevel::Constraint);
+    fx.say("a", "禁止上传用户原始数据。");
+    fx.add("a", "禁止上传用户原始数据", "禁传原始数据", RuleLevel::Constraint);
+}
+
+// S02, S03
+#[test]
+fn a_partial_relaxation_keeps_the_whole_message_and_leaves_other_rules_alone() {
+    let fx = fixture();
+    three_constraints(&fx);
+    fx.say("b", "之前禁止使用外部 API 的限制放开吧，可以使用地图 API，但是用户原始数据还是不能上传。");
+    let r1 = fx.supersede("b", "R1", 1, "可以使用地图 API", "仅放开地图 API").unwrap();
+    assert_eq!(r1.version, 2);
+    assert_eq!(r1.source_ref, format!("{}#U1", session_path(&fx, "b")));
+    let (shown, cut) = evidence_excerpt(&fx.store, &r1, 300);
+    assert!(!cut && shown.contains("但是用户原始数据还是不能上传"), "{shown}");
+    assert_eq!(fx.rule("R2").unwrap().version, 1);
+    assert_eq!(fx.rule("R3").unwrap().version, 1);
+    let meta = fx.store.load_index_meta().unwrap();
+    assert!(meta.retired_rules.iter().any(|r| r.id == "R1" && r.version == 1));
+
+    // S03: a module exception has no expiry; later activity leaves it in force.
+    fx.say("c", "这个数据分析模块就用 Python 写吧。");
+    fx.supersede("c", "R2", 1, "这个数据分析模块就用 Python 写吧", "数据分析模块例外：Python").unwrap();
+    fx.say("c", "继续做别的。");
+    fx.add("c", "继续做别的", "无关决定", RuleLevel::Decision);
+    let r2 = fx.rule("R2").unwrap();
+    assert_eq!((r2.version, r2.text.as_str()), (2, "数据分析模块例外：Python"));
+}
+
+// S04
+#[test]
+fn a_retired_rule_leaves_the_active_set_and_keeps_its_history() {
+    let fx = fixture();
+    three_constraints(&fx);
+    fx.say("b", "之前那个必须本地运行的限制取消了。");
+    fx.retire("b", "R2", 1, "必须本地运行的限制取消了").unwrap();
+    assert!(fx.rule("R2").is_none());
+    let meta = fx.store.load_index_meta().unwrap();
+    let retired = meta.retired_rules.iter().find(|r| r.id == "R2").unwrap();
+    assert!(retired.reason.as_deref().unwrap().contains("必须本地运行的限制取消了"));
+}
+
+// S05
+#[test]
+fn a_stale_version_changes_nothing_and_leaves_conflict_evidence() {
+    let fx = fixture();
+    three_constraints(&fx);
+    fx.say("x", "外部 API 只允许地图。");
+    fx.say("y", "外部 API 全部放开。");
+    fx.supersede("x", "R1", 1, "外部 API 只允许地图", "只允许地图 API").unwrap();
+    let error = fx.supersede("y", "R1", 1, "外部 API 全部放开", "外部 API 全部放开").unwrap_err();
+    assert!(error.to_string().contains("R1 已是 v2"), "{error}");
+    assert!(error.to_string().contains("外部 API 只允许地图"), "{error}");
+    let r1 = fx.rule("R1").unwrap();
+    assert_eq!((r1.version, r1.text.as_str()), (2, "只允许地图 API"));
+    let lines = fx.change_lines("y");
+    assert!(lines.iter().any(|l| l.starts_with("- [CONFLICT] ")), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.starts_with("- [DECISION] ")));
+}
+
+// S08, S09, S10
+#[test]
+fn bad_evidence_or_targets_are_rejected_without_writing() {
+    let fx = fixture();
+    fx.say("a", "以后都用 pwsh。");
+    fx.store
+        .append_message("codex", "a", "assistant", "好的，我以后用 pwsh。", Utc::now())
+        .unwrap();
+    let mut req = fx.req("a", RuleOp::Add);
+    req.title = Some("用 pwsh".into());
+    req.level = Some(RuleLevel::Constraint);
+    req.scope = Some(RuleScope::Project);
+    req.quote = Some("以后用 pwsh".into());
+    req.block = Some("A1".into());
+    let error = apply_rule_request(&fx.cfg, &req).unwrap_err();
+    assert!(error.to_string().contains("来源必须是用户块"), "{error}");
+    req.block = None;
+    for quote in ["以后都用 bash", "   "] {
+        req.quote = Some(quote.into());
+        assert!(apply_rule_request(&fx.cfg, &req).is_err(), "{quote:?} must be rejected");
+    }
+    assert!(fx.supersede("a", "R9", 1, "以后都用 pwsh", "x").unwrap_err().to_string().contains("R9 不存在"));
+    assert!(fx.store.load_index_meta().unwrap().rules.is_empty());
+    assert!(fx.change_lines("a").is_empty());
+
+    fx.add("a", "以后都用 pwsh", "用 pwsh", RuleLevel::Constraint);
+    fx.say("a", "pwsh 的要求取消。");
+    fx.retire("a", "R1", 1, "pwsh 的要求取消").unwrap();
+    assert!(fx.supersede("a", "R1", 1, "pwsh 的要求取消", "x").unwrap_err().to_string().contains("已撤销"));
+}
+
+// S11
+#[test]
+fn repeating_an_add_returns_the_active_rule_but_not_a_retired_one() {
+    let fx = fixture();
+    fx.say("a", "以后都用 pwsh。");
+    let first = fx.add("a", "以后都用 pwsh", "用 pwsh", RuleLevel::Constraint);
+    let mut req = fx.req("a", RuleOp::Add);
+    req.quote = Some("以后都用  pwsh".into());
+    req.title = Some("用 pwsh".into());
+    req.level = Some(RuleLevel::Constraint);
+    req.scope = Some(RuleScope::Project);
+    let again = apply_rule_request(&fx.cfg, &req).unwrap();
+    assert_eq!((again.action, again.rule.id.as_str()), ("unchanged", first.id.as_str()));
+    assert_eq!(fx.store.load_index_meta().unwrap().rules.len(), 1);
+
+    fx.retire("a", "R1", 1, "以后都用 pwsh").unwrap();
+    let fresh = apply_rule_request(&fx.cfg, &req).unwrap();
+    assert_eq!((fresh.action, fresh.rule.id.as_str()), ("add", "R2"));
+}
+
+// S12
+#[test]
+fn rebuilding_from_session_markdown_gives_the_same_rules() {
+    let fx = fixture();
+    fx.say("a", "脚本统一用 pwsh。");
+    fx.add("a", "脚本统一用 pwsh", "脚本用 pwsh", RuleLevel::Constraint);
+    fx.say("b", "改成脚本用 pwsh -NoProfile。");
+    fx.supersede("b", "R1", 1, "脚本用 pwsh -NoProfile", "脚本用 pwsh -NoProfile").unwrap();
+    fx.say("a", "再补一句：禁止调用 powershell.exe。");
+    fx.supersede("a", "R1", 2, "禁止调用 powershell.exe", "pwsh -NoProfile，禁用 powershell.exe").unwrap();
+    fx.say("a", "另外文档用中文。");
+    fx.add("a", "文档用中文", "文档用中文", RuleLevel::Principle);
+    fx.say("b", "文档语言的要求不要了。");
+    fx.retire("b", "R2", 1, "文档语言的要求不要了").unwrap();
+
+    let before = fx.store.load_index_meta().unwrap();
+    assert_eq!(fx.rule("R1").unwrap().version, 3);
+    fs::remove_file(fx.store.index_meta_path()).unwrap();
+    fs::remove_file(fx.store.index_path()).unwrap();
+    reindex(&fx.store, Mode::Write).unwrap();
+    let after = fx.store.load_index_meta().unwrap();
+    assert_eq!(after.rules, before.rules);
+    assert_eq!(after.retired_rules, before.retired_rules);
+}
+
+// S20
+#[test]
+fn reused_evidence_corrects_scope_without_a_new_user_message() {
+    let fx = fixture();
+    fx.say("a", "这个实验工作树里先关掉缓存。");
+    fx.add("a", "先关掉缓存", "关掉缓存", RuleLevel::Constraint);
+    let top = PathBuf::from(r"D:\repo-exp");
+    let origin = Worktree { top: top.clone(), common_dir: PathBuf::from(r"D:\repo\.git"), head: Some("exp".into()) };
+    fx.say_in("w", "查一下登录 500 的问题。", Some(&origin));
+
+    let mut req = fx.req("w", RuleOp::Supersede);
+    req.target = Some("R1".into());
+    req.base_version = Some(1);
+    req.reuse_evidence = true;
+    req.scope = Some(RuleScope::Worktree);
+    req.title = Some("实验工作树关掉缓存".into());
+    let rule = apply_rule_request(&fx.cfg, &req).unwrap().rule;
+    assert_eq!(rule.version, 2);
+    assert_eq!(rule.source_ref, format!("{}#U1", session_path(&fx, "a")));
+    assert_eq!(rule.worktree.as_deref(), Some(r"D:\repo-exp"));
+    let lines = fx.change_lines("w");
+    assert!(lines.iter().any(|l| l.contains(r#""reused_evidence":true"#)), "{lines:?}");
+
+    // A session without a recorded worktree cannot narrow a rule to one.
+    req.host_key = "codex:a".into();
+    req.base_version = Some(2);
+    assert!(apply_rule_request(&fx.cfg, &req).unwrap_err().to_string().contains("没有记录工作树"));
+}
+
+// S21
+#[test]
+fn long_evidence_is_shown_as_a_window_around_the_quote() {
+    let fx = fixture();
+    let log = "ERROR 2026-12-01 timeout at step 42; ".repeat(9);
+    fx.say("a", &format!("{log}可以使用地图 API，但是原始数据禁上传。"));
+    let rule = fx.add("a", "可以使用地图 API", "地图 API 可用", RuleLevel::Constraint);
+    let (shown, cut) = evidence_excerpt(&fx.store, &rule, 300);
+    assert!(cut);
+    assert!(shown.contains("但是原始数据禁上传"), "{shown}");
+    assert!(shown.starts_with('…'));
+}

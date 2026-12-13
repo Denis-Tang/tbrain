@@ -11,17 +11,17 @@ use tbrain_core::contract::write_default_contract;
 use tbrain_core::dream::{
     ensure_dreaming_enabled, run_dream_all, test_llm_connection, DreamMode, DreamOptions,
 };
-use tbrain_core::flag::{record_flag, FlagRequest};
 use tbrain_core::hook::handle_hook;
 use tbrain_core::hosts::{connect_host, disconnect_host, status_all, ALL_HOSTS};
 use tbrain_core::role::role_and_caller;
 use tbrain_core::rules::{render_rules_text, resolve_effective_rules, review_candidate_rule};
+use tbrain_core::ruleops::{apply_rule_request, RuleOp, RuleRequest, RuleScope};
 use tbrain_core::scheduler::{query_windows_schedule, sync_windows_schedule};
 use tbrain_core::search::{
     list_facts, list_sessions, read_memory_batch, search_memory, FactsRequest, ListRequest,
     ReadBatchItem, ReadRequest, SearchRequest,
 };
-use tbrain_core::storage::{ChangeKind, ProjectStore};
+use tbrain_core::storage::{ProjectStore, RuleLevel};
 use tbrain_core::usage::{message_kind, summarize, Usage};
 use tbrain_core::verify::{
     approve_ratchet, install_git_pre_commit, remove_git_pre_commit, resolve_project_and_repo,
@@ -55,23 +55,38 @@ enum Commands {
         #[arg(long)]
         event: String,
     },
-    /// 确定性变更打标（冲突 / 新增长期规则 / 撤销），立即可见
+    /// 记录长期规则的新增、修订或撤销，立即生效（规格见 docs/MEMORY_RULES.md）
     Flag {
         #[arg(long)]
         project: String,
-        #[arg(long, default_value = "conflict")]
-        kind: String,
         /// 本会话的宿主键，见 Tbrain 启动提示；找不到该会话时报错，不改用其他会话
         #[arg(long)]
         host_key: String,
+        #[arg(long, value_parser = ["add", "supersede", "retire"])]
+        op: String,
+        /// 用户原话中表明这项要求的一段原文（逐字）
         #[arg(long)]
-        round: Option<u32>,
+        quote: Option<String>,
+        /// 依据所在的用户消息块，默认本会话最后一条用户消息
+        #[arg(long, value_name = "U<n>", conflicts_with = "reuse_evidence")]
+        block: Option<String>,
+        /// 沿用目标规则原有的依据，用来纠正记错的标题、级别或范围
         #[arg(long)]
-        target_rule: Option<String>,
-        #[arg(long, value_name = "CHG_ID")]
-        supersedes: Option<String>,
+        reuse_evidence: bool,
+        #[arg(long, value_parser = ["constraint", "principle", "decision"])]
+        level: Option<String>,
+        #[arg(long, value_parser = ["project", "worktree"])]
+        scope: Option<String>,
+        /// 短标题，仅用于导航
         #[arg(long)]
-        note: Option<String>,
+        title: Option<String>,
+        #[arg(long, value_name = "R<n>")]
+        target: Option<String>,
+        /// 你看到的目标规则版本；与当前版本不符时拒绝修改
+        #[arg(long)]
+        base_version: Option<u32>,
+        #[arg(long)]
+        json: bool,
     },
     /// 从会话 Markdown 检查或重建待合并变更与审批结果
     Reindex {
@@ -422,32 +437,57 @@ fn run() -> Result<()> {
         }
         Commands::Flag {
             project,
-            kind,
             host_key,
-            round,
-            target_rule,
-            supersedes,
-            note,
+            op,
+            quote,
+            block,
+            reuse_evidence,
+            level,
+            scope,
+            title,
+            target,
+            base_version,
+            json,
         } => with_usage("flag", &project, |cfg, usage, output| {
-            let change_kind = match kind.to_ascii_lowercase().as_str() {
-                "new" | "new_rule" => ChangeKind::NewRule,
-                "revoke" | "delete" => ChangeKind::Revoke,
-                _ => ChangeKind::Conflict,
-            };
-            let chg = record_flag(
-                cfg,
-                FlagRequest {
-                    project_id: project.clone(),
-                    kind: change_kind,
-                    host_key,
-                    round_override: round,
-                    target_rule,
-                    supersedes,
-                    note,
+            let request = RuleRequest {
+                project_id: project.clone(),
+                host_key,
+                op: match op.as_str() {
+                    "add" => RuleOp::Add,
+                    "supersede" => RuleOp::Supersede,
+                    _ => RuleOp::Retire,
                 },
-            )?;
+                quote,
+                block,
+                reuse_evidence,
+                level: level.map(|level| match level.as_str() {
+                    "constraint" => RuleLevel::Constraint,
+                    "decision" => RuleLevel::Decision,
+                    _ => RuleLevel::Principle,
+                }),
+                scope: scope.map(|scope| match scope.as_str() {
+                    "worktree" => RuleScope::Worktree,
+                    _ => RuleScope::Project,
+                }),
+                title,
+                target,
+                base_version,
+            };
+            let outcome = apply_rule_request(cfg, &request)?;
             usage.set_counts(1, 1);
-            writeln!(output, "{}", serde_json::to_string_pretty(&chg)?)?;
+            if json {
+                writeln!(output, "{}", serde_json::to_string_pretty(&outcome)?)?;
+            } else {
+                let r = &outcome.rule;
+                let scope = r.worktree.as_deref().map_or("全项目".into(), |w| format!("仅工作树 {w}"));
+                let line = match outcome.action {
+                    "add" => format!("已新增 {} v{}（{} · {scope}）：{}", r.id, r.version, r.level.label(), r.text),
+                    "supersede" => format!("已修订 {} → v{}（{} · {scope}）：{}", r.id, r.version, r.level.label(), r.text),
+                    "retire" => format!("已撤销 {} v{}：{}", r.id, r.version, r.text),
+                    _ => format!("已有相同规则 {} v{}，未重复记录：{}", r.id, r.version, r.text),
+                };
+                writeln!(output, "{line}\n依据 {}", r.source_ref)?;
+            }
             Ok(())
         })?,
         Commands::Dream {
@@ -982,32 +1022,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn flag_accepts_supersedes_for_a_revoke_without_replacement() {
+    fn flag_parses_a_supersede_and_rejects_unknown_ops_or_mixed_evidence() {
         let cli = Cli::try_parse_from([
-            "tbrain",
-            "flag",
-            "--project",
-            "demo",
-            "--host-key",
-            "codex:s1",
-            "--kind",
-            "revoke",
-            "--supersedes",
-            "chg_old",
+            "tbrain", "flag", "--project", "demo", "--host-key", "codex:s1", "--op", "supersede",
+            "--target", "R3", "--base-version", "2", "--quote", "以后都用 pwsh", "--title", "脚本用 pwsh",
         ])
         .unwrap();
-        assert!(Cli::try_parse_from(["tbrain", "flag", "--project", "demo"]).is_err());
-        let Commands::Flag {
-            kind,
-            target_rule,
-            supersedes,
-            ..
-        } = cli.command
-        else {
+        let Commands::Flag { op, target, base_version, quote, .. } = cli.command else {
             panic!("expected flag command");
         };
-        assert_eq!(kind, "revoke");
-        assert_eq!(target_rule, None);
-        assert_eq!(supersedes.as_deref(), Some("chg_old"));
+        assert_eq!((op.as_str(), target.as_deref(), base_version), ("supersede", Some("R3"), Some(2)));
+        assert_eq!(quote.as_deref(), Some("以后都用 pwsh"));
+        let base = ["tbrain", "flag", "--project", "demo", "--host-key", "codex:s1"];
+        assert!(Cli::try_parse_from(["tbrain", "flag", "--project", "demo", "--op", "add"]).is_err());
+        assert!(Cli::try_parse_from([&base[..], &["--op", "new"]].concat()).is_err());
+        assert!(Cli::try_parse_from(
+            [&base[..], &["--op", "retire", "--block", "U2", "--reuse-evidence"]].concat()
+        )
+        .is_err());
     }
 }

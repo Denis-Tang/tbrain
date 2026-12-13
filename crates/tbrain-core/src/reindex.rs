@@ -1,8 +1,8 @@
 //! Rebuild only the projections for which the raw Markdown has evidence.
-use crate::rules::{Decision, RuleAction};
+use crate::rules::{apply_decision, Decision, RuleAction};
 use crate::storage::{
-    parse_change_line, parse_flexible_timestamp, read_and_parse_session, IndexMeta, LongTermRule,
-    PendingChange, ProjectStore, RetiredRule,
+    parse_change_line, parse_flexible_timestamp, read_and_parse_session, IndexMeta, PendingChange,
+    ProjectStore,
 };
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
@@ -274,11 +274,13 @@ impl Markdown {
         meta.inactive_rule_sources
             .extend(self.inactive.iter().cloned());
 
-        // Fold the history first: an approval can itself be replaced or revoked.
-        let mut active = BTreeMap::<&str, Option<&LongTermRule>>::new();
-        let mut retired = Vec::<&RetiredRule>::new();
+        // Replay with the same function runtime writes use. Rules no decision mentions
+        // (written before decisions existed) are left as they are.
+        let mut rebuilt = IndexMeta::default();
+        let mut touched = BTreeSet::<&str>::new();
         for d in &self.decisions {
             let (action, id, removed, added) = match &d.action {
+                RuleAction::Add { rule } => ("add", &rule.id, &[][..], Some(rule)),
                 RuleAction::Approve { rule, retired } => {
                     ("approve", &rule.id, retired.as_slice(), Some(rule))
                 }
@@ -294,6 +296,9 @@ impl Markdown {
                     Some(rule),
                 ),
             };
+            touched.extend(removed.iter().map(|r| r.id.as_str()));
+            touched.extend(added.map(|r| r.id.as_str()));
+            apply_decision(&mut rebuilt, d);
             report.decisions.push(format!("{action} {id}"));
             if matches!(
                 d.action,
@@ -309,15 +314,9 @@ impl Markdown {
                     false
                 });
             }
-            for r in removed {
-                active.insert(&r.id, None);
-                retired.push(r);
-            }
-            if let Some(rule) = added {
-                active.insert(&rule.id, Some(rule));
-            }
         }
-        for (id, rule) in active {
+        for id in touched {
+            let rule = rebuilt.rules.iter().find(|r| r.id == id);
             let mut found = meta.rules.iter().filter(|r| r.id == id);
             if found.next() != rule || found.next().is_some() {
                 report.differences.push(format!("索引生效规则不一致 {id}"));
@@ -325,11 +324,10 @@ impl Markdown {
                 meta.rules.extend(rule.cloned());
             }
         }
-        for r in retired {
-            let existing = meta
-                .retired_rules
-                .iter_mut()
-                .find(|old| old.id == r.id && old.retired_at == r.retired_at);
+        for r in &rebuilt.retired_rules {
+            let existing = meta.retired_rules.iter_mut().find(|old| {
+                old.id == r.id && old.version == r.version && old.retired_at == r.retired_at
+            });
             if existing.as_deref() != Some(r) {
                 report
                     .differences

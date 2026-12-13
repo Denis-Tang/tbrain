@@ -266,7 +266,7 @@ fn startup_note(
         "用户提出、修改或取消长期要求，或纠正你违反了要求时，用 flag 记录（依据是用户原话）：\n\
          新增 `{command} flag --project \"{id}\" --host-key \"{host_key}\" --op add --level constraint|principle|decision --scope project|worktree --title \"<短标题>\" --quote \"<原话片段>\"`\n\
          修改或撤销加 `--op supersede|retire --target R<n> --base-version <当前版本>`；只纠正记错的标题、级别或范围时用 `--reuse-evidence` 代替 `--quote`。\n\
-         用户的指令与上面的硬约束冲突时，先向用户确认是否修改或撤销该约束。"
+         用户只是重复强调或纠正已有规则时不要新增。用户的指令与上面的硬约束冲突时，先向用户确认是否修改或撤销该约束。"
     ));
 
     let total_facts: usize = meta.sessions.iter().map(|s| s.key_facts.len()).sum();

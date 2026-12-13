@@ -373,3 +373,44 @@ fn a_superseded_label_never_lands_on_the_current_words_of_the_same_session() {
         assert!(!w.excerpt.contains("SUPERSEDED"), "{}", w.excerpt);
     }
 }
+
+// S06, S07
+#[test]
+fn evidence_keeps_its_own_time_and_an_unknown_session_is_refused() {
+    let fx = fixture();
+    fx.say("a", "第一轮。");
+    let second = fx.say("a", "第二轮：以后都用 pwsh。");
+    fx.say("a", "第三轮。");
+    let mut req = fx.req("a", RuleOp::Add);
+    req.block = Some("U2".into());
+    req.quote = Some("以后都用 pwsh".into());
+    req.title = Some("用 pwsh".into());
+    req.level = Some(RuleLevel::Constraint);
+    req.scope = Some(RuleScope::Project);
+    let rule = apply_rule_request(&fx.cfg, &req).unwrap().rule;
+    assert_eq!(rule.evidence_at.as_deref(), Some(second.as_str()));
+
+    let mut stranger = req.clone();
+    stranger.host_key = "codex:missing".into();
+    stranger.title = Some("另一条".into());
+    let error = apply_rule_request(&fx.cfg, &stranger).unwrap_err().to_string();
+    assert!(error.contains("没有会话 codex:missing"), "{error}");
+    assert_eq!(fx.store.load_index_meta().unwrap().rules.len(), 1);
+}
+
+// From the replay evaluation: a repeated correction must not add a twin rule.
+#[test]
+fn an_add_with_the_title_of_an_active_rule_is_refused() {
+    let fx = fixture();
+    fx.say("a", "禁止针对具体酒店写死逻辑。");
+    fx.add("a", "禁止针对具体酒店写死逻辑", "禁止按酒店写死", RuleLevel::Constraint);
+    fx.say("b", "你怎么又根据酒店名字写死了？我已经强调过很多次了。");
+    let mut req = fx.req("b", RuleOp::Add);
+    req.quote = Some("你怎么又根据酒店名字写死了".into());
+    req.title = Some(" 禁止按酒店写死 ".into());
+    req.level = Some(RuleLevel::Constraint);
+    req.scope = Some(RuleScope::Project);
+    let error = apply_rule_request(&fx.cfg, &req).unwrap_err().to_string();
+    assert!(error.contains("已有同名规则 R1"), "{error}");
+    assert_eq!(fx.store.load_index_meta().unwrap().rules.len(), 1);
+}

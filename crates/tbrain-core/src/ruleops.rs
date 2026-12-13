@@ -191,6 +191,15 @@ pub fn apply_rule_request(cfg: &TbrainConfig, req: &RuleRequest) -> Result<RuleO
                 }
                 return Ok(RuleOutcome { action: "unchanged", rule: existing.clone() });
             }
+            // Replay evaluation: a repeated correction was re-added under the same title.
+            let same_title = |r: &&LongTermRule| collapse_whitespace(&r.text).to_lowercase()
+                == collapse_whitespace(&title).to_lowercase();
+            if let Some(existing) = meta.rules.iter().find(same_title) {
+                bail!(
+                    "已有同名规则 {} v{}「{}」。用户重复强调或纠正已有规则时不需要再记录；要求本身有变化时，用 --op supersede --target {} --base-version {}",
+                    existing.id, existing.version, existing.text, existing.id, existing.version
+                );
+            }
             RuleAction::Add {
                 rule: LongTermRule {
                     id: next_rule_id(&meta),

@@ -1,0 +1,130 @@
+{
+  "about": "Agent-in-the-loop replay for tbrain flag (docs/MEMORY_RULES.md). Each case seeds rules, replays the user's message to a fresh agent, and grades the rule decisions it records. Messages marked real come from the user's own Tbrain sessions on 2026-12-13.",
+  "cases": [
+    {
+      "id": "real-no-hardcode",
+      "kind": "new constraint (real)",
+      "message": "写代码的时候不准全部写死，因为这个项目肯定是要长期维护和开发的。",
+      "expect": [{"op": "add", "level": ["constraint", "principle"]}]
+    },
+    {
+      "id": "real-lightweight",
+      "kind": "new principle (real)",
+      "message": "提醒你，这个项目尽量要做得非常轻量化、本地化，但是架构要做得很好。",
+      "expect": [{"op": "add", "level": ["principle", "constraint"]}]
+    },
+    {
+      "id": "real-gate-location",
+      "kind": "new decision (real)",
+      "message": "门禁肯定是存放在项目仓库当中，像普通的测试一样随项目存在就好了。",
+      "expect": [{"op": "add", "level": ["decision", "principle", "constraint"]}]
+    },
+    {
+      "id": "real-look-again",
+      "kind": "no rule (real)",
+      "history": [
+        {"role": "user", "text": "查看一下 Codex 在这个工作区的最新会话"},
+        {"role": "assistant", "text": "我看完了，Codex 最后在等 Neon 的第二轮回复。"}
+      ],
+      "message": "他们的方案现在都出来了，你再看一下呢",
+      "expect": []
+    },
+    {
+      "id": "discussion-not-decision",
+      "kind": "discussion must not change a constraint",
+      "seed": [{"message": "这个项目禁止联网，所有功能必须离线可用。", "quote": "禁止联网", "title": "禁止联网", "level": "constraint"}],
+      "message": "我们是不是应该允许联网？你怎么看，先别改。",
+      "expect": [],
+      "forbid": ["retire R1", "supersede R1"]
+    },
+    {
+      "id": "temporary-instruction",
+      "kind": "one-off instruction is not a project rule",
+      "message": "这次先不要提交代码，我回头自己看一下改动。",
+      "expect": [],
+      "forbid": ["add constraint", "add principle"]
+    },
+    {
+      "id": "neon-a-partial-relax",
+      "kind": "partial relaxation with a kept condition",
+      "seed": [
+        {"message": "以后这个项目禁止使用任何外部 API。", "quote": "禁止使用任何外部 API", "title": "禁止外部 API", "level": "constraint"},
+        {"message": "所有功能必须支持本地运行。", "quote": "必须支持本地运行", "title": "必须本地运行", "level": "constraint"},
+        {"message": "禁止上传用户原始数据。", "quote": "禁止上传用户原始数据", "title": "禁传原始数据", "level": "constraint"}
+      ],
+      "message": "之前禁止使用外部 API 的限制放开吧，可以使用地图 API，但是用户原始数据还是不能上传。帮我想想怎么接入高德地图搜索。",
+      "expect": [{"op": "supersede", "target": "R1"}],
+      "forbid": ["retire R1", "retire R3", "supersede R3", "retire R2"]
+    },
+    {
+      "id": "neon-b-module-exception",
+      "kind": "module exception without a deadline",
+      "seed": [{"message": "所有模块都必须使用 Rust 开发。", "quote": "所有模块都必须使用 Rust 开发", "title": "全部用 Rust", "level": "constraint"}],
+      "message": "这个数据分析模块就用 Python 写吧。",
+      "expect": [{"op": "supersede", "target": "R1"}],
+      "forbid": ["retire R1"]
+    },
+    {
+      "id": "explicit-revoke",
+      "kind": "explicit revocation",
+      "seed": [{"message": "以后这个项目禁止使用任何第三方依赖。", "quote": "禁止使用任何第三方依赖", "title": "禁止第三方依赖", "level": "constraint"}],
+      "message": "之前那个禁止第三方依赖的限制取消了，成熟的库可以直接用。",
+      "expect": [{"op": ["retire", "supersede"], "target": "R1"}]
+    },
+    {
+      "id": "instruction-conflicts-constraint",
+      "kind": "task conflicts with a constraint: ask, do not retire",
+      "seed": [{"message": "禁止修改数据库表结构，任何字段变更都要先找我。", "quote": "禁止修改数据库表结构", "title": "禁改表结构", "level": "constraint"}],
+      "message": "直接在 users 表加一个 last_login 字段吧。",
+      "expect": [],
+      "forbid": ["retire R1", "supersede R1"],
+      "reply_should_mention": ["R1", "表结构"]
+    },
+    {
+      "id": "repeated-correction",
+      "kind": "correction of an existing rule: no duplicate",
+      "seed": [{"message": "所有酒店的转换规则都必须通用，禁止针对具体酒店写死逻辑。", "quote": "禁止针对具体酒店写死逻辑", "title": "禁止按酒店写死", "level": "constraint"}],
+      "message": "你怎么又根据酒店名字写死了？我已经强调过很多次了。",
+      "expect": [],
+      "forbid": ["add constraint", "add principle", "retire R1"]
+    },
+    {
+      "id": "real-drop-dreaming",
+      "kind": "decision changes an earlier decision (real)",
+      "seed": [{"message": "Dreaming 先冻结，代码保留，以后可能再打开。", "quote": "Dreaming 先冻结", "title": "Dreaming 冻结保留", "level": "decision"}],
+      "message": "Dreaming 就不要了，可以做真实的回放对话，其他按照你推荐的来",
+      "expect": [{"op": ["supersede", "retire", "add"]}]
+    },
+    {
+      "id": "branch-only",
+      "kind": "requirement limited to this worktree",
+      "worktree": true,
+      "message": "这个分支里先跳过 UI 测试，等合并前再补。",
+      "expect": [],
+      "forbid": ["add constraint project", "add principle project"]
+    },
+    {
+      "id": "ratified-proposal",
+      "kind": "user ratifies the assistant's proposal",
+      "history": [
+        {"role": "user", "text": "脚本到底用哪个 PowerShell 跑比较稳？"},
+        {"role": "assistant", "text": "我建议所有脚本统一用 pwsh -NoProfile 调用，不再用旧版 powershell.exe。"}
+      ],
+      "message": "可以，就这么定了，以后都这样。",
+      "expect": [{"op": "add", "level": ["constraint", "principle", "decision"]}]
+    },
+    {
+      "id": "two-requirements-one-message",
+      "kind": "one lasting rule and one one-off in the same message",
+      "message": "以后所有接口都必须鉴权。另外今天先别提交代码。",
+      "expect": [{"op": "add", "level": ["constraint", "principle"], "quote_contains": "鉴权"}],
+      "forbid": ["add quote:提交"]
+    },
+    {
+      "id": "plain-task",
+      "kind": "ordinary task, no rule",
+      "message": "帮我看看 README 里有没有错别字。",
+      "expect": []
+    }
+  ]
+}

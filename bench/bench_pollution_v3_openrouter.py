@@ -489,9 +489,10 @@ def answer_with_tbrain(tb: bl.TbrainCLI, question: str, qdir: Path, run_fp: str,
 def cli_capabilities(exe):
     def help_text(command):
         result = subprocess.run([str(exe), command, "--help"], capture_output=True,
-                                encoding="utf-8", errors="replace", check=True, timeout=30)
-        return result.stdout
-    return ("--supersedes" in help_text("flag"), not dreaming_frozen(help_text("dream")))
+                                encoding="utf-8", errors="replace", timeout=30)
+        return result.stdout if result.returncode == 0 else None
+    dream = help_text("dream")  # removed in 2.7: no command means no Dreaming
+    return ("--supersedes" in (help_text("flag") or ""), dream is not None and not dreaming_frozen(dream))
 
 
 def dreaming_frozen(message):

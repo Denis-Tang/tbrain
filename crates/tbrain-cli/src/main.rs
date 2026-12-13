@@ -8,15 +8,11 @@ use std::io::{self, Read};
 use std::path::PathBuf;
 use tbrain_core::config::{config_path, load_config, save_config, TbrainConfig};
 use tbrain_core::contract::write_default_contract;
-use tbrain_core::dream::{
-    ensure_dreaming_enabled, run_dream_all, test_llm_connection, DreamMode, DreamOptions,
-};
 use tbrain_core::hook::handle_hook;
 use tbrain_core::hosts::{connect_host, disconnect_host, status_all, ALL_HOSTS};
 use tbrain_core::role::role_and_caller;
 use tbrain_core::rules::{render_rules_text, resolve_effective_rules};
 use tbrain_core::ruleops::{apply_rule_request, RuleOp, RuleRequest, RuleScope};
-use tbrain_core::scheduler::{query_windows_schedule, sync_windows_schedule};
 use tbrain_core::search::{
     list_facts, list_sessions, read_memory_batch, search_memory, FactsRequest, ListRequest,
     ReadBatchItem, ReadRequest, SearchRequest,
@@ -88,43 +84,16 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// 从会话 Markdown 检查或重建待合并变更与审批结果
+    /// 从会话 Markdown 里的决定记录检查或重建规则索引
     Reindex {
         #[arg(long)]
         project: String,
         /// 只读比较（默认）
-        #[arg(long, conflicts_with_all = ["write", "migrate"])]
+        #[arg(long, conflicts_with = "write")]
         check: bool,
-        /// 备份将覆盖的待办和索引文件后按 Markdown 写回，默认拒绝有损差异
-        #[arg(long, conflicts_with = "migrate")]
+        /// 先备份，再按决定记录写回规则索引
+        #[arg(long)]
         write: bool,
-        /// 备份会话并从旧 pending.json 追加缺失字段，仅 Markdown 待合并的歧义项默认保留
-        #[arg(long)]
-        migrate: bool,
-        /// 与 --migrate 同用，将确认已处理的歧义项补录为 MERGED，省略 ID 时处理全部歧义项
-        #[arg(long, requires = "migrate", conflicts_with_all = ["write", "check"],
-            num_args = 0..=1, value_delimiter = ',', value_name = "chg_id,...", action = clap::ArgAction::Set,
-            value_parser = clap::builder::NonEmptyStringValueParser::new())]
-        resolve_legacy: Option<Vec<String>>,
-        /// 与 --write 同用，有损差异也按 Markdown 覆盖（会先备份）
-        #[arg(long, requires = "write")]
-        force: bool,
-        #[arg(long)]
-        json: bool,
-    },
-    /// [已冻结] 手动或定时触发统一 Dreaming 整理管线（默认单轮结构化提炼 + 遇未解 pending 按需升级工具循环；fast-batch 仅跑单轮提炼）
-    #[command(hide = true)]
-    Dream {
-        #[arg(long)]
-        project: Option<String>,
-        #[arg(long)]
-        force: bool,
-        #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u32).range(1..))]
-        batch_size: u32,
-        #[arg(long, default_value_t = 0)]
-        max_batches: usize,
-        #[arg(long, default_value = "agent", value_parser = ["agent", "fast-batch"])]
-        mode: String,
         #[arg(long)]
         json: bool,
     },
@@ -132,7 +101,7 @@ enum Commands {
     Connect { host: String },
     /// 清爽断开指定宿主（仅移除 Tbrain 块，零残留）
     Disconnect { host: String },
-    /// 查看五端接入状态与定时任务状态
+    /// 查看各宿主接入状态
     Status {
         #[arg(long)]
         json: bool,
@@ -147,30 +116,10 @@ enum Commands {
         #[command(subcommand)]
         action: ProjectAction,
     },
-    /// 查看或配置模型与记忆根目录
+    /// 查看或修改记忆根目录
     Config {
         #[arg(long)]
         memory_root: Option<String>,
-        #[arg(long)]
-        base_url: Option<String>,
-        #[arg(long)]
-        api_key: Option<String>,
-        #[arg(long)]
-        model: Option<String>,
-        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
-        timeout_secs: Option<u64>,
-        #[arg(long)]
-        test_llm: bool,
-    },
-    /// [已冻结] 同步或查询 Windows 夜间定时整理任务（冻结期间仅允许关闭）
-    #[command(hide = true)]
-    Schedule {
-        #[arg(long)]
-        enable: Option<bool>,
-        #[arg(long)]
-        time: Option<String>,
-        #[arg(long)]
-        run_on_boot: Option<bool>,
     },
     /// 查看某项目的长期规则、退役规则与会话目录
     Inspect {
@@ -399,32 +348,21 @@ fn run() -> Result<()> {
                 .unwrap_or_else(|_| serde_json::json!({}));
             println!("{}", serde_json::to_string(&out)?);
         }
-        Commands::Reindex { project, write, migrate, resolve_legacy, force, json, .. } => {
-            use tbrain_core::reindex::{reindex_with_resolution, Mode};
+        Commands::Reindex { project, write, json, .. } => {
+            use tbrain_core::reindex::{reindex, Mode};
             let store = project_store(&load_config()?, &project)?;
-            let mode = if write { Mode::Write } else if migrate { Mode::Migrate } else { Mode::Check };
-            let report = reindex_with_resolution(&store, mode, force, resolve_legacy.as_deref())?;
+            let mode = if write { Mode::Write } else { Mode::Check };
+            let report = reindex(&store, mode)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 let result = match mode {
                     Mode::Check => "只读检查",
-                    Mode::Write => "已写回，以下为写前差异",
-                    Mode::Migrate => "已迁移，以下为剩余差异",
+                    Mode::Write => "已按决定记录写回，以下为写前差异",
                 };
-                println!("{result}。待合并 {} 条，审批与退役 {} 条，补充 {} 条，差异 {} 项",
-                    report.pending_count, report.decisions.len(), report.migrated, report.differences.len());
-                for (label, diffs) in [
-                    ("有损差异", report.lossy_differences.as_slice()),
-                    ("增补差异", report.additive_differences.as_slice()),
-                    ("其他差异", report.other_differences()),
-                ] {
-                    if !diffs.is_empty() {
-                        println!("{label}（{} 项）", diffs.len());
-                        for diff in diffs {
-                            println!("- {diff}");
-                        }
-                    }
+                println!("{result}。决定记录 {} 条，差异 {} 项", report.decisions.len(), report.differences.len());
+                for diff in &report.differences {
+                    println!("- {diff}");
                 }
                 for backup in report.backups {
                     println!("备份 {backup}");
@@ -487,35 +425,6 @@ fn run() -> Result<()> {
             }
             Ok(())
         })?,
-        Commands::Dream {
-            project,
-            force,
-            batch_size,
-            max_batches,
-            mode,
-            json,
-        } => {
-            ensure_dreaming_enabled()?;
-            let cfg = load_config()?;
-            let opts = DreamOptions {
-                project_id: project,
-                force,
-                batch_size: batch_size as usize,
-                max_batches,
-                mode: if mode == "fast-batch" {
-                    DreamMode::FastBatch
-                } else {
-                    DreamMode::Agent
-                },
-                ..Default::default()
-            };
-            let reports = run_dream_all(&cfg, &opts, |ev| {
-                if !json {
-                    eprintln!("[{:>3}%] {}", ev.percent, ev.message);
-                }
-            })?;
-            println!("{}", serde_json::to_string_pretty(&reports)?);
-        }
         Commands::Connect { host } => {
             let exe = current_exe();
             if host.eq_ignore_ascii_case("all") {
@@ -544,7 +453,6 @@ fn run() -> Result<()> {
         Commands::Status { json } => {
             let exe = current_exe();
             let hosts = status_all(&exe);
-            let sched = query_windows_schedule();
             let cfg = load_config()?;
             if json {
                 println!(
@@ -553,14 +461,12 @@ fn run() -> Result<()> {
                         "version": tbrain_core::VERSION,
                         "memory_root": cfg.memory_root,
                         "projects": cfg.projects.len(),
-                        "hosts": hosts,
-                        "schedule": sched
+                        "hosts": hosts
                     }))?
                 );
             } else {
                 println!("Tbrain V2 ({})", tbrain_core::VERSION);
                 println!("记忆根目录: {}", cfg.memory_root.display());
-                println!("定时整理: {}", sched.detail);
                 for h in hosts {
                     let mark = match (h.connected, h.status.as_str()) {
                         (true, "stale") => "[需修复]",
@@ -593,34 +499,11 @@ fn run() -> Result<()> {
                 }
             }
         }
-        Commands::Config {
-            memory_root,
-            base_url,
-            api_key,
-            model,
-            timeout_secs,
-            test_llm,
-        } => {
+        Commands::Config { memory_root } => {
             let mut cfg = load_config()?;
             let mut changed = false;
             if let Some(m) = memory_root {
                 cfg.memory_root = PathBuf::from(m);
-                changed = true;
-            }
-            if let Some(u) = base_url {
-                cfg.llm.base_url = u;
-                changed = true;
-            }
-            if let Some(k) = api_key {
-                cfg.llm.api_key = k;
-                changed = true;
-            }
-            if let Some(m) = model {
-                cfg.llm.model = m;
-                changed = true;
-            }
-            if let Some(seconds) = timeout_secs {
-                cfg.llm.timeout_secs = seconds;
                 changed = true;
             }
             if changed {
@@ -630,36 +513,7 @@ fn run() -> Result<()> {
                 }
                 save_config(&cfg)?;
             }
-            if test_llm {
-                let msg = test_llm_connection(&cfg.llm)?;
-                println!("{}", serde_json::json!({ "ok": true, "message": msg }));
-            } else {
-                cfg.llm.api_key.clear();
-                println!("{}", serde_json::to_string_pretty(&cfg)?);
-            }
-        }
-        Commands::Schedule {
-            enable,
-            time,
-            run_on_boot,
-        } => {
-            let mut cfg = load_config()?;
-            if let Some(e) = enable {
-                cfg.dream_schedule.enabled = e;
-            }
-            if cfg.dream_schedule.enabled {
-                // 冻结期间只允许关闭定时任务
-                ensure_dreaming_enabled()?;
-            }
-            if let Some(t) = time {
-                cfg.dream_schedule.time = t;
-            }
-            if let Some(b) = run_on_boot {
-                cfg.dream_schedule.run_on_boot = b;
-            }
-            save_config(&cfg)?;
-            let status = sync_windows_schedule(&current_exe(), &cfg.dream_schedule)?;
-            println!("{}", serde_json::to_string_pretty(&status)?);
+            println!("{}", serde_json::to_string_pretty(&cfg)?);
         }
         Commands::Inspect { project, json } => {
             let cfg = load_config()?;
@@ -783,18 +637,6 @@ fn run() -> Result<()> {
                 }
                 for rule in result.matched_rules {
                     writeln!(output, "[长期规则] {} ({})", rule.text, rule.source_ref)?;
-                }
-                for pending in result.matched_pending {
-                    let label = pending.superseded_by.map_or_else(
-                        || "[待合并]".into(),
-                        |id| format!("[待合并 · 已被 {id} 取代，勿用]"),
-                    );
-                    writeln!(
-                        output,
-                        "{label} {} {}",
-                        pending.source,
-                        pending.change.note.as_deref().unwrap_or("")
-                    )?;
                 }
                 if !result.unexpanded_sessions.is_empty() {
                     writeln!(output, "\n后续页会话")?;

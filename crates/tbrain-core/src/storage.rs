@@ -8,102 +8,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ChangeKind {
-    Conflict,
-    NewRule,
-    Revoke,
-}
-
-impl ChangeKind {
-    pub fn label(&self) -> &'static str {
-        match self {
-            ChangeKind::Conflict => "CONFLICT",
-            ChangeKind::NewRule => "NEW_RULE",
-            ChangeKind::Revoke => "REVOKE",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingChange {
-    pub id: String,
-    pub kind: ChangeKind,
-    pub session_id: String,
-    pub session_rel_path: String,
-    pub block_id: String,
-    pub round: u32,
-    pub user_timestamp: String,
-    #[serde(default)]
-    pub target_rule: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supersedes: Option<String>,
-    #[serde(default)]
-    pub note: Option<String>,
-    pub created_at: String,
-}
-
-// Keep ordinary text readable. Quote only values that would break the line or
-// look like another field, without interpreting escapes in legacy notes.
-fn change_field(label: &str, value: &str) -> String {
-    if value.trim() != value || value.is_empty() || value.contains(['\n', '\r', '|']) {
-        let escaped = serde_json::Value::String(value.into()).to_string().replace('|', "\\u007c");
-        format!(" | {label}(JSON): {escaped}")
-    } else {
-        format!(" | {label}: {value}")
-    }
-}
-
-pub fn parse_change_line(line: &str, session_id: &str, session_rel_path: &str) -> Result<PendingChange> {
-    let invalid = || anyhow!("变更行格式错误");
-    let (header, body) = line.strip_prefix("- [PENDING | ")
-        .and_then(|s| s.split_once("] 第 ")).ok_or_else(invalid)?;
-    let (kind, rest) = header.split_once(" | ").ok_or_else(invalid)?;
-    let kind = match kind {
-        "NEW_RULE" => ChangeKind::NewRule,
-        "CONFLICT" => ChangeKind::Conflict,
-        "REVOKE" => ChangeKind::Revoke,
-        _ => return Err(invalid()),
-    };
-    let (time, id) = rest.split_once(" | id:").ok_or_else(invalid)?;
-    let (round, body) = body.split_once(" 轮 (").ok_or_else(invalid)?;
-    let (block, mut fields) = body.split_once(')').ok_or_else(invalid)?;
-    if id.is_empty() || time.is_empty() || !is_block_id(block) {
-        return Err(invalid());
-    }
-    let mut change = PendingChange {
-        id: id.into(), kind, session_id: session_id.into(), session_rel_path: session_rel_path.into(),
-        block_id: block.into(), round: round.parse()?, user_timestamp: time.into(),
-        target_rule: None, note: None, supersedes: None, created_at: time.into(),
-    };
-    if let Some((rest, previous)) = fields.rsplit_once(" | 取代: ") {
-        if previous.starts_with("chg_") && !previous.contains(char::is_whitespace) {
-            change.supersedes = Some(previous.into());
-            fields = rest;
-        }
-    }
-    if let Some((rest, created)) = fields.rsplit_once(" | 打标时间: ") {
-        if DateTime::parse_from_rfc3339(created).is_ok() {
-            change.created_at = created.into();
-            fields = rest;
-        }
-    }
-    let (target, note) = fields.split_once(" | 备注").map_or((fields, None), |(t, n)| (t, Some(n)));
-    let decode = |field: &str| -> Result<String> {
-        if let Some(json) = field.strip_prefix("(JSON): ") {
-            Ok(serde_json::from_str(json)?)
-        } else {
-            Ok(field.strip_prefix(": ").ok_or_else(invalid)?.into())
-        }
-    };
-    if !target.is_empty() {
-        change.target_rule = Some(decode(target.strip_prefix(" | 目标").ok_or_else(invalid)?)?);
-    }
-    change.note = note.map(decode).transpose()?;
-    Ok(change)
-}
-
 /// How prominently a rule is shown: constraints in full at the top, principles by title,
 /// decisions only through search. See docs/MEMORY_RULES.md.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,21 +72,6 @@ impl Default for LongTermRule {
             evidence_at: None,
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CandidateRule {
-    pub id: String,
-    pub text: String,
-    pub source_ref: String,
-    #[serde(default = "default_source_basis")]
-    pub basis: String,
-    #[serde(default)]
-    pub quote: Option<String>,
-    pub reason: String,
-    #[serde(default)]
-    pub supersedes_rule_id: Option<String>,
-    pub created_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -389,23 +278,6 @@ pub struct ParsedSession {
     original: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PruneRange {
-    pub start_block: String,
-    pub end_block: String,
-    #[serde(default)]
-    pub continue_from: Option<String>,
-    #[serde(default)]
-    pub reason: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PruneResult {
-    pub pruned_rel_path: String,
-    pub removed_blocks: usize,
-    pub skipped_protected: Vec<String>,
-}
-
 pub struct ProjectStore {
     pub project_id: String,
     pub project_name: String,
@@ -423,10 +295,6 @@ impl ProjectStore {
 
     pub fn index_path(&self) -> PathBuf {
         self.root.join("INDEX.md")
-    }
-
-    pub fn pending_path(&self) -> PathBuf {
-        self.root.join("pending.json")
     }
 
     pub fn active_state_path(&self) -> PathBuf {
@@ -553,9 +421,6 @@ impl ProjectStore {
             let meta = self.load_index_meta()?;
             self.write_index_and_meta(&meta)?;
         }
-        if !self.pending_path().exists() {
-            atomic_write(&self.pending_path(), b"[]\n")?;
-        }
         Ok(())
     }
 
@@ -577,23 +442,6 @@ impl ProjectStore {
         let md = render_index_markdown(&self.project_name, &meta);
         atomic_write(&self.index_path(), md.as_bytes())?;
         Ok(())
-    }
-
-    pub fn load_pending(&self) -> Result<Vec<PendingChange>> {
-        let p = self.pending_path();
-        if !p.exists() {
-            return Ok(Vec::new());
-        }
-        let raw = fs::read_to_string(&p)?;
-        let mut items: Vec<PendingChange> = serde_json::from_str(&raw).unwrap_or_default();
-        sort_pending_newest_first(&mut items);
-        Ok(items)
-    }
-
-    pub fn save_pending(&self, items: &mut Vec<PendingChange>) -> Result<()> {
-        sort_pending_newest_first(items);
-        let json = serde_json::to_string_pretty(items)?;
-        atomic_write(&self.pending_path(), json.as_bytes())
     }
 
     pub fn load_active_state(&self) -> Result<ActiveSessionsState> {
@@ -859,32 +707,6 @@ impl ProjectStore {
         Ok(Some(block))
     }
 
-    pub fn append_change_line_to_session(
-        &self,
-        session_rel_path: &str,
-        change: &PendingChange,
-    ) -> Result<()> {
-        let mut line = format!(
-            "- [PENDING | {} | {} | id:{}] 第 {} 轮 ({})",
-            change.kind.label(),
-            change.user_timestamp,
-            change.id,
-            change.round,
-            change.block_id
-        );
-        if let Some(target) = &change.target_rule {
-            line.push_str(&change_field("目标", target));
-        }
-        if let Some(note) = &change.note {
-            line.push_str(&change_field("备注", note));
-        }
-        line.push_str(&format!(" | 打标时间: {}", change.created_at));
-        if let Some(id) = &change.supersedes {
-            line.push_str(&format!(" | 取代: {id}"));
-        }
-        self.append_session_records(session_rel_path, &line)
-    }
-
     pub(crate) fn append_session_records(&self, session_rel_path: &str, lines: &str) -> Result<()> {
         let abs_path = self.resolve_memory_file(&session_rel_path.replace('\\', "/"))?;
         let mut raw = fs::read_to_string(&abs_path)?;
@@ -965,234 +787,6 @@ impl ProjectStore {
         }
         Ok(path)
     }
-
-    pub fn mark_session_dreamed(&self, session_id: &str, at: DateTime<Utc>) -> Result<()> {
-        let mut meta = self.load_index_meta()?;
-        let entry = meta
-            .sessions
-            .iter_mut()
-            .find(|s| s.session_id == session_id)
-            .ok_or_else(|| anyhow!("找不到会话索引: {session_id}"))?;
-        entry.dreamed_at = Some(at.to_rfc3339());
-        self.write_index_and_meta(&meta)
-    }
-
-    pub fn protected_blocks_for_session(&self, session_id: &str) -> Result<BTreeSet<String>> {
-        let mut protected = BTreeSet::new();
-        // 1. Referenced by rules or indexed facts
-        let meta = self.load_index_meta()?;
-        let entry = meta.sessions.iter().find(|s| s.session_id == session_id);
-        if let Some(entry) = entry {
-            let raw_path = entry.raw_rel_path.replace('\\', "/");
-            let sources = meta
-                .rules
-                .iter()
-                .map(|r| &r.source_ref)
-                .chain(meta.retired_rules.iter().map(|r| &r.source_ref))
-                .chain(meta.candidate_rules.iter().map(|r| &r.source_ref))
-                .chain(
-                    meta.sessions
-                        .iter()
-                        .flat_map(|s| s.key_facts.iter())
-                        .map(|f| &f.source_ref),
-                );
-            for source in sources {
-                if let Some((path, blocks)) = parse_source_ref_blocks(source) {
-                    if path == raw_path {
-                        protected.extend(blocks);
-                    }
-                }
-            }
-        }
-        // 2. Referenced by pending.json
-        for p in self.load_pending()? {
-            if p.session_id == session_id {
-                protected.insert(p.block_id);
-            }
-        }
-        // 3. Referenced in session's own 变更区
-        if let Some(entry) = entry {
-            let abs = self.root.join(&entry.raw_rel_path);
-            if abs.exists() {
-                let parsed = read_and_parse_session(&abs)?;
-                for line in &parsed.change_lines {
-                    for reference in line.split('#').skip(1) {
-                        let id = reference
-                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-                            .next()
-                            .unwrap_or("");
-                        if is_block_id(id) {
-                            protected.insert(id.to_string());
-                        }
-                    }
-                    for part in line.split('(').skip(1) {
-                        if let Some((id, _)) = part.split_once(')') {
-                            if is_block_id(id.trim()) {
-                                protected.insert(id.trim().to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(protected)
-    }
-
-    /// Deterministic delete-only pruning: NEVER alters raw session file!
-    /// Writes pruned reading copy to `pruned/<YYYY-MM>/<session_id>.md` with deterministic
-    /// continuation markers and hard protection for all rule/change-referenced blocks.
-    pub fn apply_deterministic_prune(
-        &self,
-        session_id: &str,
-        ranges: &[PruneRange],
-    ) -> Result<PruneResult> {
-        let mut meta = self.load_index_meta()?;
-        let entry = meta
-            .sessions
-            .iter()
-            .find(|s| s.session_id == session_id)
-            .cloned()
-            .ok_or_else(|| anyhow!("找不到会话索引: {}", session_id))?;
-
-        let raw_rel = entry.raw_rel_path.replace('\\', "/");
-        let raw_suffix = raw_rel
-            .strip_prefix("sessions/")
-            .filter(|_| is_safe_relative_path(&raw_rel))
-            .ok_or_else(|| anyhow!("无效的原话路径: {raw_rel}"))?;
-        let raw_abs = self.resolve_memory_file(&raw_rel)?;
-        let parsed = read_and_parse_session(&raw_abs)?;
-        let protected = self.protected_blocks_for_session(session_id)?;
-
-        // Map block_id -> index
-        let id_to_idx: HashMap<&str, usize> = parsed
-            .blocks
-            .iter()
-            .enumerate()
-            .map(|(i, b)| (b.block_id.as_str(), i))
-            .collect();
-
-        let mut deleted_mask = vec![false; parsed.blocks.len()];
-        let mut skipped_protected = Vec::new();
-
-        for r in ranges {
-            let &s_idx = id_to_idx
-                .get(r.start_block.as_str())
-                .ok_or_else(|| anyhow!("剪辑起始块不存在: {}", r.start_block))?;
-            let &e_idx = id_to_idx
-                .get(r.end_block.as_str())
-                .ok_or_else(|| anyhow!("剪辑结束块不存在: {}", r.end_block))?;
-            let (lo, hi) = if s_idx <= e_idx {
-                (s_idx, e_idx)
-            } else {
-                (e_idx, s_idx)
-            };
-            for idx in lo..=hi {
-                let block = &parsed.blocks[idx];
-                let bid = &block.block_id;
-                if protected.contains(bid) || block.role == "user" {
-                    if !skipped_protected.contains(bid) {
-                        skipped_protected.push(bid.clone());
-                    }
-                } else {
-                    deleted_mask[idx] = true;
-                }
-            }
-        }
-
-        // Render pruned markdown directly from authoritative raw blocks (zero rewriting!).
-        let mut out = String::new();
-        out.push_str(&format!("# {}（精简阅读版）\n\n", parsed.title));
-        out.push_str(&format!(
-            "- session_id: `{}`\n- host: `{}`\n- started_at: `{}`\n- raw_source: `{}`\n\n",
-            parsed.session_id, parsed.host, parsed.started_at, entry.raw_rel_path
-        ));
-        out.push_str("## 变更区\n\n");
-        if parsed.change_lines.is_empty() {
-            out.push_str("（无）\n\n");
-        } else {
-            for line in &parsed.change_lines {
-                out.push_str(line);
-                out.push('\n');
-            }
-            out.push('\n');
-        }
-
-        out.push_str("## 会话原话（只删不改精简版）\n\n");
-        let mut removed_blocks = 0usize;
-        let mut last_kept_id: Option<String> = None;
-        let mut i = 0usize;
-        while i < parsed.blocks.len() {
-            if !deleted_mask[i] {
-                let b = &parsed.blocks[i];
-                out.push_str(&format!(
-                    "### {} [{}]\n{}\n\n",
-                    b.block_id, b.timestamp, b.content
-                ));
-                last_kept_id = Some(b.block_id.clone());
-                i += 1;
-            } else {
-                let start_i = i;
-                while i < parsed.blocks.len() && deleted_mask[i] {
-                    i += 1;
-                }
-                let end_i = i - 1;
-                let count = end_i - start_i + 1;
-                removed_blocks += count;
-                let start_id = &parsed.blocks[start_i].block_id;
-                let end_id = &parsed.blocks[end_i].block_id;
-                let anchor = match &last_kept_id {
-                    Some(prev) => format!("接续自 {}", prev),
-                    None => "接续自 会话起点".to_string(),
-                };
-                if start_id == end_id {
-                    out.push_str(&format!(
-                        "> [已省略：{}（共 1 段），{}]\n\n",
-                        start_id, anchor
-                    ));
-                } else {
-                    out.push_str(&format!(
-                        "> [已省略：{} ~ {}（共 {} 段），{}]\n\n",
-                        start_id, end_id, count, anchor
-                    ));
-                }
-            }
-        }
-
-        let pruned_rel = format!("pruned/{raw_suffix}");
-        let pruned_abs = self.root.join(&pruned_rel);
-        let pruned_root = self.root.join("pruned");
-        fs::create_dir_all(&pruned_root)?;
-        let expected_root = self.root.canonicalize()?.join("pruned");
-        let parent = pruned_abs
-            .parent()
-            .ok_or_else(|| anyhow!("无效的精简版路径"))?;
-        if pruned_root.canonicalize()? != expected_root {
-            return Err(anyhow!("精简版目录指向项目外部"));
-        }
-        if let Some(existing) = parent.ancestors().find(|dir| dir.exists()) {
-            if !existing.canonicalize()?.starts_with(&expected_root) {
-                return Err(anyhow!("精简版路径越界: {pruned_rel}"));
-            }
-        }
-        atomic_write(&pruned_abs, out.as_bytes())?;
-
-        // Update index metadata with pruned path
-        if let Some(item) = meta
-            .sessions
-            .iter_mut()
-            .find(|s| s.session_id == session_id)
-        {
-            item.pruned_rel_path = Some(pruned_rel.clone());
-            item.dreamed_at = Some(Utc::now().to_rfc3339());
-        }
-        self.write_index_and_meta(&meta)?;
-
-        Ok(PruneResult {
-            pruned_rel_path: pruned_rel,
-            removed_blocks,
-            skipped_protected,
-        })
-    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1203,43 +797,6 @@ pub struct IndexMeta {
     pub sessions: Vec<SessionIndexEntry>,
     #[serde(default)]
     pub retired_rules: Vec<RetiredRule>,
-    #[serde(default)]
-    pub candidate_rules: Vec<CandidateRule>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub inactive_rule_sources: BTreeSet<String>,
-}
-
-impl IndexMeta {
-    pub(crate) fn retire_rule(
-        &mut self,
-        id: &str,
-        superseded_by: Option<String>,
-        reason: Option<String>,
-        now: DateTime<Utc>,
-    ) -> bool {
-        let Some(index) = self.rules.iter().position(|rule| rule.id == id) else {
-            return false;
-        };
-        let rule = self.rules.remove(index);
-        self.retired_rules.push(RetiredRule {
-            id: rule.id,
-            text: rule.text,
-            source_ref: rule.source_ref,
-            retired_at: now.to_rfc3339(),
-            superseded_by,
-            reason,
-            version: rule.version,
-        });
-        true
-    }
-}
-
-pub fn sort_pending_newest_first(items: &mut [PendingChange]) {
-    items.sort_by(|a, b| {
-        b.user_timestamp
-            .cmp(&a.user_timestamp)
-            .then_with(|| b.created_at.cmp(&a.created_at))
-    });
 }
 
 pub fn render_index_markdown(project_name: &str, meta: &IndexMeta) -> String {
@@ -2161,7 +1718,7 @@ mod tests {
     }
 
     #[test]
-    fn ratified_source_requires_the_next_user_and_protects_every_block() {
+    fn ratified_source_requires_the_next_user() {
         let tmp = tempfile::tempdir().unwrap();
         let store = ProjectStore::new(tmp.path(), "demo", "Demo");
         let at = Utc.with_ymd_and_hms(2026, 12, 6, 10, 0, 0).unwrap();
@@ -2183,44 +1740,6 @@ mod tests {
         for fragment in ["A5", "A1+U5", "A5+U5", "A99+U6", "A5+U99", "U6+A5", "A5+U6+U5"] {
             assert!(store.validate_source_ref(&format!("{path}#{fragment}"), true).is_err(), "{fragment}");
         }
-        let fact = SessionFact {
-            text: "Proposal 5 accepted".into(), source_ref: source_ref.clone(), event_date: None,
-            basis: "user_ratified".into(), quote: Some("Proposal 5".into()),
-            topics: Vec::new(),
-        };
-        let rule = LongTermRule {
-            id: "R1".into(), text: fact.text.clone(), source_ref: source_ref.clone(),
-            updated_at: at.date_naive().to_string(), basis: fact.basis.clone(), quote: fact.quote.clone(),
-            ..Default::default()
-        };
-        let raw = fs::read(store.root.join(path)).unwrap();
-        for kind in ["fact", "active", "retired", "candidate"] {
-            let mut meta = baseline.clone();
-            match kind {
-                "fact" => meta.sessions[0].key_facts.push(fact.clone()),
-                "active" => meta.rules.push(rule.clone()),
-                "retired" => {
-                    meta.rules.push(rule.clone());
-                    assert!(meta.retire_rule("R1", None, None, at));
-                }
-                "candidate" => meta.candidate_rules.push(CandidateRule {
-                    id: rule.id.clone(), text: rule.text.clone(), source_ref: source_ref.clone(),
-                    basis: fact.basis.clone(), quote: fact.quote.clone(), reason: "ratified".into(),
-                    supersedes_rule_id: None, created_at: at.to_rfc3339(),
-                }),
-                _ => unreachable!(),
-            }
-            store.write_index_and_meta(&meta).unwrap();
-            let pruned = store.apply_deterministic_prune(&entry.session_id, &[PruneRange {
-                start_block: "A5".into(), end_block: "U6".into(), continue_from: None, reason: None,
-            }]).unwrap();
-            assert_eq!(pruned.removed_blocks, 1, "{kind}");
-            assert_eq!(pruned.skipped_protected, ["A5", "U6"], "{kind}");
-            let visible = fs::read_to_string(store.root.join(pruned.pruned_rel_path)).unwrap();
-            assert!(visible.contains("Proposal 5"), "{kind}");
-            assert!(!visible.contains("Additional context"), "{kind}");
-        }
-        assert_eq!(fs::read(store.root.join(path)).unwrap(), raw);
     }
 
     #[test]
@@ -2249,74 +1768,4 @@ mod tests {
         assert!(!is_pasted_content(&"ERROR short example\n".repeat(5)));
     }
 
-    #[test]
-    fn deterministic_prune_protects_referenced_blocks_and_keeps_raw_intact() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = ProjectStore::new(tmp.path(), "demo", "Demo");
-        let t1 = Utc.with_ymd_and_hms(2026, 12, 6, 10, 0, 0).unwrap();
-        let t2 = Utc.with_ymd_and_hms(2026, 12, 6, 10, 1, 0).unwrap();
-        let t3 = Utc.with_ymd_and_hms(2026, 12, 6, 10, 2, 0).unwrap();
-
-        store
-            .append_message("antigravity", "conv-1", "user", "第一轮重要需求", t1)
-            .unwrap();
-        store
-            .append_message("antigravity", "conv-1", "assistant", "第一轮回复", t1)
-            .unwrap();
-        store
-            .append_message("antigravity", "conv-1", "user", "第二轮报错试错", t2)
-            .unwrap();
-        store
-            .append_message("antigravity", "conv-1", "assistant", "第二轮试错回复", t2)
-            .unwrap();
-        store
-            .append_message("antigravity", "conv-1", "user", "第三轮最终定稿规则", t3)
-            .unwrap();
-
-        let state = store.load_active_state().unwrap();
-        let rec = state.by_host_key.get("antigravity:conv-1").unwrap();
-
-        // Mark U3 as protected via INDEX rule
-        let mut meta = store.load_index_meta().unwrap();
-        meta.rules.push(LongTermRule {
-            id: "R001".into(),
-            text: "最终定稿规则".into(),
-            source_ref: format!("{}#U3", rec.session_rel_path),
-            updated_at: t3.to_rfc3339(),
-            basis: "user_stated".into(),
-            quote: None,
-            ..Default::default()
-        });
-        store.write_index_and_meta(&meta).unwrap();
-
-        // Try to prune A1..U3 (should skip U3 because it's protected!)
-        let res = store
-            .apply_deterministic_prune(
-                &rec.session_id,
-                &[PruneRange {
-                    start_block: "A1".into(),
-                    end_block: "U3".into(),
-                    continue_from: Some("U1".into()),
-                    reason: Some("试错过程".into()),
-                }],
-            )
-            .unwrap();
-
-        assert_eq!(res.removed_blocks, 2); // A1, A2 (all user blocks U2, U3 are protected!)
-        assert_eq!(
-            res.skipped_protected,
-            vec!["U2".to_string(), "U3".to_string()]
-        );
-
-        let pruned_text = fs::read_to_string(store.root.join(&res.pruned_rel_path)).unwrap();
-        assert!(pruned_text.contains("第一轮重要需求"));
-        assert!(pruned_text.contains("第二轮报错试错"));
-        assert!(pruned_text.contains("第三轮最终定稿规则"));
-        assert!(!pruned_text.contains("第一轮回复"));
-        assert!(!pruned_text.contains("第二轮试错回复"));
-
-        // Raw file must remain 100% untouched!
-        let raw_text = fs::read_to_string(store.root.join(&rec.session_rel_path)).unwrap();
-        assert!(raw_text.contains("第二轮报错试错"));
-    }
 }

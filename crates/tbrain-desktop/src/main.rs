@@ -3,44 +3,21 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_updater::UpdaterExt;
 use tbrain_core::contract::{contract_path, write_default_contract, GitSnapshot};
 use tbrain_core::config::{load_config, save_config, ProjectConfig, TbrainConfig};
-use tbrain_core::dream::{
-    dreaming_enabled, ensure_dreaming_enabled, run_dream_all, test_llm_connection, DreamOptions, DreamProgressEvent, DreamProjectReport,
-};
 use tbrain_core::hosts::{
     connect_host, disconnect_host, status_all, HostActionResult, HostStatus, ALL_HOSTS,
 };
 use tbrain_core::rules::{
-    effective_rules, resolve_governance, resolve_memory_rules, EffectiveRule, HardeningSuggestion,
-    MemoryRules,
+    effective_rules, resolve_governance, resolve_memory_rules, EffectiveRule, MemoryRules,
 };
-use tbrain_core::scheduler::{query_windows_schedule, sync_windows_schedule, ScheduleStatus};
 use tbrain_core::storage::{ProjectStore, SessionIndexEntry};
 use tbrain_core::verify::{
     approve_ratchet, resolve_project_and_repo, run_verify, RatchetState,
     VerificationArtifact,
 };
-
-struct AppState {
-    dream_running: Arc<AtomicBool>,
-    dream_cancel: Mutex<Option<Arc<AtomicBool>>>,
-    last_reports: Arc<Mutex<Vec<DreamProjectReport>>>,
-}
-
-impl Default for AppState {
-    fn default() -> Self {
-        Self {
-            dream_running: Arc::new(AtomicBool::new(false)),
-            dream_cancel: Mutex::new(None),
-            last_reports: Arc::new(Mutex::new(Vec::new())),
-        }
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct OverviewPayload {
@@ -48,9 +25,6 @@ struct OverviewPayload {
     cli_exe: String,
     config: TbrainConfig,
     hosts: Vec<HostStatus>,
-    dream_running: bool,
-    dreaming_enabled: bool,
-    last_reports: Vec<DreamProjectReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,7 +36,6 @@ struct ProjectMemoryView {
     sessions: Vec<SessionIndexEntry>,
     contract_present: bool,
     git: GitSnapshot,
-    hardening_suggestions: Vec<HardeningSuggestion>,
     latest_verify: Option<VerificationArtifact>,
 }
 
@@ -79,10 +52,7 @@ fn resolve_cli_exe() -> PathBuf {
     PathBuf::from("tbrain.exe")
 }
 
-fn build_overview_fast(
-    dream_running: bool,
-    last_reports: Vec<DreamProjectReport>,
-) -> Result<OverviewPayload, String> {
+fn build_overview_fast() -> Result<OverviewPayload, String> {
     let cfg = load_config().map_err(|e| e.to_string())?;
     let exe = resolve_cli_exe();
     let hosts = status_all(&exe);
@@ -91,30 +61,14 @@ fn build_overview_fast(
         cli_exe: exe.display().to_string(),
         config: cfg,
         hosts,
-        dream_running,
-        dreaming_enabled: dreaming_enabled(),
-        last_reports,
     })
 }
 
 #[tauri::command]
-async fn get_overview(state: State<'_, AppState>) -> Result<OverviewPayload, String> {
-    let dream_running = state.dream_running.load(Ordering::Relaxed);
-    let last_reports = state
-        .last_reports
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-    tauri::async_runtime::spawn_blocking(move || build_overview_fast(dream_running, last_reports))
+async fn get_overview() -> Result<OverviewPayload, String> {
+    tauri::async_runtime::spawn_blocking(build_overview_fast)
         .await
         .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn get_schedule_status() -> Result<ScheduleStatus, String> {
-    tauri::async_runtime::spawn_blocking(query_windows_schedule)
-        .await
-        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -264,7 +218,6 @@ fn build_project_view(cfg: &TbrainConfig, memory: MemoryRules) -> ProjectMemoryV
         sessions: memory.sessions,
         contract_present: gov.contract.is_some(),
         git: gov.git,
-        hardening_suggestions: gov.hardening_suggestions,
         latest_verify: gov.latest_verify,
     }
 }
@@ -327,117 +280,6 @@ async fn remove_project(id_or_name: String) -> Result<TbrainConfig, String> {
     })
     .await
     .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn test_llm() -> Result<String, String> {
-    ensure_dreaming_enabled().map_err(|e| e.to_string())?;
-    tauri::async_runtime::spawn_blocking(|| {
-        let cfg = load_config().map_err(|e| e.to_string())?;
-        test_llm_connection(&cfg.llm).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn sync_schedule(
-    enabled: bool,
-    time: String,
-    run_on_boot: bool,
-) -> Result<ScheduleStatus, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        if enabled {
-            ensure_dreaming_enabled().map_err(|e| e.to_string())?;
-        }
-        let mut cfg = load_config().map_err(|e| e.to_string())?;
-        cfg.dream_schedule.enabled = enabled;
-        cfg.dream_schedule.time = time;
-        cfg.dream_schedule.run_on_boot = run_on_boot;
-        save_config(&cfg).map_err(|e| e.to_string())?;
-        sync_windows_schedule(&resolve_cli_exe(), &cfg.dream_schedule).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-fn start_dream(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    project_id: Option<String>,
-    force: bool,
-) -> Result<(), String> {
-    ensure_dreaming_enabled().map_err(|e| e.to_string())?;
-    if state
-        .dream_running
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Err("Dreaming 正在运行中，请稍候或先中止".into());
-    }
-
-    let cfg = load_config().map_err(|e| {
-        state.dream_running.store(false, Ordering::SeqCst);
-        e.to_string()
-    })?;
-
-    let cancel = Arc::new(AtomicBool::new(false));
-    if let Ok(mut guard) = state.dream_cancel.lock() {
-        *guard = Some(cancel.clone());
-    }
-
-    let running_flag = state.dream_running.clone();
-    let last_reports_store = state.last_reports.clone();
-    let app_clone = app.clone();
-
-    std::thread::spawn(move || {
-        let opts = DreamOptions {
-            project_id,
-            force,
-            cancel,
-            ..Default::default()
-        };
-        let res = run_dream_all(&cfg, &opts, |ev| {
-            let _ = app_clone.emit("dream-progress", &ev);
-        });
-        match res {
-            Ok(reports) => {
-                if let Ok(mut guard) = last_reports_store.lock() {
-                    *guard = reports.clone();
-                }
-                let _ = app_clone.emit("dream-finished", &reports);
-            }
-            Err(e) => {
-                let _ = app_clone.emit(
-                    "dream-progress",
-                    &DreamProgressEvent {
-                        stage: "error".into(),
-                        percent: 100,
-                        project_id: String::new(),
-                        project_name: String::new(),
-                        message: format!("整理中断：{}", e),
-                        done: true,
-                        error: Some(e.to_string()),
-                    },
-                );
-            }
-        }
-        running_flag.store(false, Ordering::SeqCst);
-    });
-
-    Ok(())
-}
-
-#[tauri::command]
-fn cancel_dream(state: State<'_, AppState>) -> Result<(), String> {
-    ensure_dreaming_enabled().map_err(|e| e.to_string())?;
-    if let Ok(guard) = state.dream_cancel.lock() {
-        if let Some(flag) = guard.as_ref() {
-            flag.store(true, Ordering::SeqCst);
-        }
-    }
-    Ok(())
 }
 
 #[tauri::command]
@@ -522,10 +364,8 @@ fn main() {
             }
         }))
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             get_overview,
-            get_schedule_status,
             toggle_host,
             disconnect_all_hosts,
             repair_hosts,
@@ -538,10 +378,6 @@ fn main() {
             save_settings,
             add_project,
             remove_project,
-            test_llm,
-            sync_schedule,
-            start_dream,
-            cancel_dream,
             pick_folder,
             open_path,
         ])
@@ -579,7 +415,7 @@ mod tests {
     #[test]
     fn fast_overview_runs_without_blocking_subprocesses() {
         let start = Instant::now();
-        let res = build_overview_fast(false, Vec::new());
+        let res = build_overview_fast();
         let elapsed = start.elapsed();
         assert!(res.is_ok(), "build_overview_fast failed: {:?}", res.err());
         let payload = res.unwrap();

@@ -36,13 +36,6 @@
           <span class="nav-label">Agent</span>
         </button>
 
-        <button type="button" class="nav-item" data-tab="dream" id="nav-dream" title="整理" hidden>
-          <span class="nav-icon">
-            <svg viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>
-          </span>
-          <span class="nav-label">整理</span>
-        </button>
-
         <button type="button" class="nav-item" data-tab="settings" title="设置">
           <span class="nav-icon">
             <svg viewBox="0 0 24 24"><path d="M3 7h4m6 0h8M3 17h8m6 0h4"/><circle cx="10" cy="7" r="3"/><circle cx="14" cy="17" r="3"/></svg>
@@ -129,78 +122,6 @@
           </div>
         </section>
 
-        <!-- PAGE 3: DREAMING -->
-        <section class="page" id="tab-dream" hidden>
-          <div class="col-wrap">
-            <header class="page-head">
-              <h1>整理</h1>
-            </header>
-
-            <div class="dream-grid">
-              <article class="card dream-col-card">
-                <div class="card-head">
-                  <h2>手动整理</h2>
-                  <span class="chip" id="dream-run-pill">就绪</span>
-                </div>
-                <div class="dream-col-body">
-                  <div class="kv-row">
-                    <label for="dream-project-select">整理范围</label>
-                    <select id="dream-project-select" class="select-inline"></select>
-                  </div>
-                  <div class="kv-row">
-                    <span>包含活跃会话</span>
-                    <label class="switch"><input type="checkbox" id="dream-force" checked /><span></span></label>
-                  </div>
-                </div>
-                <div class="card-actions">
-                  <button type="button" class="btn primary" id="btn-start-dream">开始整理</button>
-                  <button type="button" class="btn danger" id="btn-cancel-dream" hidden>中止</button>
-                </div>
-              </article>
-
-              <article class="card dream-col-card">
-                <div class="card-head">
-                  <h2>自动整理</h2>
-                  <span class="chip" id="schedule-status-pill">未启用</span>
-                </div>
-                <div class="dream-col-body">
-                  <div class="kv-row">
-                    <span>夜间自动整理</span>
-                    <label class="switch"><input type="checkbox" id="sched-enabled" /><span></span></label>
-                  </div>
-                  <div class="kv-row">
-                    <span>执行时间</span>
-                    <input type="time" id="sched-time" class="time-input" value="23:30" />
-                  </div>
-                  <div class="kv-row">
-                    <span>登录自动补跑</span>
-                    <label class="switch"><input type="checkbox" id="sched-boot" /><span></span></label>
-                  </div>
-                </div>
-                <div class="card-actions">
-                  <button type="button" class="btn secondary" id="btn-sync-schedule">同步计划</button>
-                </div>
-              </article>
-            </div>
-
-            <article class="card progress-card" id="dream-progress-card">
-              <div class="card-head">
-                <div class="progress-title">
-                  <span class="pulse-dot" id="dream-pulse-dot" hidden></span>
-                  <h2>运行进度</h2>
-                  <span class="progress-stage-inline" id="dream-stage-text">就绪</span>
-                </div>
-                <span class="tabular-num" id="dream-percent">0%</span>
-              </div>
-              <div class="progress-track">
-                <div class="progress-fill" id="dream-progress-fill" style="width: 0%"></div>
-              </div>
-              <div class="log-box" id="dream-log-box"></div>
-              <div class="report-list" id="dream-report-list"></div>
-            </article>
-          </div>
-        </section>
-
         <!-- PAGE 4: SETTINGS -->
         <section class="page" id="tab-settings">
           <div class="col-wrap">
@@ -232,27 +153,6 @@
                   <button type="button" class="btn quiet" id="btn-open-root">打开</button>
                 </div>
                 <p class="field-hint">所有项目的会话原话、规则和验货记录都存放在这里。按回车或离开输入框即保存。</p>
-              </div>
-            </article>
-
-            <article class="card" id="card-dream-llm" hidden>
-              <div class="card-head">
-                <h2>整理模型</h2>
-                <button type="button" class="btn secondary sm" id="btn-test-llm">测试连通</button>
-              </div>
-              <div class="field-grid">
-                <div class="field-group">
-                  <label for="cfg-llm-url">Base URL</label>
-                  <input type="text" id="cfg-llm-url" placeholder="http://127.0.0.1:4000/v1" spellcheck="false" />
-                </div>
-                <div class="field-group">
-                  <label for="cfg-llm-model">Model</label>
-                  <input type="text" id="cfg-llm-model" placeholder="deepseek-v4.1-flash" spellcheck="false" />
-                </div>
-              </div>
-              <div class="field-group">
-                <label for="cfg-llm-key">API Key</label>
-                <input type="password" id="cfg-llm-key" placeholder="留空表示免鉴权" />
               </div>
             </article>
 

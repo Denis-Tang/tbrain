@@ -16,7 +16,6 @@ document.querySelectorAll(".drag-handle").forEach((el) => {
 });
 
 let overview = null;
-let scheduleStatus = null;
 let viewsLoaded = false;
 const projectViews = new Map();
 const projectErrors = new Map();
@@ -261,59 +260,13 @@ function applyAppearance(mode) {
   });
 }
 
-/* ───────────── Dreaming (frozen; UI kept for later) ───────────── */
-
-function appendDreamLog(msg, isErr = false) {
-  const box = document.getElementById("dream-log-box");
-  const line = document.createElement("div");
-  line.className = "log-line" + (isErr ? " err" : "");
-  const time = new Date().toLocaleTimeString();
-  line.textContent = `[${time}] ${msg}`;
-  box.appendChild(line);
-  box.scrollTop = box.scrollHeight;
-}
-
-function setDreamRunning(running) {
-  document.getElementById("btn-start-dream").hidden = running;
-  document.getElementById("btn-cancel-dream").hidden = !running;
-  document.getElementById("dream-pulse-dot").hidden = !running;
-  document.getElementById("dream-progress-card").classList.toggle("is-running", running);
-  const pill = document.getElementById("dream-run-pill");
-  if (pill) {
-    pill.textContent = running ? "运行中" : "就绪";
-    pill.className = "chip " + (running ? "blue" : "");
-  }
-}
-
 /* ───────────── Data loading ───────────── */
 
 async function refreshOverviewOnly() {
   overview = await invoke("get_overview");
   document.getElementById("app-version").textContent = `v${overview.version}`;
-  // Dreaming 冻结时隐藏“整理”页与“整理模型”设置
-  const dreamOn = Boolean(overview.dreaming_enabled);
-  document.getElementById("nav-dream").hidden = !dreamOn;
-  document.getElementById("tab-dream").hidden = !dreamOn;
-  document.getElementById("card-dream-llm").hidden = !dreamOn;
-  if (!dreamOn && document.getElementById("tab-dream").classList.contains("active")) {
-    switchTab("projects");
-  }
   renderAgents();
-  if (dreamOn) {
-    setDreamRunning(overview.dream_running);
-    renderDream();
-  }
   renderSettings();
-}
-
-async function refreshSchedule() {
-  if (!overview?.dreaming_enabled) return;
-  try {
-    scheduleStatus = await invoke("get_schedule_status");
-    renderDream();
-  } catch {
-    // ignore schedule query error
-  }
 }
 
 async function refreshAll() {
@@ -322,7 +275,6 @@ async function refreshAll() {
     renderProjects();
     await loadAllProjectViews();
     renderProjects();
-    refreshSchedule();
   } catch (err) {
     showToast(errText(err), true);
   }
@@ -799,64 +751,12 @@ function renderAgents() {
   }
 }
 
-/* ───────────── Dreaming render (hidden while frozen) ───────────── */
-
-function renderDreamReports(reports) {
-  const box = document.getElementById("dream-report-list");
-  if (!reports || reports.length === 0) {
-    box.innerHTML = "";
-    return;
-  }
-  box.innerHTML = `
-    <div class="item-list">
-      ${reports.map((r) => `
-        <div class="item-row">
-          <div class="item-main">
-            <div class="item-title">${escapeHtml(r.project_name)}</div>
-            <div class="item-sub">${escapeHtml(r.summary || `处理 ${r.sessions_processed} 会话 · 规则 ${r.rules_count} · 销账 ${r.pending_cleared}`)}</div>
-          </div>
-          <span class="chip ok">已完成</span>
-        </div>
-      `).join("")}
-    </div>
-  `;
-}
-
-function renderDream() {
-  const cfg = overview.config;
-  const sel = document.getElementById("dream-project-select");
-  const prev = sel.value;
-  sel.innerHTML = `<option value="">全部项目 (${cfg.projects.length})</option>`;
-  for (const p of cfg.projects) {
-    sel.innerHTML += `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`;
-  }
-  sel.value = prev;
-
-  const s = cfg.dream_schedule;
-  document.getElementById("sched-enabled").checked = s.enabled;
-  document.getElementById("sched-time").value = s.time || "23:30";
-  document.getElementById("sched-boot").checked = s.run_on_boot;
-  const pill = document.getElementById("schedule-status-pill");
-  if (scheduleStatus) {
-    pill.textContent = scheduleStatus.detail;
-    pill.className = "chip " + (scheduleStatus.nightly_registered ? "ok" : "");
-  } else {
-    pill.textContent = s.enabled ? "已启用" : "未启用";
-    pill.className = "chip " + (s.enabled ? "ok" : "");
-  }
-
-  renderDreamReports(overview.last_reports);
-}
-
 /* ───────────── Settings ───────────── */
 
 function renderSettings() {
   const cfg = overview.config;
   const rootInput = document.getElementById("cfg-memory-root");
   if (document.activeElement !== rootInput) rootInput.value = cfg.memory_root || "";
-  document.getElementById("cfg-llm-url").value = cfg.llm.base_url || "";
-  document.getElementById("cfg-llm-model").value = cfg.llm.model || "";
-  document.getElementById("cfg-llm-key").value = cfg.llm.api_key || "";
   document.getElementById("cfg-ignore-sub").checked = cfg.role_policy.ignore_subprocesses;
   document.getElementById("cfg-worker-read").checked = cfg.role_policy.worker_read_rules;
   document.getElementById("about-version").textContent = `Tbrain ${overview.version}`;
@@ -877,9 +777,6 @@ function renderSettings() {
 async function saveAllSettings(msg = "已保存") {
   const next = structuredClone(overview.config);
   next.memory_root = document.getElementById("cfg-memory-root").value.trim() || "D:\\TbrainMemory";
-  next.llm.base_url = document.getElementById("cfg-llm-url").value.trim();
-  next.llm.model = document.getElementById("cfg-llm-model").value.trim();
-  next.llm.api_key = document.getElementById("cfg-llm-key").value;
   next.role_policy.ignore_subprocesses = document.getElementById("cfg-ignore-sub").checked;
   next.role_policy.worker_read_rules = document.getElementById("cfg-worker-read").checked;
   try {
@@ -1071,47 +968,6 @@ listen("update-progress", (event) => {
     : `正在下载更新… ${(downloaded / 1048576).toFixed(1)} MB`;
 });
 
-// Dreaming controls (hidden while frozen)
-document.getElementById("btn-start-dream").addEventListener("click", async () => {
-  if (!overview?.dreaming_enabled) return;
-  const pid = document.getElementById("dream-project-select").value || null;
-  const force = document.getElementById("dream-force").checked;
-  document.getElementById("dream-log-box").innerHTML = "";
-  document.getElementById("dream-progress-fill").style.width = "5%";
-  document.getElementById("dream-percent").textContent = "5%";
-  document.getElementById("dream-stage-text").textContent = "正在启动...";
-  setDreamRunning(true);
-  try {
-    await invoke("start_dream", { projectId: pid, force });
-  } catch (err) {
-    setDreamRunning(false);
-    appendDreamLog(errText(err), true);
-    showToast(errText(err), true);
-  }
-});
-
-document.getElementById("btn-cancel-dream").addEventListener("click", async () => {
-  if (!overview?.dreaming_enabled) return;
-  await invoke("cancel_dream");
-  appendDreamLog("已请求中止...");
-});
-
-document.getElementById("btn-sync-schedule").addEventListener("click", async () => {
-  if (!overview?.dreaming_enabled) return;
-  try {
-    const res = await invoke("sync_schedule", {
-      enabled: document.getElementById("sched-enabled").checked,
-      time: document.getElementById("sched-time").value || "23:30",
-      runOnBoot: document.getElementById("sched-boot").checked,
-    });
-    scheduleStatus = res;
-    showToast(res.detail);
-    await refreshOverviewOnly();
-  } catch (err) {
-    showToast(errText(err), true);
-  }
-});
-
 // Settings: everything auto-saves
 const rootInput = document.getElementById("cfg-memory-root");
 const saveRootIfChanged = () => {
@@ -1157,40 +1013,6 @@ document.getElementById("btn-open-root").addEventListener("click", async () => {
 
 document.getElementById("cfg-ignore-sub").addEventListener("change", () => saveAllSettings("已更新角色隔离"));
 document.getElementById("cfg-worker-read").addEventListener("change", () => saveAllSettings("已更新角色隔离"));
-["cfg-llm-url", "cfg-llm-model", "cfg-llm-key"].forEach((id) => {
-  document.getElementById(id).addEventListener("change", () => saveAllSettings("已更新整理模型"));
-});
-
-document.getElementById("btn-test-llm").addEventListener("click", (e) =>
-  overview?.dreaming_enabled && withBusy(e.currentTarget, async () => {
-    const msg = await invoke("test_llm");
-    showToast(msg);
-  })
-);
-
-// Live Dreaming stream
-listen("dream-progress", (event) => {
-  if (!overview?.dreaming_enabled) return;
-  const ev = event.payload;
-  document.getElementById("dream-progress-fill").style.width = `${ev.percent}%`;
-  document.getElementById("dream-percent").textContent = `${ev.percent}%`;
-  document.getElementById("dream-stage-text").textContent = ev.message;
-  appendDreamLog(ev.message, Boolean(ev.error));
-  if (ev.done) {
-    setDreamRunning(false);
-    refreshAll();
-  }
-});
-
-listen("dream-finished", (event) => {
-  if (!overview?.dreaming_enabled) return;
-  setDreamRunning(false);
-  const reports = event.payload || [];
-  renderDreamReports(reports);
-  showToast(`整理完成 (${reports.length} 项目)`);
-  refreshAll();
-});
-
 /* ───────────── Boot ───────────── */
 
 async function bootstrap() {
@@ -1213,7 +1035,6 @@ async function bootstrap() {
   if (overview) {
     await loadAllProjectViews();
     renderProjects();
-    refreshSchedule();
     setTimeout(() => checkForUpdate({ silent: true }), 4000);
   }
 }

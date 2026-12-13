@@ -1,7 +1,6 @@
-use crate::flag::{pending_quote, pending_statuses, FlagStatus};
 use crate::storage::{
     is_safe_relative_path, parse_session_markdown, IndexMeta, parse_source_ref_blocks, transcript_layout, LongTermRule, MessageBlock,
-    PendingChange, ProjectStore, RetiredRule, SessionFact, SessionIndexEntry, TopicsRegistry,
+    ProjectStore, RetiredRule, SessionFact, SessionIndexEntry, TopicsRegistry,
 };
 use anyhow::{anyhow, bail, Result};
 use chrono::NaiveDate;
@@ -106,7 +105,6 @@ pub struct SearchResult {
     pub hits: Vec<SearchHit>,
     pub matched_facts: Vec<SessionFact>,
     pub matched_rules: Vec<LongTermRule>,
-    pub matched_pending: Vec<MatchedPending>,
     pub total_sessions_scanned: usize,
     pub total_matching_sessions: usize,
     pub truncated_hits: bool,
@@ -132,18 +130,13 @@ fn default_match_mode() -> String {
     "exact".into()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MatchedPending {
-    #[serde(flatten)]
-    pub change: PendingChange,
-    #[serde(default)]
-    pub status: FlagStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub superseded_by: Option<String>,
-    #[serde(default)]
-    pub quote: String,
-    #[serde(default)]
-    pub source: String,
+/// Whether a hit shows words behind the current rule or a superseded version.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlagStatus {
+    #[default]
+    Current,
+    Superseded,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -333,14 +326,12 @@ pub struct FactsResult {
     pub total_sessions_with_facts: usize,
     pub rules: Vec<LongTermRule>,
     pub retired_rules: Vec<RetiredRule>,
-    pub pending: Vec<PendingChange>,
     pub facts: Vec<FactTimelineEntry>,
 }
 
 pub fn list_facts(store: &ProjectStore, request: &FactsRequest) -> Result<FactsResult> {
     let range = date_range(request.since.as_deref(), request.until.as_deref())?;
     let meta = store.load_index_meta()?;
-    let pending = store.load_pending()?;
     let mut facts = Vec::new();
     let mut sessions_with_facts = 0usize;
     for entry in &meta.sessions {
@@ -385,7 +376,6 @@ pub fn list_facts(store: &ProjectStore, request: &FactsRequest) -> Result<FactsR
         total_sessions_with_facts: sessions_with_facts,
         rules: meta.rules,
         retired_rules: meta.retired_rules,
-        pending,
         facts,
     })
 }
@@ -1482,8 +1472,6 @@ struct HitFlag<'a> {
     block: &'a str,
     status: FlagStatus,
     prefix: String,
-    /// Label only windows showing `block`; otherwise the session's first window gets it.
-    exact: bool,
 }
 
 type HitFlags<'a> = HashMap<&'a str, Vec<HitFlag<'a>>>;
@@ -1531,11 +1519,7 @@ fn label_hit(hit: &mut SearchHit, flags: &HitFlags<'_>) -> Vec<usize> {
                 line.starts_with(&prev) || line.starts_with(&next)
             })).then_some(index)
         }).collect();
-        if matches.is_empty() && label.exact {
-            continue;
-        }
-        let indices = if matches.is_empty() { &[0][..] } else { &matches };
-        for &index in indices {
+        for &index in &matches {
             if index < first {
                 hit.flag_status = Some(label.status);
                 first = index;
@@ -1995,8 +1979,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
     let mut ratified_sources = HashMap::<String, HashSet<(String, String)>>::new();
     if request.role == "all" {
         let sources = meta.rules.iter().map(|rule| &rule.source_ref)
-            .chain(meta.retired_rules.iter().map(|rule| &rule.source_ref))
-            .chain(meta.candidate_rules.iter().map(|rule| &rule.source_ref));
+            .chain(meta.retired_rules.iter().map(|rule| &rule.source_ref));
         for (path, ids) in sources.filter_map(|source| parse_source_ref_blocks(source)) {
             if let Ok([proposal, user]) = <[String; 2]>::try_from(ids) {
                 ratified_sources.entry(path).or_default().insert((proposal, user));
@@ -2359,89 +2342,28 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         })
         .collect();
 
-    let pending = store.load_pending()?;
-    let statuses = pending_statuses(&pending);
     let mut flags = HitFlags::new();
     for (session, block, status, prefix) in &rule_labels {
         flags.entry(session.as_str()).or_default().push(HitFlag {
             block,
             status: *status,
             prefix: prefix.clone(),
-            exact: true,
         });
     }
-    for (change, status) in pending.iter().zip(&statuses).filter(|(_, status)| status.in_chain) {
-        let prefix = match (status.superseded_by, status.superseded_at) {
-            (Some(id), Some(at)) => format!(
-                "[SUPERSEDED 已被 {id} 于 {} 取代 · 不是现行值] ", at.get(..10).unwrap_or(at)
-            ),
-            _ => format!(
-                "[CURRENT 现行决定 · {} · {}] ",
-                change.id, change.user_timestamp.get(..10).unwrap_or(&change.user_timestamp)
-            ),
-        };
-        flags.entry(&change.session_id).or_default().push(HitFlag {
-            block: &change.block_id,
-            status: status.status,
-            prefix,
-            exact: false,
-        });
-    }
-
     let mut matched_rules = Vec::new();
-    let mut matched_pending = Vec::new();
-    let mut matched_chain = false;
     if request.role != "assistant" {
         matched_rules.extend(meta.rules.into_iter().filter(|rule| {
             query.matches(Terms::new(&rule.text, &query).counts.len())
         }));
-        let mut matches = HashMap::new();
-        let mut tails = HashSet::new();
-        for (change, status) in pending.iter().zip(&statuses) {
-            if !eligible.contains(&change.session_id) {
-                continue;
-            }
-            let Some(user_text) = change.user_text(store) else {
-                continue;
-            };
-            let text = format!(
-                "{} {} {}\n{}",
-                change.kind.label(),
-                change.target_rule.as_deref().unwrap_or(""),
-                change.note.as_deref().unwrap_or(""),
-                user_text
-            );
-            if query.matches(Terms::new(&text, &query).counts.len()) {
-                matches.insert(change.id.as_str(), pending_quote(&user_text, 160));
-                tails.extend(status.superseded_by);
-            }
-        }
-        for (change, status) in pending.iter().zip(&statuses) {
-            let quote = matches.remove(change.id.as_str()).or_else(|| {
-                tails.contains(change.id.as_str()).then(|| {
-                    pending_quote(&change.user_text(store).unwrap_or_default(), 160)
-                })
-            });
-            if let Some(quote) = quote {
-                matched_chain |= status.in_chain;
-                matched_pending.push(MatchedPending {
-                    change: change.clone(),
-                    status: status.status,
-                    superseded_by: status.superseded_by.map(str::to_string),
-                    quote,
-                    source: change.source_ref(),
-                });
-            }
-        }
     }
     let docs: Vec<_> = exact_scored.into_iter().skip(offset).take(limit).collect();
     let partial_fallback = page == 1 && total_matching_sessions == 0 && query.require_all
         && !partial_scored.is_empty();
-    let labelled = matched_chain || docs.iter()
+    let labelled = docs.iter()
         .chain(partial_scored.iter().filter(|_| partial_fallback))
         .any(|doc| flags.contains_key(doc.session_id.as_str()));
     let metadata_cost = if labelled {
-        serde_json::to_vec(&matched_pending)?.len() + serde_json::to_vec(&matched_rules)?.len()
+        serde_json::to_vec(&matched_rules)?.len()
             + serde_json::to_vec(&unexpanded_sessions)?.len()
     } else {
         0
@@ -2519,7 +2441,6 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         chronology,
         matched_facts,
         matched_rules,
-        matched_pending,
         total_sessions_scanned: scanned,
         total_matching_sessions,
         page,

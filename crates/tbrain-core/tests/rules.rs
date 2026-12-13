@@ -2,7 +2,7 @@ use serde_json::{json, to_value};
 use tbrain_core::config::TbrainConfig;
 use tbrain_core::contract::write_default_contract;
 use tbrain_core::rules::{resolve_effective_rules, resolve_memory_rules};
-use tbrain_core::storage::{parse_change_line, IndexMeta, ProjectStore};
+use tbrain_core::storage::{IndexMeta, ProjectStore};
 
 fn project(root: &std::path::Path, paths: Vec<String>) -> (TbrainConfig, ProjectStore) {
     let mut cfg = TbrainConfig {
@@ -26,14 +26,7 @@ fn project(root: &std::path::Path, paths: Vec<String>) -> (TbrainConfig, Project
 #[test]
 fn rules_views_show_only_active_rules_with_version_and_level() {
     let tmp = tempfile::tempdir().unwrap();
-    let (cfg, store) = project(tmp.path(), vec![tmp.path().display().to_string()]);
-    // Legacy pending changes and candidates are no longer part of any rules view.
-    let mut changes = [
-        "- [PENDING | NEW_RULE | 2026-01-01T00:00:00Z | id:chg_a] 第 1 轮 (U1)",
-    ]
-    .map(|line| parse_change_line(line, "a", "sessions/a.md").unwrap())
-    .to_vec();
-    store.save_pending(&mut changes).unwrap();
+    let (cfg, _) = project(tmp.path(), vec![tmp.path().display().to_string()]);
     let memory = resolve_memory_rules(&cfg, "demo").unwrap();
     assert_eq!(memory.rules.len(), 1);
     let report = resolve_effective_rules(&cfg, "demo", None).unwrap();

@@ -26,7 +26,6 @@
 | `evidence_at` | 那条用户消息的时间 |
 
 决定记录写在执行 `flag` 的那个会话的 `## 变更区`，每行 `- [DECISION] {json}`：`add`、`replace`（对应 `supersede`）、`revoke`（对应 `retire`）。
-旧版 `approve` / `reject` / `reinstate` 只读兼容。
 **回放顺序是决定的写入时间 `at`**（写入在项目锁内串行进行），与文件顺序、消息时间无关。
 版本过期而被拒的操作在会话里写一行 `- [CONFLICT] {json}`，只作证据，不进入顶层，也不需要谁去"解决"。
 

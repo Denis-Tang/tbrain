@@ -3,7 +3,7 @@ use crate::contract::{
     inspect_git_state, load_contract, path_matches_any, FeatureSpec, GitSnapshot, RepoContract,
 };
 use crate::storage::{
-    parse_source_ref_blocks, CandidateRule, IndexMeta, LongTermRule, ProjectStore, RetiredRule,
+    IndexMeta, LongTermRule, ProjectStore, RetiredRule,
     SessionIndexEntry,
 };
 use crate::verify::{
@@ -13,7 +13,7 @@ use anyhow::{anyhow, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryRules {
@@ -29,18 +29,7 @@ pub struct Governance {
     pub contract: Option<RepoContract>,
     pub impacted_features: Vec<ImpactedFeatureView>,
     pub ratchet: RatchetState,
-    pub hardening_suggestions: Vec<HardeningSuggestion>,
     pub latest_verify: Option<VerificationArtifact>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HardeningSuggestion {
-    pub id: String,
-    pub rule_id: String,
-    pub symptom: String,
-    pub suggested_kind: String, // "check" | "fitness"
-    pub suggested_snippet: String,
-    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,32 +62,8 @@ pub struct EffectiveRulesReport {
     pub effective_rules: Vec<EffectiveRule>,
     pub features: Vec<FeatureSpec>,
     pub impacted_features: Vec<ImpactedFeatureView>,
-    pub hardening_suggestions: Vec<HardeningSuggestion>,
     pub latest_verify_passed: Option<bool>,
     pub latest_verify_at: Option<String>,
-}
-
-pub fn hardening_path(store: &ProjectStore) -> PathBuf {
-    store.root.join("state").join("hardening.json")
-}
-
-pub fn load_hardening_suggestions(store: &ProjectStore) -> Vec<HardeningSuggestion> {
-    let p = hardening_path(store);
-    if !p.exists() {
-        return Vec::new();
-    }
-    fs::read_to_string(&p)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
-pub fn save_hardening_suggestions(
-    store: &ProjectStore,
-    items: &[HardeningSuggestion],
-) -> Result<()> {
-    let json = serde_json::to_string_pretty(items)?;
-    atomic_write(&hardening_path(store), json.as_bytes())
 }
 
 fn memory_project<'a>(cfg: &'a TbrainConfig, project_id: &str) -> Result<&'a ProjectConfig> {
@@ -155,7 +120,6 @@ pub fn resolve_governance(
         contract,
         impacted_features,
         ratchet: load_ratchet(&store),
-        hardening_suggestions: load_hardening_suggestions(&store),
         latest_verify: load_latest_verify(&store),
     })
 }
@@ -242,7 +206,6 @@ pub fn resolve_effective_rules(
         effective_rules: effective_rules(&memory.rules, gov.contract.as_ref()),
         features: gov.contract.map(|c| c.features).unwrap_or_default(),
         impacted_features: gov.impacted_features,
-        hardening_suggestions: gov.hardening_suggestions,
         latest_verify_passed: gov.latest_verify.as_ref().map(|v| v.passed),
         latest_verify_at: gov.latest_verify.map(|v| v.timestamp),
     })
@@ -264,27 +227,8 @@ pub(crate) struct Decision {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(crate) enum RuleAction {
     Add { rule: LongTermRule },
-    Approve { rule: LongTermRule, retired: Vec<RetiredRule> },
-    Reject { candidate: CandidateRule },
     Revoke { retired: RetiredRule },
     Replace { retired: RetiredRule, rule: LongTermRule },
-    Reinstate { rule: LongTermRule },
-}
-
-impl RuleAction {
-    /// Records the decision next to its evidence, or in `decisions.md` without one.
-    pub(crate) fn record(self, store: &ProjectStore) -> Result<()> {
-        let source = match &self {
-            Self::Add { rule }
-            | Self::Approve { rule, .. }
-            | Self::Replace { rule, .. }
-            | Self::Reinstate { rule } => rule.source_ref.clone(),
-            Self::Reject { candidate } => candidate.source_ref.clone(),
-            Self::Revoke { retired } => retired.source_ref.clone(),
-        };
-        let session = parse_source_ref_blocks(&source).map(|(path, _)| path);
-        Decision { at: Utc::now(), action: self, reused_evidence: false }.write(store, session.as_deref())
-    }
 }
 
 impl Decision {
@@ -331,19 +275,12 @@ pub(crate) fn apply_decision(meta: &mut IndexMeta, decision: &Decision) {
     match &decision.action {
         RuleAction::Add { rule } if superseded(meta, rule) => {}
         RuleAction::Replace { retired, rule } if superseded(meta, rule) => retire(meta, retired),
-        RuleAction::Add { rule } | RuleAction::Reinstate { rule } => activate(meta, rule),
-        RuleAction::Approve { rule, retired } => {
-            for r in retired {
-                retire(meta, r);
-            }
-            activate(meta, rule);
-        }
+        RuleAction::Add { rule } => activate(meta, rule),
         RuleAction::Replace { retired, rule } => {
             retire(meta, retired);
             activate(meta, rule);
         }
         RuleAction::Revoke { retired } => retire(meta, retired),
-        RuleAction::Reject { .. } => {}
     }
 }
 
@@ -378,15 +315,6 @@ pub fn render_rules_text(report: &EffectiveRulesReport) -> String {
         }
     }
 
-    if !report.hardening_suggestions.is_empty() {
-        out.push_str("\n[Dreaming 待加固建议（文字规则 -> 硬门禁）]\n");
-        for s in &report.hardening_suggestions {
-            out.push_str(&format!(
-                "  - [{}] 规则 {} -> 建议升级为 {}: {}\n",
-                s.id, s.rule_id, s.suggested_kind, s.symptom
-            ));
-        }
-    }
     out
 }
 

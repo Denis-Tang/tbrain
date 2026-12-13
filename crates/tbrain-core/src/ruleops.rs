@@ -253,7 +253,6 @@ pub fn apply_rule_request(cfg: &TbrainConfig, req: &RuleRequest) -> Result<RuleO
     let rule = match &decision.action {
         RuleAction::Add { rule } | RuleAction::Replace { rule, .. } => rule.clone(),
         RuleAction::Revoke { .. } => previous.expect("retire has a target"),
-        _ => unreachable!(),
     };
     Ok(RuleOutcome { action: op, rule })
 }
@@ -280,8 +279,7 @@ fn evidence_worktree(store: &ProjectStore, source_ref: &str) -> Option<String> {
 /// `R<n>` one above every numbered rule ever issued, so IDs are never reused.
 fn next_rule_id(meta: &IndexMeta) -> String {
     let ids = meta.rules.iter().map(|r| &r.id)
-        .chain(meta.retired_rules.iter().map(|r| &r.id))
-        .chain(meta.candidate_rules.iter().map(|r| &r.id));
+        .chain(meta.retired_rules.iter().map(|r| &r.id));
     let max = ids.filter_map(|id| id.strip_prefix('R')?.parse::<u32>().ok()).max().unwrap_or(0);
     format!("R{}", max + 1)
 }

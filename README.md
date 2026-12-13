@@ -169,7 +169,7 @@ $tbrain = "$env:LOCALAPPDATA\Tbrain\tbrain.exe"
 ```text
 Tbrain/
 ├── crates/
-│   ├── tbrain-core/       # 存储、BM25 检索、推送门控、规则仲裁、验货、Dreaming（冻结）
+│   ├── tbrain-core/       # 存储、BM25 检索、规则写入与回放、Hook 注入、验货
 │   ├── tbrain-cli/        # tbrain.exe：Agent Hook 入口与命令行工具
 │   └── tbrain-desktop/    # tbrain-desktop.exe：Tauri 2 桌面工作台
 ├── docs/
@@ -209,10 +209,9 @@ powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Notes "更新说�
 
 ## Roadmap | 开发计划
 
-当前版本有两个明确边界：**推送召回门控偏保守**，以及 **Dreaming 夜间整理默认冻结**。后续计划按优先级推进：
+2.7 起，记忆不再由后台模型整理，也不再每轮推送历史片段：规则由正在工作的 Agent 通过 `tbrain flag` 记录，Agent 按需搜索历史原话。后续计划按优先级推进：
 
-- [ ] **优化推送召回（最高优先级）**：在推送前过滤 IDE 模板头、对分叉会话去重，在同一批去重干净探针上补齐朴素 BM25 基线，并补齐“按之前说的 / 上次那个”这类中文回溯表达识别。
-- [ ] **排查 Dreaming 检索返回膨胀并重评**：历史评测记录显示开启 Dreaming 后 84.6% 的返回超过评测脚本的 1.6 万字符截断线，核查返回膨胀原因并优化体积控制后，再重新评估是否解冻。
+- [ ] **扩充真实回放评测（最高优先级）**：`bench/replay_flag_eval.py` 让全新的 Agent 处理真实用户消息，检查它是否正确记录规则；扩充场景、覆盖更多宿主，并对比“有无 Tbrain”的接手效果。
 - [ ] **补跑 V2 架构的 LongMemEval_S 公开基准**：在纯 Rust V2 引擎上完成 LongMemEval_S 评测并公开结果（早期 0.7.x Python 版成绩不混入 V2）。
 - [ ] **扩充独立评测集**：将真实工程回放扩充至至少 100 个去重干净探针，并引入第三方编写的防污染非数字语义篡改场景。
 
@@ -224,9 +223,9 @@ powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Notes "更新说�
 
 A：不会。V2 是纯 Rust 完全重写，安装路径与程序标识均独立，也不读取 0.7.x 知识库。旧版可直接卸载；若本机 PATH 仍指向旧版 `tbrain`，调用 V2 命令行请使用 `& "$env:LOCALAPPDATA\Tbrain\tbrain.exe"`。
 
-**Q：为什么 Dreaming 夜间整理默认冻结？**
+**Q：Dreaming 夜间整理去哪了？**
 
-A：V2.4 消融实验显示，开启 Dreaming 一次全量整理约耗费 254 万 tokens，但在 100 题配对问答中未带来净收益（详见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md#5-dreaming-夜间整理消融实验)）。规则的写入和生效不依赖 Dreaming：`tbrain flag` 记录的变化立即生效；如需临时实验可设置环境变量 `TBRAIN_ENABLE_DREAMING=1`（开启后会向你自配的 OpenAI 兼容端点发送待整理内容）。
+A：2.7 起已移除。V2.4 消融实验显示，开启 Dreaming 一次全量整理约耗费 254 万 tokens，但在 100 题配对问答中未带来净收益（详见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md#5-dreaming-夜间整理消融实验)）；模型二次加工原话还会带来语义漂移。现在规则由正在工作的 Agent 通过 `tbrain flag` 引用你的原话记录，立即生效，不需要后台模型，也不需要你审批。
 
 **Q：Windows 上运行安装包报 `Error writing temporary file` 怎么办？**
 

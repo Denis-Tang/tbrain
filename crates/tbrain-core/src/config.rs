@@ -12,10 +12,6 @@ pub struct TbrainConfig {
     #[serde(default)]
     pub projects: Vec<ProjectConfig>,
     #[serde(default)]
-    pub llm: LlmConfig,
-    #[serde(default)]
-    pub dream_schedule: ScheduleConfig,
-    #[serde(default)]
     pub role_policy: RolePolicy,
 }
 
@@ -28,8 +24,6 @@ impl Default for TbrainConfig {
         Self {
             memory_root: default_memory_root(),
             projects: Vec::new(),
-            llm: LlmConfig::default(),
-            dream_schedule: ScheduleConfig::default(),
             role_policy: RolePolicy::default(),
         }
     }
@@ -43,74 +37,8 @@ pub struct ProjectConfig {
     pub paths: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LlmConfig {
-    #[serde(default = "default_base_url")]
-    pub base_url: String,
-    #[serde(default)]
-    pub api_key: String,
-    #[serde(default = "default_model")]
-    pub model: String,
-    #[serde(default = "default_timeout_secs")]
-    pub timeout_secs: u64,
-}
-
-fn default_base_url() -> String {
-    "http://127.0.0.1:4000/v1".to_string()
-}
-
-fn default_model() -> String {
-    "deepseek-v4.1-flash".to_string()
-}
-
-fn default_timeout_secs() -> u64 {
-    90
-}
-
-impl Default for LlmConfig {
-    fn default() -> Self {
-        Self {
-            base_url: default_base_url(),
-            api_key: String::new(),
-            model: default_model(),
-            timeout_secs: default_timeout_secs(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ScheduleConfig {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default = "default_schedule_time")]
-    pub time: String,
-    #[serde(default = "default_true")]
-    pub run_on_boot: bool,
-    #[serde(default = "default_grace_mins")]
-    pub active_session_grace_mins: u64,
-}
-
 fn default_true() -> bool {
     true
-}
-
-fn default_schedule_time() -> String {
-    "23:30".to_string()
-}
-
-fn default_grace_mins() -> u64 {
-    15
-}
-
-impl Default for ScheduleConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            time: default_schedule_time(),
-            run_on_boot: true,
-            active_session_grace_mins: default_grace_mins(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,16 +1,14 @@
 use std::fs;
 use std::path::Path;
 use tbrain_core::config::{ProjectConfig, RolePolicy, TbrainConfig};
-use tbrain_core::flag::{record_flag, FlagRequest, FlagStatus};
-use tbrain_core::hook::{build_startup_context, extract_event_timestamp, handle_hook};
+use tbrain_core::hook::{extract_event_timestamp, handle_hook};
 use tbrain_core::search::{
     list_sessions, read_memory, read_memory_batch, search_memory, ListRequest, ReadRequest,
     ReadBatchItem, SearchRequest, SEARCH_JSON_BUDGET,
 };
 use tbrain_core::storage::{
     derive_auto_title, is_default_session_title, parse_flexible_timestamp, parse_session_markdown,
-    render_session_markdown, ChangeKind, IndexMeta, LongTermRule, PendingChange, ProjectStore,
-    PruneRange, RetiredRule, SessionFact, SessionIndexEntry,
+    render_session_markdown, IndexMeta, LongTermRule, ProjectStore, SessionFact, SessionIndexEntry,
 };
 
 fn recall_fixture(root: &Path) -> (TbrainConfig, ProjectStore) {
@@ -46,88 +44,6 @@ fn prompt_hook(cfg: &TbrainConfig, event: &str, session: &str, prompt: &str) -> 
         }),
     )
     .unwrap()
-}
-
-#[test]
-fn search_labels_explicit_ttl_chain_and_fetches_unmatched_tail() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (cfg, store) = recall_fixture(tmp.path());
-    let flag = |session: &str, day: u32, text: &str, supersedes: Option<String>| {
-        let at = parse_flexible_timestamp(&format!("2026-03-{day:02}")).unwrap();
-        let block = store.append_message("pi", session, "user", text, at).unwrap().unwrap();
-        let change = record_flag(&cfg, FlagRequest {
-            project_id: cfg.projects[0].id.clone(),
-            kind: if supersedes.is_some() { ChangeKind::Conflict } else { ChangeKind::NewRule },
-            host_key: format!("pi:{session}"),
-            round_override: None,
-            target_rule: None,
-            supersedes,
-            note: None,
-        }).unwrap();
-        assert_eq!(change.block_id, block.block_id);
-        change
-    };
-    let first = flag("first", 14, "缓存 TTL   为 300s", None);
-    let second = flag("second", 17, "缓存 TTL 为 600s", Some(first.id.clone()));
-    let current = flag("current", 20, "缓存 TTL 为 120s", Some(second.id.clone()));
-    let unrelated = flag("unrelated", 21, "陶艺课程在周六举行", None);
-
-    let search = |query: &str| search_memory(&store, &SearchRequest {
-        query: query.into(), mode: "all".into(), ..Default::default()
-    }).unwrap();
-    let result = search("缓存 TTL");
-    assert_eq!(result.hits.len(), 3);
-    assert_eq!(result.matched_pending.len(), 3);
-    for (change, value) in [(&first, "300s"), (&second, "600s"), (&current, "120s")] {
-        let matched = result.matched_pending.iter().find(|p| p.change.id == change.id).unwrap();
-        let hit = result.hits.iter().find(|h| h.session_id == change.session_id).unwrap();
-        let window = hit.windows.iter().find(|w| w.block_id == change.block_id).unwrap();
-        let (status, terminal, prefix) = if change.id == current.id {
-            (FlagStatus::Current, None, format!("[CURRENT 现行决定 · {} · 2026-03-20] ", current.id))
-        } else {
-            (FlagStatus::Superseded, Some(current.id.as_str()), format!(
-                "[SUPERSEDED 已被 {} 于 2026-03-20 取代 · 不是现行值] ", current.id
-            ))
-        };
-        assert_eq!(matched.status, status);
-        assert_eq!(matched.superseded_by.as_deref(), terminal);
-        assert_eq!(matched.quote, format!("缓存 TTL 为 {value}"));
-        assert_eq!(matched.source, format!("{}#U1", change.session_rel_path));
-        assert_eq!(hit.flag_status, Some(status));
-        assert!(window.excerpt.starts_with(&prefix));
-        assert!(window.excerpt.contains(value));
-    }
-    assert!(serde_json::to_vec(&result).unwrap().len() <= SEARCH_JSON_BUDGET);
-
-    let only_old_value = search("300s");
-    assert_eq!(only_old_value.hits.len(), 1);
-    assert_eq!(only_old_value.matched_pending.len(), 2);
-    assert!(only_old_value.matched_pending.iter().any(|pending| {
-        pending.change.id == current.id && pending.status == FlagStatus::Current
-    }));
-    let unrelated_result = search("陶艺");
-    assert_eq!(unrelated_result.hits.len(), 1);
-    let hit = &unrelated_result.hits[0];
-    assert_eq!(hit.session_id, unrelated.session_id);
-    assert_eq!(hit.flag_status, None);
-    assert!(serde_json::to_value(hit).unwrap().get("flag_status").is_none());
-    assert_eq!(hit.windows[0].excerpt, "陶艺课程在周六举行");
-    assert_eq!(unrelated_result.matched_pending[0].status, FlagStatus::Current);
-
-    let startup = build_startup_context(&store, &cfg.projects[0], &current.session_id, "pi", "current").unwrap();
-    assert!(!startup.contains("未合并变更") && !startup.contains("缓存 TTL"));
-    assert!(startup.contains("--op supersede|retire --target R<n> --base-version"));
-
-    store.append_message(
-        "pi", "first", "assistant", "陶器草图已归档", parse_flexible_timestamp("2026-03-14").unwrap(),
-    ).unwrap();
-    let assistant_result = search_memory(&store, &SearchRequest {
-        query: "草图".into(), role: "assistant".into(), ..Default::default()
-    }).unwrap();
-    let hit = &assistant_result.hits[0];
-    assert_eq!(hit.session_id, first.session_id);
-    assert_eq!(hit.flag_status, Some(FlagStatus::Superseded));
-    assert!(hit.windows[0].excerpt.starts_with("[SUPERSEDED "));
 }
 
 #[test]
@@ -212,7 +128,7 @@ fn indexed_entities_do_not_displace_strong_verbatim_hits() {
 }
 
 #[test]
-fn legacy_index_fields_default_and_manual_dream_mark_updates_only_metadata() {
+fn legacy_index_fields_default() {
     let tmp = tempfile::tempdir().unwrap();
     let store = ProjectStore::new(tmp.path(), "test", "Test");
     let at = parse_flexible_timestamp("2024-02-29").unwrap();
@@ -231,7 +147,6 @@ fn legacy_index_fields_default_and_manual_dream_mark_updates_only_metadata() {
     }))
     .unwrap();
     assert!(legacy.retired_rules.is_empty());
-    assert!(legacy.candidate_rules.is_empty());
     assert_eq!(legacy.rules[0].basis, "user_stated");
     assert_eq!(legacy.rules[0].quote, None);
     assert_eq!(legacy.sessions[0].key_facts[0].basis, "user_stated");
@@ -247,14 +162,6 @@ fn legacy_index_fields_default_and_manual_dream_mark_updates_only_metadata() {
     )
     .unwrap();
     assert_eq!(listed.sessions.len(), 1);
-    let path = store.root.join(&entry.raw_rel_path);
-    let raw = fs::read(&path).unwrap();
-    store.mark_session_dreamed(&entry.session_id, at).unwrap();
-    assert_eq!(
-        store.load_index_meta().unwrap().sessions[0].dreamed_at,
-        Some(at.to_rfc3339())
-    );
-    assert_eq!(fs::read(path).unwrap(), raw);
 }
 
 #[test]
@@ -374,7 +281,7 @@ fn event_timestamp_formats_hook_priority_and_automatic_title() {
 }
 
 #[test]
-fn source_refs_are_validated_and_retired_rules_protect_original_blocks() {
+fn source_refs_are_validated() {
     let tmp = tempfile::tempdir().unwrap();
     let store = ProjectStore::new(tmp.path(), "test", "Test");
     let at = parse_flexible_timestamp("2024-02-29").unwrap();
@@ -384,7 +291,7 @@ fn source_refs_are_validated_and_retired_rules_protect_original_blocks() {
     store
         .append_message("codex", "rules", "assistant", "An unrelated reply.", at)
         .unwrap();
-    let mut meta = store.load_index_meta().unwrap();
+    let meta = store.load_index_meta().unwrap();
     let entry = meta.sessions[0].clone();
     let path = &entry.raw_rel_path;
     for invalid in [
@@ -410,52 +317,6 @@ fn source_refs_are_validated_and_retired_rules_protect_original_blocks() {
     assert!(store
         .validate_source_ref(&format!("{path}#A1"), false)
         .is_ok());
-    meta.retired_rules.push(RetiredRule {
-        id: "R1".into(),
-        text: "Preserve this source".into(),
-        source_ref: format!("{path}#U1"),
-        retired_at: at.to_rfc3339(),
-        superseded_by: None,
-        reason: None,
-        ..Default::default()
-    });
-    store.write_index_and_meta(&meta).unwrap();
-    let file = store.root.join(path);
-    let original = fs::read(&file).unwrap();
-    let pruned = store
-        .apply_deterministic_prune(
-            &entry.session_id,
-            &[PruneRange {
-                start_block: "U1".into(),
-                end_block: "A1".into(),
-                continue_from: None,
-                reason: None,
-            }],
-        )
-        .unwrap();
-    assert_eq!(pruned.skipped_protected, ["U1"]);
-    assert_eq!(pruned.removed_blocks, 1);
-    assert_eq!(original, fs::read(&file).unwrap());
-    assert!(store.load_index_meta().unwrap().sessions[0]
-        .dreamed_at
-        .is_some());
-    let raw_request = ReadRequest {
-        target: entry.session_id.clone(),
-        view: "raw".into(),
-        ..Default::default()
-    };
-    let raw = read_memory(&store, &raw_request).unwrap();
-    assert!(raw.content.contains("[ASSISTANT |"));
-    let pruned = read_memory(
-        &store,
-        &ReadRequest {
-            view: "auto".into(),
-            ..raw_request
-        },
-    )
-    .unwrap();
-    assert_eq!(pruned.view_used, "pruned");
-    assert!(!pruned.content.contains("[ASSISTANT |"));
 }
 
 #[test]
@@ -507,22 +368,6 @@ fn search_combines_lexical_normalization_bm25_roles_and_fact_evidence() {
         ..Default::default()
     });
     store.write_index_and_meta(&meta).unwrap();
-    store
-        .save_pending(&mut vec![PendingChange {
-            id: "pending".into(),
-            kind: ChangeKind::NewRule,
-            session_id: sid.clone(),
-            session_rel_path: path,
-            block_id: "U2".into(),
-            round: 2,
-            user_timestamp: at.to_rfc3339(),
-            target_rule: None,
-            supersedes: None,
-            note: Some("Organise reading group".into()),
-            created_at: at.to_rfc3339(),
-        }])
-        .unwrap();
-
     let search = |query: &str, mode: &str, role: &str| {
         search_memory(
             &store,
@@ -559,7 +404,6 @@ fn search_combines_lexical_normalization_bm25_roles_and_fact_evidence() {
         0
     );
     assert_eq!(search("catalog", "any", "all").matched_rules.len(), 1);
-    assert_eq!(search("organizing", "any", "all").matched_pending.len(), 1);
     assert_eq!(search("North Wing", "all", "user").hits[0].session_id, sid);
     assert!(search("the", "any", "all").total_matching_sessions > 0);
     assert_eq!(

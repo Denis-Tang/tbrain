@@ -56,3 +56,25 @@ fn prompt_from_a_sibling_worktree_is_recorded_with_its_worktree_and_branch() {
     assert_eq!(session.blocks.len(), 1);
     assert_eq!(session.blocks[0].content, "以后这个项目都用 pwsh");
 }
+
+#[test]
+fn an_empty_first_event_does_not_create_a_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (main, _) = repo_with_linked_worktree(&root);
+    let project = ProjectConfig { id: "app".into(), name: "App".into(), paths: vec![main.display().to_string()] };
+    let memory_root = root.join("memory");
+    let store = ProjectStore::new(&memory_root, &project.id, &project.name);
+    let cfg = TbrainConfig {
+        memory_root,
+        projects: vec![project],
+        role_policy: RolePolicy { ignore_subprocesses: false, ..Default::default() },
+        ..Default::default()
+    };
+    let cwd = main.display().to_string();
+    for event in ["user_prompt", "stop"] {
+        let payload = serde_json::json!({"cwd": cwd, "session_id": "s1", "prompt": ""});
+        handle_hook(&cfg, "codex", event, &payload).unwrap();
+    }
+    assert!(store.load_active_state().unwrap().by_host_key.is_empty());
+}

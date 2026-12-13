@@ -148,14 +148,8 @@ fn handle_project_hook(
     let _guard = store.lock()?;
     store.ensure_initialized()?;
     let now = extract_event_timestamp(payload).unwrap_or_else(Utc::now);
+    // Whichever write first creates the session records the worktree it runs in.
     let origin = crate::gitinfo::worktree_of(Path::new(cwd));
-    if matches!(event, "user_prompt" | "pre_invocation" | "stop" | "session_end") {
-        // Whichever event first sees the session records the worktree it runs in.
-        let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
-        if !store.load_active_state()?.by_host_key.contains_key(&host_key) {
-            store.open_session(host, &host_session_id, now, origin.as_ref())?;
-        }
-    }
 
     match event {
         "session_start" | "post_compact" => {
@@ -171,7 +165,7 @@ fn handle_project_hook(
         "user_prompt" | "pre_invocation" => {
             let prompt = extract_prompt(payload);
             if !prompt.is_empty() {
-                let _ = store.append_message(host, &host_session_id, "user", &prompt, now)?;
+                let _ = store.append_message_from(host, &host_session_id, "user", &prompt, now, origin.as_ref())?;
             }
             let state = store.load_active_state()?;
             let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
@@ -205,16 +199,17 @@ fn handle_project_hook(
             // 1. Direct assistant reply from payload if provided
             let reply = extract_assistant_reply(payload);
             if !reply.is_empty() {
-                let _ = store.append_message(host, &host_session_id, "assistant", &reply, now)?;
+                let _ = store.append_message_from(host, &host_session_id, "assistant", &reply, now, origin.as_ref())?;
             } else if let Some(tp) = extract_transcript_path(payload) {
                 // 2. Fallback: tail host transcript jsonl for final visible assistant message
                 if let Some(last_reply) = read_latest_assistant_from_transcript(Path::new(&tp)) {
-                    let _ = store.append_message(
+                    let _ = store.append_message_from(
                         host,
                         &host_session_id,
                         "assistant",
                         &last_reply,
                         now,
+                        origin.as_ref(),
                     )?;
                 }
             }

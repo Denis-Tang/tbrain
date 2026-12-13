@@ -660,11 +660,24 @@ impl ProjectStore {
         content: &str,
         timestamp: DateTime<Utc>,
     ) -> Result<Option<MessageBlock>> {
+        self.append_message_from(host, host_session_id, role, content, timestamp, None)
+    }
+
+    /// Like `append_message`; a session it creates records `origin` as its worktree.
+    pub fn append_message_from(
+        &self,
+        host: &str,
+        host_session_id: &str,
+        role: &str,
+        content: &str,
+        timestamp: DateTime<Utc>,
+        origin: Option<&Worktree>,
+    ) -> Result<Option<MessageBlock>> {
         let trimmed = content.trim();
         if trimmed.is_empty() {
             return Ok(None);
         }
-        let mut rec = self.get_or_create_session(host, host_session_id, timestamp)?;
+        let mut rec = self.open_session(host, host_session_id, timestamp, origin)?;
         let abs_path = self.root.join(&rec.session_rel_path);
         let mut raw = fs::read_to_string(&abs_path)?;
         let parsed = parse_session_markdown(&raw)?;

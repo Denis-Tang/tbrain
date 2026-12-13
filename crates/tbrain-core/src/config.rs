@@ -275,15 +275,23 @@ impl TbrainConfig {
     /// Only a path registered as a worktree's top directory claims its repository, so
     /// registering a subfolder never pulls in the rest of a larger repository.
     fn project_sharing_repository(&self, cwd: &str) -> Option<&ProjectConfig> {
-        let common_dir = crate::gitinfo::worktree_of(Path::new(cwd.trim()))?.common_dir;
-        self.projects.iter().find(|proj| {
-            proj.paths.iter().any(|p| {
+        let here = crate::gitinfo::worktree_of(Path::new(cwd.trim()))?;
+        let mut same_repo = None;
+        for proj in &self.projects {
+            for p in &proj.paths {
                 let path = Path::new(p.trim());
-                crate::gitinfo::worktree_of(path).is_some_and(|w| {
-                    w.common_dir == common_dir && path.canonicalize().is_ok_and(|p| p == w.top)
-                })
-            })
-        })
+                let Some(w) = crate::gitinfo::worktree_of(path) else { continue };
+                if w.common_dir != here.common_dir || !path.canonicalize().is_ok_and(|p| p == w.top) {
+                    continue;
+                }
+                // A project registered for this very worktree wins over its siblings.
+                if w.top == here.top {
+                    return Some(proj);
+                }
+                same_repo.get_or_insert(proj);
+            }
+        }
+        same_repo
     }
 
     pub fn project_memory_dir(&self, project_id: &str) -> PathBuf {

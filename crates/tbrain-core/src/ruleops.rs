@@ -52,6 +52,8 @@ pub struct RuleRequest {
     pub title: Option<String>,
     pub target: Option<String>,
     pub base_version: Option<u32>,
+    /// Directory flag runs in; `--scope worktree` uses its worktree when known.
+    pub cwd: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -62,6 +64,14 @@ pub struct RuleOutcome {
 }
 
 pub fn apply_rule_request(cfg: &TbrainConfig, req: &RuleRequest) -> Result<RuleOutcome> {
+    // Subagents never write memory (MEMORY_RULES S17). Only an explicit marker counts here:
+    // the main agent's own shell also descends from the agent process.
+    let marked = |name: &str, values: &[&str]| {
+        std::env::var(name).is_ok_and(|v| values.contains(&v.trim().to_ascii_lowercase().as_str()))
+    };
+    if marked("TBRAIN_ROLE", &["worker", "subagent"]) || marked("TBRAIN_IGNORE", &["1", "true", "yes"]) {
+        bail!("当前进程标记为子任务（TBRAIN_ROLE/TBRAIN_IGNORE），不能修改项目规则");
+    }
     let project = cfg
         .projects
         .iter()
@@ -135,7 +145,13 @@ pub fn apply_rule_request(cfg: &TbrainConfig, req: &RuleRequest) -> Result<RuleO
     let worktree = match (req.scope, &target) {
         (Some(RuleScope::Project), _) => None,
         (Some(RuleScope::Worktree), _) => {
-            let spoken_in = if req.reuse_evidence { evidence_worktree(&store, &source_ref) } else { session.worktree.clone() };
+            let here = req.cwd.as_deref().and_then(crate::gitinfo::worktree_of)
+                .map(|w| crate::gitinfo::display_path(&w.top));
+            let spoken_in = if req.reuse_evidence {
+                evidence_worktree(&store, &source_ref)
+            } else {
+                here.or_else(|| session.worktree.clone())
+            };
             Some(spoken_in.ok_or_else(|| anyhow!("依据所在的会话没有记录工作树，不能用 --scope worktree"))?)
         }
         (None, Some(rule)) => rule.worktree.clone(),
@@ -162,6 +178,7 @@ pub fn apply_rule_request(cfg: &TbrainConfig, req: &RuleRequest) -> Result<RuleO
 
     let now = Utc::now();
     let today = now.with_timezone(&Local).date_naive().to_string();
+    let previous = target.clone();
     let action = match (req.op, target) {
         (RuleOp::Add, _) => {
             let title = title.ok_or_else(|| anyhow!("add 需要 --title"))?;
@@ -226,13 +243,7 @@ pub fn apply_rule_request(cfg: &TbrainConfig, req: &RuleRequest) -> Result<RuleO
     store.write_index_and_meta(&meta)?;
     let rule = match &decision.action {
         RuleAction::Add { rule } | RuleAction::Replace { rule, .. } => rule.clone(),
-        RuleAction::Revoke { retired } => LongTermRule {
-            id: retired.id.clone(),
-            text: retired.text.clone(),
-            source_ref: retired.source_ref.clone(),
-            version: retired.version,
-            ..Default::default()
-        },
+        RuleAction::Revoke { .. } => previous.expect("retire has a target"),
         _ => unreachable!(),
     };
     Ok(RuleOutcome { action: op, rule })

@@ -55,6 +55,7 @@ impl Fx {
             title: None,
             target: None,
             base_version: None,
+            cwd: None,
         };
         edit(&mut req);
         apply_rule_request(&self.cfg, &req).unwrap();

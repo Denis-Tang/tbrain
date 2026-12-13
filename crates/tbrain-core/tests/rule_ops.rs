@@ -55,6 +55,7 @@ impl Fx {
             title: None,
             target: None,
             base_version: None,
+            cwd: None,
         }
     }
 
@@ -352,4 +353,23 @@ fn search_marks_the_words_behind_an_old_rule_version_as_not_current() {
     };
     assert!(excerpt("a").starts_with("[SUPERSEDED 规则 R1 v1 已被 v2 取代"), "{}", excerpt("a"));
     assert!(!excerpt("b").contains("SUPERSEDED"), "{}", excerpt("b"));
+}
+
+#[test]
+fn a_superseded_label_never_lands_on_the_current_words_of_the_same_session() {
+    use tbrain_core::search::{search_memory, SearchRequest};
+    let fx = fixture();
+    fx.say("a", "缓存 TTL 定为 300s。");
+    fx.add("a", "缓存 TTL 定为 300s", "缓存 TTL 300s", RuleLevel::Decision);
+    for i in 0..6 {
+        fx.say("a", &format!("无关的讨论第 {i} 条，说的是界面配色。"));
+    }
+    fx.say("a", "缓存 TTL 改成 600s。");
+    fx.supersede("a", "R1", 1, "缓存 TTL 改成 600s", "缓存 TTL 600s").unwrap();
+    let result = search_memory(&fx.store, &SearchRequest { query: "600s".into(), ..Default::default() }).unwrap();
+    let windows: Vec<_> = result.hits.iter().flat_map(|h| &h.windows).collect();
+    assert!(windows.iter().any(|w| w.excerpt.contains("600s")), "{windows:?}");
+    for w in windows.iter().filter(|w| !w.excerpt.contains("300s")) {
+        assert!(!w.excerpt.contains("SUPERSEDED"), "{}", w.excerpt);
+    }
 }

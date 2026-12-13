@@ -311,7 +311,7 @@ impl Decision {
 /// same decisions always produce the same rules.
 pub(crate) fn apply_decision(meta: &mut IndexMeta, decision: &Decision) {
     fn retire(meta: &mut IndexMeta, retired: &RetiredRule) {
-        meta.rules.retain(|rule| rule.id != retired.id);
+        meta.rules.retain(|rule| rule.id != retired.id || rule.version > retired.version);
         let known = meta.retired_rules.iter().any(|old| {
             old.id == retired.id && old.version == retired.version && old.retired_at == retired.retired_at
         });
@@ -419,5 +419,14 @@ mod tests {
         apply_decision(&mut meta, &at(RuleAction::Replace { retired: retired(1), rule: rule(2) }));
         apply_decision(&mut meta, &at(RuleAction::Add { rule: rule(1) }));
         assert_eq!(meta.rules, [rule(2)]);
+
+        // v3 replayed before v2: v2's replacement of v1 must not remove v3.
+        let mut meta = IndexMeta::default();
+        apply_decision(&mut meta, &at(RuleAction::Add { rule: rule(1) }));
+        apply_decision(&mut meta, &at(RuleAction::Replace { retired: retired(2), rule: rule(3) }));
+        apply_decision(&mut meta, &at(RuleAction::Replace { retired: retired(1), rule: rule(2) }));
+        assert_eq!(meta.rules, [rule(3)]);
+        apply_decision(&mut meta, &at(RuleAction::Revoke { retired: retired(1) }));
+        assert_eq!(meta.rules, [rule(3)]);
     }
 }

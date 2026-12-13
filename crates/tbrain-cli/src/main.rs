@@ -468,6 +468,7 @@ fn run() -> Result<()> {
                 title,
                 target,
                 base_version,
+                cwd: std::env::current_dir().ok(),
             };
             let outcome = apply_rule_request(cfg, &request)?;
             usage.set_counts(1, 1);

@@ -1482,6 +1482,8 @@ struct HitFlag<'a> {
     block: &'a str,
     status: FlagStatus,
     prefix: String,
+    /// Label only windows showing `block`; otherwise the session's first window gets it.
+    exact: bool,
 }
 
 type HitFlags<'a> = HashMap<&'a str, Vec<HitFlag<'a>>>;
@@ -1529,6 +1531,9 @@ fn label_hit(hit: &mut SearchHit, flags: &HitFlags<'_>) -> Vec<usize> {
                 line.starts_with(&prev) || line.starts_with(&next)
             })).then_some(index)
         }).collect();
+        if matches.is_empty() && label.exact {
+            continue;
+        }
         let indices = if matches.is_empty() { &[0][..] } else { &matches };
         for &index in indices {
             if index < first {
@@ -2362,6 +2367,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
             block,
             status: *status,
             prefix: prefix.clone(),
+            exact: true,
         });
     }
     for (change, status) in pending.iter().zip(&statuses).filter(|(_, status)| status.in_chain) {
@@ -2378,6 +2384,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
             block: &change.block_id,
             status: status.status,
             prefix,
+            exact: false,
         });
     }
 

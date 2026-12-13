@@ -60,14 +60,14 @@ fn cli_logs_only_metadata_under_home_and_usage_is_read_only() {
         exe
     };
     assert!(context.contains(&format!(
-        "{exe} search --project \"demo\" --query \"部署\" --json"
+        "{exe} search --project \"demo\" --query \"<关键词>\" --json`，关键词用记忆原文的语言"
     )));
     assert!(context.contains(&format!("{exe} read --project \"demo\" --target \"")));
     for hint in [
         "unexpanded_sessions",
         "coverage_summary",
         "--page 2",
-        "read --around-block",
+        "命中的会话先整场读取",
         "多跳",
     ] {
         assert!(context.contains(hint), "{context}");

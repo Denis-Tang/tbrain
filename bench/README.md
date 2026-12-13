@@ -29,6 +29,19 @@ python bench/bench_pollution_v3_openrouter.py --tbrain-exe ./target/release/tbra
 - 污染评测默认输出规则判分和供外部裁判使用的 JSONL。加 `--llm-judge` 后，逐题并列保存 LLM verdict、规则 verdict、分组准确率与一致率。一致率分母是两个判分都有有效标签的行。分歧数量按组统计至少有两次有效重复且回答或标签不同的题目或场景数。
 - 估算费用时，将读者每个有效样本最多 6 次调用、可选的每样本 1 次裁判调用和重复次数相乘。用少量原始场景或 Dev 题记录各调用的累计 prompt/completion token，分别乘当前路由公布的每百万输入/输出 token 单价再外推。LoCoMo 可用 `--max-q` 限制试跑规模。主评测的 `--max-cost-usd` 基于已返回的 OpenRouter usage，仍在进行的并发请求可能超出阈值。若单独使用支持 Dreaming 的引擎跑 `--mode dream`，还需计入引擎的整理请求。
 
+## LongMemEval
+
+`bench_longmemeval.py` 运行 [LongMemEval](https://github.com/xiaowu0162/LongMemEval)（ICLR 2025，MIT）的 S 版：500 题，每题自带约 40 场会话的历史，分为单会话用户事实、单会话助手内容、个人偏好、跨会话综合、知识更新、时间推理六类，另有 30 道应答“无法回答”的题。数据从 Hugging Face 的 `xiaowu0162/longmemeval-cleaned` 下载 `longmemeval_s_cleaned.json`。
+
+```powershell
+python bench/bench_longmemeval.py --tbrain-exe <tbrain.exe> --data D:/data/longmemeval_s_cleaned.json --out bench/results --tag lme_pilot --per-type 10
+```
+
+- 每题的历史都经真实 `tbrain hook` 写入（用户消息作为提问，助手消息作为回复），写入后核对用户消息条数。读者与 LoCoMo 主评测共用同一套 `list` / `search` / `read` 作答循环，题面前加“今天是 <question_date>”。
+- 判分逐字沿用官方 `evaluate_qa.py` 的分类型模板（时间推理容忍差一，知识更新允许同时提到旧值，偏好按评分要点，`_abs` 题判是否正确拒答），判分模型默认 GPT-4o-mini，回答中含 “yes” 即判对，与官方一致。
+- `--per-type N` 按固定种子从每类抽 N 题；省略时跑全部 500 题。写入是主要耗时（每题约 400 条消息、每条一次进程调用），用 `--workers` 并行。
+- 成本参考（2026-12-13，2.7.0，GPT-4o-mini 经 Azure 路由）：每题约 $0.005（读者加一次判分），60 题试跑 $0.30、用时约 11 分钟。
+
 ## 污染分组
 
 | 组 | 测量内容 |

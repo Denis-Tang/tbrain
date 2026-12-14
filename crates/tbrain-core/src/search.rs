@@ -1126,6 +1126,10 @@ struct Document {
     in_window: bool,
 }
 
+/// Share of the best keyword score that a session inside the query's time window gains. Fixed
+/// before measuring; on LongMemEval it beat ranking the window first (bench/README.md).
+const TIME_PRIOR: f64 = 0.5;
+
 /// More time words than this in one query are ignored (and not reported).
 const MAX_TIME_WORDS: usize = 6;
 
@@ -1677,10 +1681,10 @@ fn label_hits_within_budget(result: &mut SearchResult, flags: &HitFlags<'_>, bud
 }
 
 fn rank_docs(scored: &mut [ScoredDoc], limit: usize) {
+    // Equal scores (sessions listed by time alone) go newest first.
     let by_score = |a: &ScoredDoc, b: &ScoredDoc| {
-        b.in_window
-            .cmp(&a.in_window)
-            .then(b.hybrid_score.total_cmp(&a.hybrid_score))
+        b.hybrid_score
+            .total_cmp(&a.hybrid_score)
             .then(b.event_sort_ts.cmp(&a.event_sort_ts))
             .then(a.session_id.cmp(&b.session_id))
     };
@@ -1688,26 +1692,19 @@ fn rank_docs(scored: &mut [ScoredDoc], limit: usize) {
     if scored.len() <= limit {
         return;
     }
-    // Sessions inside the query's time window come first (docs/TIMELINE.md); the floor and the
-    // latest-update slot below only arrange what is left of the first page.
-    let in_window = scored.iter().take_while(|doc| doc.in_window).count();
-    if in_window >= limit {
-        return;
-    }
 
     let mut lexical: Vec<_> = scored
         .iter()
-        .filter(|doc| doc.has_direct_lexical_hit && !doc.in_window)
+        .filter(|doc| doc.has_direct_lexical_hit)
         .collect();
     lexical.sort_by(|a, b| {
-        b.in_window
-            .cmp(&a.in_window)
-            .then(b.lexical_only_score.total_cmp(&a.lexical_only_score))
+        b.lexical_only_score
+            .total_cmp(&a.lexical_only_score)
             .then(a.session_id.cmp(&b.session_id))
     });
-    let floor: HashSet<_> = scored[..in_window]
-        .iter()
-        .chain(lexical.into_iter().take(limit.div_ceil(2).min(limit - in_window)))
+    let floor: HashSet<_> = lexical
+        .into_iter()
+        .take(limit.div_ceil(2))
         .map(|doc| doc.session_id.clone())
         .collect();
     let mut first_page = floor.clone();
@@ -2491,6 +2488,20 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
     // would otherwise bury the keyword hits. `list --since/--until` covers that case.
     let listed_by_time_only = if time_only || window_only_docs.len() <= limit { window_only_docs.len() } else { 0 };
     let in_window_lexical = exact_scored.iter().filter(|d| d.in_window).count();
+    // Time is a prior, not a filter (docs/TIMELINE.md): sessions in the window gain half of this
+    // search's best keyword score. A strong keyword hit outside the window can still lead, which
+    // multi-point questions ("compared to a few months ago") and requests ("tonight") need.
+    if !clock.windows.is_empty() && !time_only {
+        let top = exact_scored.iter().map(|d| d.hybrid_score).fold(0.0, f64::max);
+        let top_lexical = exact_scored.iter().map(|d| d.lexical_only_score).fold(0.0, f64::max);
+        for doc in exact_scored.iter_mut().filter(|d| d.in_window) {
+            doc.hybrid_score += TIME_PRIOR * top;
+            doc.lexical_only_score += TIME_PRIOR * top_lexical;
+        }
+        for doc in &mut window_only_docs {
+            doc.hybrid_score = TIME_PRIOR * top;
+        }
+    }
     if listed_by_time_only > 0 {
         exact_scored.extend(window_only_docs);
     }

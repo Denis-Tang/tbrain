@@ -42,12 +42,13 @@ fn fixture() -> (tempfile::TempDir, ProjectStore) {
 }
 
 #[test]
-fn a_session_from_that_time_ranks_first_even_without_the_keywords() {
+fn a_session_from_that_time_is_listed_even_without_the_keywords() {
     let (_tmp, store) = fixture();
     let r = search(&store, "What business milestone did I mention four weeks ago?", "2023-03-28T20:35:00Z", "auto", 8);
     let lines = first_lines(&r);
-    assert!(lines[0].contains("first client"), "{lines:?}");
-    assert!(lines.iter().any(|l| l.contains("business milestone")), "keyword hits stay listed: {lines:?}");
+    // The exact keyword hit outside the window still leads; the in-window session follows it.
+    assert!(lines[0].contains("business milestone"), "{lines:?}");
+    assert!(lines[1].contains("first client"), "{lines:?}");
     let tw = r.time_window.as_ref().expect("time window reported");
     assert_eq!(tw.today, "2023-03-28");
     assert_eq!(tw.mentions[0].text, "four weeks ago");
@@ -150,16 +151,18 @@ fn a_repeated_word_is_noted_once() {
 }
 
 #[test]
-fn the_time_window_owns_the_first_page() {
-    // A keyword hit outside the window must not take the only slot from an in-window session.
+fn the_time_window_tips_the_balance_but_does_not_filter() {
+    // Equal keyword evidence: the session inside the window ranks first.
     let (_tmp, store) = store_with(&[
-        ("old", "2023-01-05T09:00:00Z", "Reached a milestone on the old project."),
-        ("new", "2023-03-27T09:00:00Z", "Signed my first client."),
+        ("old", "2023-01-05T09:00:00Z", "Reached a milestone on the project."),
+        ("new", "2023-03-27T09:00:00Z", "Reached a milestone on the project too."),
     ]);
     let r = search(&store, "milestone yesterday", "2023-03-28T20:00:00Z", "auto", 1);
-    assert_eq!(first_lines(&r), vec!["Signed my first client.".to_string()]);
+    assert_eq!(first_lines(&r), vec!["Reached a milestone on the project too.".to_string()]);
+    let r = search(&store, "milestone yesterday", "2023-03-28T20:00:00Z", "off", 1);
+    assert_eq!(first_lines(&r), vec!["Reached a milestone on the project.".to_string()]);
 
-    // Nor may the latest-update slot evict an in-window keyword hit.
+    // The latest-update slot does not evict an in-window keyword hit.
     let (_tmp, store) = store_with(&[
         ("w1", "2023-03-12T09:00:00Z", "alpha beta in the first review."),
         ("w2", "2023-03-13T09:00:00Z", "alpha beta in the second review."),

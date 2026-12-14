@@ -125,6 +125,31 @@ fn only_time_words_list_that_time_newest_first() {
 }
 
 #[test]
+fn a_chinese_question_of_only_time_words_lists_that_time() {
+    let (_tmp, store) = store_with(&[
+        ("a", "2023-03-28T08:00:00Z", "Refactored the parser."),
+        ("b", "2023-03-28T10:00:00Z", "Fixed the login bug."),
+        ("c", "2023-03-28T12:00:00Z", "Wrote the release notes."),
+    ]);
+    let r = search(&store, "我今天做了什么", "2023-03-28T20:00:00Z", "auto", 2);
+    assert_eq!(first_lines(&r), vec!["Wrote the release notes.".to_string(), "Fixed the login bug.".to_string()]);
+    assert_eq!((r.total_matching_sessions, r.has_more), (3, true));
+}
+
+#[test]
+fn a_repeated_word_is_noted_once() {
+    let (_tmp, store) = store_with(&[(
+        "s",
+        "2023-03-02T09:00:00Z",
+        "yesterday yesterday yesterday yesterday and the rollback happened yesterday, then on March 1st again",
+    )]);
+    let r = search(&store, "rollback", "2023-03-03T09:00:00Z", "auto", 8);
+    let dates = &r.hits[0].windows[0].dates;
+    assert_eq!(dates.iter().filter(|d| d.text == "yesterday").count(), 1, "{dates:?}");
+    assert!(dates.iter().any(|d| d.text == "March 1st"), "{dates:?}");
+}
+
+#[test]
 fn the_time_window_owns_the_first_page() {
     // A keyword hit outside the window must not take the only slot from an in-window session.
     let (_tmp, store) = store_with(&[
@@ -193,5 +218,39 @@ fn a_neighbouring_turn_is_not_dated_by_this_message() {
     let r = search(&store, "rollback", "2023-03-03T09:00:00Z", "auto", 8);
     for w in &r.hits[0].windows {
         assert!(w.dates.iter().all(|d| d.date != "2023-03-01"), "{:?}", w.dates);
+    }
+}
+
+/// Latency on a large store: `cargo test --release -p tbrain-core --test search_time -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn perf_large_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ProjectStore::new(tmp.path(), "t", "T");
+    let words = ["deploy", "parser", "cache", "login", "invoice", "schema", "worker", "queue", "report", "budget"];
+    let start = parse_flexible_timestamp("2025-01-01T09:00:00Z").unwrap();
+    let t0 = std::time::Instant::now();
+    for s in 0..2000usize {
+        let at = start + chrono::Duration::hours(4 * s as i64);
+        for m in 0..5usize {
+            let w = words[(s * 7 + m) % words.len()];
+            let text = format!(
+                "Session {s} note {m}: we changed the {w} module and reran the tests; {} I will check the {w} metrics again next week.",
+                if m % 3 == 0 { "yesterday the build failed twice, and on March 3rd" } else { "the review went fine and" }
+            );
+            store.append_message("pi", &format!("s{s}"), "user", &text, at + chrono::Duration::minutes(m as i64)).unwrap();
+        }
+    }
+    eprintln!("built 2000 sessions / 10000 user messages in {:?}", t0.elapsed());
+    for query in ["deploy metrics", "deploy metrics last week", "what did I do last week", "上周的 deploy"] {
+        let mut runs: Vec<_> = (0..5)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                search(&store, query, "2026-02-10T12:00:00Z", "auto", 12);
+                t.elapsed()
+            })
+            .collect();
+        runs.sort();
+        eprintln!("{query:28} median {:?}", runs[2]);
     }
 }

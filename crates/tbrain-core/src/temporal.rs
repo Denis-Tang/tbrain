@@ -104,17 +104,28 @@ pub fn mentions(text: &str, anchor: NaiveDate) -> Vec<Mention> {
             }
         }
     }
-    // Longest first, then leftmost, then the earlier rule; deterministic and overlap-free.
-    found.sort_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then(a.0.cmp(&b.0)).then(a.2.cmp(&b.2)));
-    let mut out: Vec<Mention> = Vec::new();
+    // Of overlapping candidates the most precise wins ("during 2022-05-17" is a day, not 2022;
+    // "by March 15, 2022" is not "by March"), then the longest, then the leftmost, then the
+    // earlier rule; deterministic and overlap-free.
+    found.sort_by(|a, b| {
+        (a.3.end - a.3.start)
+            .cmp(&(b.3.end - b.3.start))
+            .then((b.1 - b.0).cmp(&(a.1 - a.0)))
+            .then(a.0.cmp(&b.0))
+            .then(a.2.cmp(&b.2))
+    });
+    // Accepted ranges by start; they never overlap, so the neighbours on either side decide.
+    let mut taken = std::collections::BTreeMap::<usize, (usize, Span)>::new();
     for (start, end, _, span) in found {
-        if out.iter().any(|m| start < m.range.1 && m.range.0 < end) {
-            continue;
+        let before = taken.range(..end).next_back().is_some_and(|(_, (e, _))| *e > start);
+        if !before {
+            taken.insert(start, (end, span));
         }
-        out.push(Mention { range: (start, end), text: text[start..end].trim().to_string(), span });
     }
-    out.sort_by_key(|m| m.range.0);
-    out
+    taken
+        .into_iter()
+        .map(|(start, (end, span))| Mention { range: (start, end), text: text[start..end].trim().to_string(), span })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -677,18 +688,19 @@ fn rules() -> &'static [Rule] {
                     Some(d) => in_week(base, weekday_zh(d)?),
                 })
             }),
-            r(r"(上上|上|这|本|下)?个?月(初|中|底|末)?".into(), |c, a| {
-                if c.get(1).is_none() && c.get(2).is_none() {
-                    return None; // a bare 月
+            r(r"(?P<pre>[个0-9一二两三四五六七八九十几半每])?(?P<t>(?P<rel>上上|上|这|本|下)?个?月(?P<part>初|中|底|末)?)".into(), |c, a| {
+                // A bare 月, a duration (三个月中) or a habit (每月底) is not a date.
+                if c.name("rel").is_none() && (c.name("part").is_none() || c.name("pre").is_some()) {
+                    return None;
                 }
-                let step = match c.get(1).map_or("", |m| m.as_str()) {
+                let step = match c.name("rel").map_or("", |m| m.as_str()) {
                     "上上" => -2,
                     "上" => -1,
                     "下" => 1,
                     _ => 0,
                 };
                 let first = shift_months(NaiveDate::from_ymd_opt(a.year(), a.month(), 1)?, step);
-                month_part(month(first.year(), first.month())?, c.get(2).map(|m| m.as_str()))
+                month_part(month(first.year(), first.month())?, c.name("part").map(|m| m.as_str()))
             }),
             r(format!(r"{ZNUM}月(初|中|底|末)"), |c, a| {
                 let (m, _, false) = count_zh(&c[1])? else { return None };
@@ -725,7 +737,7 @@ fn rules() -> &'static [Rule] {
 }
 
 /// Characters that, placed before a day word, make it part of another word: 当前天气, 之后天亮,
-/// 如今天下, 说明天数, 之前两天.
+/// 如今天下, 证明天然, 之前两天. 说 is left out: "他说明天发布" is far more common than 说明+天.
 const ZH_PRE: &str = "[当目之提以向面空眼跟事如至迄说证表声阐发查透光聪简标注分最然随其落先背午今前]";
 
 fn zh_part_of_word(c: &Captures) -> bool {
@@ -738,7 +750,7 @@ fn zh_part_of_word(c: &Captures) -> bool {
     } else if word.starts_with('今') {
         "如至迄"
     } else if word.starts_with('明') {
-        "说证表声阐发查透光聪简标注分"
+        "证表阐发查透光聪简标注分"
     } else {
         ""
     };

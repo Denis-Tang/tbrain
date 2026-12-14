@@ -1182,8 +1182,10 @@ fn without_time_words(query: &str, found: &[Mention]) -> Option<String> {
         at = m.range.1;
     }
     rest.push_str(&query[at..]);
-    let mut searchable = false;
-    tokenize(&rest, false, |term, _| searchable |= !stop_word(&term));
+    // Chinese question filler ("我今天做了什么") is not a keyword either.
+    const FILLER: &str = "我你他她它们的了吗呢么什啥做干嘛说讲过哪些有是在都那这个一下吧啊时候怎样要会想记得提到聊谈里";
+    let mut searchable = rest.chars().any(|c| is_cjk(c) && !FILLER.contains(c));
+    tokenize(&rest, false, |term, _| searchable |= !term.chars().any(is_cjk) && !stop_word(&term));
     searchable.then_some(rest)
 }
 
@@ -1977,11 +1979,13 @@ fn assemble_ranked_hits(
                 // this message's own words, against its own date.
                 let own = doc.blocks_brief.get(cand.block_idx).map(|(_, _, content)| content.as_str());
                 if let (true, Some(said), Some(own)) = (clock.annotate, clock.date_of(&cand.window.timestamp), own) {
+                    let mut seen = HashSet::new();
                     let notes: Vec<_> = temporal::mentions(own, said)
                         .iter()
                         .filter(|m| cand.window.excerpt.contains(m.text.as_str()))
-                        .take(4)
                         .map(|m| clock.note(m))
+                        .filter(|note| seen.insert((note.text.clone(), note.date.clone())))
+                        .take(4)
                         .collect();
                     let cost = serde_json::to_vec(&notes).map_or(usize::MAX, |j| j.len() + 10);
                     if !notes.is_empty() && used_json.saturating_add(cost) <= total_json_budget {

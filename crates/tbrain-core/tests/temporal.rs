@@ -93,6 +93,15 @@ fn every_anchor_keeps_the_invariants() {
 }
 
 #[test]
+fn many_mentions_resolve_in_near_linear_time() {
+    let text = "today ".repeat(20_000);
+    let t = std::time::Instant::now();
+    let found = mentions(&text, NaiveDate::from_ymd_opt(2023, 3, 9).unwrap());
+    assert_eq!(found.len(), 20_000);
+    assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
+}
+
+#[test]
 fn ranges_point_into_the_text() {
     let text = "Ich habe — I said yesterday and 上周三 again";
     let found = mentions(text, NaiveDate::from_ymd_opt(2023, 3, 9).unwrap());

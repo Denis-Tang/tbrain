@@ -168,6 +168,9 @@ enum Commands {
         snippet_chars: usize,
         #[arg(long)]
         no_facts: bool,
+        /// auto：查询里的时间说法（“上周”“two weeks ago”）让那段时间的会话排在前面；off：只按关键词
+        #[arg(long, default_value = "auto", value_parser = ["auto", "off"])]
+        time: String,
         #[arg(long)]
         json: bool,
     },
@@ -597,6 +600,7 @@ fn run() -> Result<()> {
             max_windows,
             snippet_chars,
             no_facts,
+            time,
             json,
         } => with_usage("search", &project, |cfg, usage, output| {
             let result = search_memory(
@@ -614,6 +618,8 @@ fn run() -> Result<()> {
                     include_facts: !no_facts,
                     group_by,
                     page,
+                    time,
+                    clock: None,
                 },
             )?;
             usage.set_counts(

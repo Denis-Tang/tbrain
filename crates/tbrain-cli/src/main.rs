@@ -251,7 +251,7 @@ enum Commands {
     Dates {
         #[arg(long, required_unless_present = "stdin_jsonl")]
         text: Option<String>,
-        /// 基准日期 YYYY-MM-DD，默认本地今天（TBRAIN_NOW / TBRAIN_TZ 可固定）
+        /// 基准日期 YYYY-MM-DD，默认本地今天（TBRAIN_NOW / TBRAIN_TZ 可固定）；批量时用于没写 anchor 的行
         #[arg(long)]
         anchor: Option<String>,
         /// 每行一个 {"text": "...", "anchor": "YYYY-MM-DD"}，逐行输出结果
@@ -875,7 +875,7 @@ fn run() -> Result<()> {
                 for line in input.lines().filter(|l| !l.trim().is_empty()) {
                     let row: Value = serde_json::from_str(line)?;
                     let text = row["text"].as_str().unwrap_or_default();
-                    println!("{}", resolve(text, row["anchor"].as_str())?);
+                    println!("{}", resolve(text, row["anchor"].as_str().or(anchor.as_deref()))?);
                 }
             } else {
                 println!("{}", resolve(text.as_deref().unwrap_or_default(), anchor.as_deref())?);

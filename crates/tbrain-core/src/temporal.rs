@@ -5,7 +5,7 @@
 //! rules can improve without migrating anything. Specified in docs/TIMELINE.md; the golden table
 //! is crates/tbrain-core/tests/temporal_golden.tsv.
 
-use chrono::{DateTime, Datelike, Days, FixedOffset, Local, Months, NaiveDate, Offset, Utc, Weekday};
+use chrono::{DateTime, Datelike, Days, FixedOffset, Local, Months, NaiveDate, Utc, Weekday};
 use regex::{Captures, Regex};
 use serde::Serialize;
 use std::sync::OnceLock;
@@ -94,7 +94,9 @@ pub fn mentions(text: &str, anchor: NaiveDate) -> Vec<Mention> {
     let mut found: Vec<(usize, usize, usize, Span)> = Vec::new();
     for (order, rule) in rules().iter().enumerate() {
         for caps in rule.re.captures_iter(text) {
-            let m = caps.get(0).expect("group 0");
+            // Group `t`, when present, is the expression itself; the rest is context that was
+            // only matched to be rejected ("当前天气" is not "前天").
+            let m = caps.name("t").unwrap_or_else(|| caps.get(0).expect("group 0"));
             if let Some(span) = (rule.apply)(&caps, anchor) {
                 if span.start <= span.end {
                     found.push((m.start(), m.end(), order, span));
@@ -102,28 +104,45 @@ pub fn mentions(text: &str, anchor: NaiveDate) -> Vec<Mention> {
             }
         }
     }
-    // Leftmost, then longest, then the earlier rule; deterministic and overlap-free.
-    found.sort_by(|a, b| a.0.cmp(&b.0).then((b.1 - b.0).cmp(&(a.1 - a.0))).then(a.2.cmp(&b.2)));
+    // Longest first, then leftmost, then the earlier rule; deterministic and overlap-free.
+    found.sort_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then(a.0.cmp(&b.0)).then(a.2.cmp(&b.2)));
     let mut out: Vec<Mention> = Vec::new();
-    let mut taken_until = 0;
     for (start, end, _, span) in found {
-        if start < taken_until {
+        if out.iter().any(|m| start < m.range.1 && m.range.0 < end) {
             continue;
         }
-        taken_until = end;
         out.push(Mention { range: (start, end), text: text[start..end].trim().to_string(), span });
     }
+    out.sort_by_key(|m| m.range.0);
     out
 }
 
 // ---------------------------------------------------------------------------------------------
 // Clock. `TBRAIN_NOW` (RFC 3339) and `TBRAIN_TZ` ("UTC", "+08:00") pin both for tests and benches.
 
-pub fn zone() -> FixedOffset {
+/// Where calendar dates are read. `Local` asks the system for each instant, so a winter message
+/// in a daylight-saving zone gets its winter offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Zone {
+    Local,
+    Fixed(FixedOffset),
+}
+
+impl Zone {
+    pub fn date(self, t: DateTime<Utc>) -> NaiveDate {
+        match self {
+            Zone::Local => t.with_timezone(&Local).date_naive(),
+            Zone::Fixed(offset) => t.with_timezone(&offset).date_naive(),
+        }
+    }
+}
+
+/// `TBRAIN_TZ` ("UTC", "+08:00", "-05:30") or the system zone; an unreadable value is ignored.
+pub fn zone() -> Zone {
     match std::env::var("TBRAIN_TZ").ok().as_deref().map(str::trim) {
-        Some("UTC" | "utc" | "Z" | "z") => Utc.fix(),
-        Some(spec) if !spec.is_empty() => parse_offset(spec).unwrap_or_else(|| Local::now().offset().fix()),
-        _ => Local::now().offset().fix(),
+        Some("UTC" | "utc" | "Z" | "z") => Zone::Fixed(FixedOffset::east_opt(0).expect("zero offset")),
+        Some(spec) if !spec.is_empty() => parse_offset(spec).map_or(Zone::Local, Zone::Fixed),
+        _ => Zone::Local,
     }
 }
 
@@ -134,8 +153,14 @@ fn parse_offset(spec: &str) -> Option<FixedOffset> {
         _ => return None,
     };
     let (h, m) = rest.split_once(':').unwrap_or((rest, "0"));
-    let secs = h.parse::<i32>().ok()? * 3600 + m.parse::<i32>().ok()? * 60;
-    FixedOffset::east_opt(sign * secs)
+    if h.is_empty() || h.len() > 2 || m.len() > 2 {
+        return None;
+    }
+    let (h, m) = (h.parse::<i32>().ok()?, m.parse::<i32>().ok()?);
+    if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
+        return None;
+    }
+    FixedOffset::east_opt(sign * (h * 3600 + m * 60))
 }
 
 pub fn now() -> DateTime<Utc> {
@@ -146,9 +171,9 @@ pub fn now() -> DateTime<Utc> {
         .unwrap_or_else(Utc::now)
 }
 
-/// Local calendar date of an instant in `tz`.
-pub fn local_date(t: DateTime<Utc>, tz: FixedOffset) -> NaiveDate {
-    t.with_timezone(&tz).date_naive()
+/// Local calendar date of an instant.
+pub fn local_date(t: DateTime<Utc>, zone: Zone) -> NaiveDate {
+    zone.date(t)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -576,7 +601,7 @@ fn rules() -> &'static [Rule] {
                 }
             }),
             r(format!(r"(?i)\b{FULL_MONTH_EN},? (?:of )?((?:19|20)\d{{2}})\b"), |c, _| month(year_cap(c, 2)?, month_number(&c[1])?)),
-            r(r"\b((?:19|20)\d{2})[-/.](\d{1,2})[-/.](\d{1,2})\b".into(), |c, _| {
+            r(r"(?-u:\b)((?:19|20)\d{2})[-/](\d{1,2})[-/](\d{1,2})(?-u:\b)".into(), |c, _| {
                 NaiveDate::from_ymd_opt(c[1].parse().ok()?, c[2].parse().ok()?, c[3].parse().ok()?).map(Span::day)
             }),
             r(r"(?i)\b(?:on|by|since|until|from|before|after) (\d{1,2})/(\d{1,2})(?:/(\d{4}|\d{2}))?\b".into(), |c, a| {
@@ -599,10 +624,13 @@ fn rules() -> &'static [Rule] {
                 pick(a, around_years(a, |y| holiday(&name, y)), rel)
             }),
             // --- Chinese.
-            r(r"大前天|前天|前日|昨天|昨晚|昨日|昨儿|今天|今日|今晚|今早|今儿|刚才|刚刚|明天|明早|明晚|明日|后天".into(), |c, a| {
-                let offset = match &c[0] {
+            r(format!(r"(?P<pre>{ZH_PRE})?(?P<t>大前天|前天|昨天|昨晚|昨日|昨儿|今天|今日|今晚|今早|今儿|刚才|刚刚|明天|明早|明晚|明日|后天)"), |c, a| {
+                if zh_part_of_word(c) {
+                    return None;
+                }
+                let offset = match &c["t"] {
                     "大前天" => -3,
-                    "前天" | "前日" => -2,
+                    "前天" => -2,
                     "昨天" | "昨晚" | "昨日" | "昨儿" => -1,
                     "明天" | "明早" | "明晚" | "明日" => 1,
                     "后天" => 2,
@@ -624,8 +652,11 @@ fn rules() -> &'static [Rule] {
             r(format!(r"(?:过去|最近|近)(?:的)?{ZNUM}(天|周|个?星期|个?礼拜|个月|年)"), |c, a| {
                 Some(past(a, count_zh(&c[1])?, unit_zh(&c[2])))
             }),
-            r(r"前几天|前两天|这几天|这两天|最近几天|过去几天".into(), |c, a| {
-                Some(match &c[0] {
+            r(format!(r"(?P<pre>{ZH_PRE})?(?P<t>前几天|前两天|这几天|这两天|最近几天|过去几天)"), |c, a| {
+                if zh_part_of_word(c) {
+                    return None;
+                }
+                Some(match &c["t"] {
                     "前几天" => Span::new(sub_days(a, 6), sub_days(a, 2), Grain::Day).approx(),
                     "前两天" => Span::new(sub_days(a, 3), sub_days(a, 1), Grain::Day).approx(),
                     _ => Span::new(sub_days(a, 4), a, Grain::Day).approx(),
@@ -646,21 +677,22 @@ fn rules() -> &'static [Rule] {
                     Some(d) => in_week(base, weekday_zh(d)?),
                 })
             }),
-            r(r"(上上|上|这|本|下)个?月(初|中|底|末)?".into(), |c, a| {
-                let step = match &c[1] {
+            r(r"(上上|上|这|本|下)?个?月(初|中|底|末)?".into(), |c, a| {
+                if c.get(1).is_none() && c.get(2).is_none() {
+                    return None; // a bare 月
+                }
+                let step = match c.get(1).map_or("", |m| m.as_str()) {
                     "上上" => -2,
                     "上" => -1,
                     "下" => 1,
                     _ => 0,
                 };
                 let first = shift_months(NaiveDate::from_ymd_opt(a.year(), a.month(), 1)?, step);
-                let whole = month(first.year(), first.month())?;
-                Some(match c.get(2).map(|m| m.as_str()) {
-                    None => whole,
-                    Some("初") => Span::new(whole.start, whole.start.with_day(10)?, Grain::Day).approx(),
-                    Some("中") => Span::new(whole.start.with_day(11)?, whole.start.with_day(20)?, Grain::Day).approx(),
-                    Some(_) => Span::new(whole.start.with_day(21)?, whole.end, Grain::Day).approx(),
-                })
+                month_part(month(first.year(), first.month())?, c.get(2).map(|m| m.as_str()))
+            }),
+            r(format!(r"{ZNUM}月(初|中|底|末)"), |c, a| {
+                let (m, _, false) = count_zh(&c[1])? else { return None };
+                month_part(pick(a, around_years(a, |y| month(y, m)), Rel::Closest)?, Some(&c[2]))
             }),
             r(format!(r"(前年|去年|今年|明年)(?:{ZNUM}月(?:{ZNUM}[日号])?)?"), |c, a| {
                 let y = a.year() + match &c[1] { "前年" => -2, "去年" => -1, "明年" => 1, _ => 0 };
@@ -689,6 +721,37 @@ fn rules() -> &'static [Rule] {
                 }
             }),
         ]
+    })
+}
+
+/// Characters that, placed before a day word, make it part of another word: 当前天气, 之后天亮,
+/// 如今天下, 说明天数, 之前两天.
+const ZH_PRE: &str = "[当目之提以向面空眼跟事如至迄说证表声阐发查透光聪简标注分最然随其落先背午今前]";
+
+fn zh_part_of_word(c: &Captures) -> bool {
+    let Some(pre) = c.name("pre").map(|m| m.as_str()) else { return false };
+    let word = &c["t"];
+    let rejects = if word.contains("前") {
+        "当目之提以向面空眼跟事"
+    } else if word == "后天" {
+        "之以最然随其落先背午今前"
+    } else if word.starts_with('今') {
+        "如至迄"
+    } else if word.starts_with('明') {
+        "说证表声阐发查透光聪简标注分"
+    } else {
+        ""
+    };
+    rejects.contains(pre)
+}
+
+/// 月初 / 月中 / 月底 within a month; None keeps the whole month.
+fn month_part(whole: Span, part: Option<&str>) -> Option<Span> {
+    Some(match part {
+        None => whole,
+        Some("初") => Span::new(whole.start, whole.start.with_day(10)?, Grain::Day).approx(),
+        Some("中") => Span::new(whole.start.with_day(11)?, whole.start.with_day(20)?, Grain::Day).approx(),
+        Some(_) => Span::new(whole.start.with_day(21)?, whole.end, Grain::Day).approx(),
     })
 }
 
@@ -735,5 +798,8 @@ mod tests {
         assert_eq!(parse_offset("+08:00"), FixedOffset::east_opt(8 * 3600));
         assert_eq!(parse_offset("-05:30"), FixedOffset::east_opt(-(5 * 3600 + 1800)));
         assert_eq!(parse_offset("8"), None);
+        assert_eq!(parse_offset("+08:99"), None);
+        assert_eq!(parse_offset("+2147483647:00"), None);
+        assert_eq!(parse_offset("+24:00"), None);
     }
 }

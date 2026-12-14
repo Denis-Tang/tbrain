@@ -1,5 +1,6 @@
 //! docs/TIMELINE.md "搜索怎样用": time words in the query, resolved dates in the results.
 use chrono::{DateTime, FixedOffset, Utc};
+use tbrain_core::temporal::Zone;
 use tbrain_core::search::{search_memory, SearchRequest, SearchResult};
 use tbrain_core::storage::{parse_flexible_timestamp, ProjectStore};
 
@@ -12,8 +13,8 @@ fn store_with(sessions: &[(&str, &str, &str)]) -> (tempfile::TempDir, ProjectSto
     (tmp, store)
 }
 
-fn clock(now: &str, offset_hours: i32) -> Option<(DateTime<Utc>, FixedOffset)> {
-    Some((parse_flexible_timestamp(now).unwrap(), FixedOffset::east_opt(offset_hours * 3600).unwrap()))
+fn clock(now: &str, offset_hours: i32) -> Option<(DateTime<Utc>, Zone)> {
+    Some((parse_flexible_timestamp(now).unwrap(), Zone::Fixed(FixedOffset::east_opt(offset_hours * 3600).unwrap())))
 }
 
 fn search(store: &ProjectStore, query: &str, now: &str, time: &str, limit: usize) -> SearchResult {
@@ -99,9 +100,98 @@ fn a_wide_window_does_not_bury_keyword_hits() {
 }
 
 #[test]
-fn only_time_words_falls_back_to_searching_them() {
+fn only_time_words_list_that_time_newest_first() {
+    let (_tmp, store) = store_with(&[
+        ("old", "2023-03-20T09:00:00Z", "Today I deployed the old build."),
+        ("a", "2023-03-28T08:00:00Z", "Refactored the parser."),
+        ("b", "2023-03-28T10:00:00Z", "Fixed the login bug."),
+        ("c", "2023-03-28T12:00:00Z", "Wrote the release notes."),
+    ]);
+    // Nothing searchable is left once "today" is removed: today's sessions by date, newest first,
+    // even though none of them says "today" and an old one does.
+    let r = search(&store, "what did I do today", "2023-03-28T20:00:00Z", "auto", 2);
+    assert_eq!(first_lines(&r), vec!["Wrote the release notes.".to_string(), "Fixed the login bug.".to_string()]);
+    assert_eq!(r.total_matching_sessions, 3);
+    assert!(r.has_more);
+    let page2 = search_memory(&store, &SearchRequest {
+        query: "what did I do today".into(),
+        limit: 2,
+        page: 2,
+        clock: clock("2023-03-28T20:00:00Z", 0),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(first_lines(&page2), vec!["Refactored the parser.".to_string()]);
+}
+
+#[test]
+fn the_time_window_owns_the_first_page() {
+    // A keyword hit outside the window must not take the only slot from an in-window session.
+    let (_tmp, store) = store_with(&[
+        ("old", "2023-01-05T09:00:00Z", "Reached a milestone on the old project."),
+        ("new", "2023-03-27T09:00:00Z", "Signed my first client."),
+    ]);
+    let r = search(&store, "milestone yesterday", "2023-03-28T20:00:00Z", "auto", 1);
+    assert_eq!(first_lines(&r), vec!["Signed my first client.".to_string()]);
+
+    // Nor may the latest-update slot evict an in-window keyword hit.
+    let (_tmp, store) = store_with(&[
+        ("w1", "2023-03-12T09:00:00Z", "alpha beta in the first review."),
+        ("w2", "2023-03-13T09:00:00Z", "alpha beta in the second review."),
+        ("now", "2023-03-28T09:00:00Z", "alpha beta again today."),
+    ]);
+    // "two weeks ago" on March 28 is March 11..17, searched as March 8..20.
+    let r = search(&store, "alpha beta two weeks ago", "2023-03-28T20:00:00Z", "auto", 2);
+    let lines = first_lines(&r);
+    assert!(lines.iter().all(|l| l.contains("review")), "{lines:?}");
+}
+
+#[test]
+fn strict_mode_is_not_satisfied_by_time_alone() {
+    let (_tmp, store) = store_with(&[
+        ("a", "2023-03-27T09:00:00Z", "alpha only here."),
+        ("b", "2023-03-27T10:00:00Z", "Something unrelated."),
+    ]);
+    let r = search_memory(&store, &SearchRequest {
+        query: "alpha beta yesterday".into(),
+        mode: "all".into(),
+        clock: clock("2023-03-28T20:00:00Z", 0),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(r.total_matching_sessions, 0);
+    assert_eq!(r.match_mode, "partial_fallback");
+    assert_eq!(r.partial_hits.len(), 1);
+    assert!(r.partial_hits[0].windows[0].excerpt.contains("alpha only"));
+}
+
+#[test]
+fn time_off_also_drops_resolved_dates() {
+    let (_tmp, store) = store_with(&[("late", "2023-03-01T20:00:00Z", "My laptop died yesterday.")]);
+    let r = search(&store, "laptop", "2023-03-03T01:00:00Z", "off", 8);
+    assert!(r.hits[0].windows[0].dates.is_empty());
+    assert_eq!(r.chronology[0].days_ago, None);
+}
+
+#[test]
+fn many_time_words_stay_inside_the_budget() {
     let (_tmp, store) = fixture();
-    // Nothing searchable is left once "today" is removed; the words are searched as typed.
-    let r = search(&store, "today", "2023-03-01T12:00:00Z", "auto", 8);
-    assert!(first_lines(&r).iter().any(|l| l.contains("first client")));
+    let query = format!("milestone {}", "today ".repeat(300));
+    let r = search(&store, &query, "2023-03-28T20:35:00Z", "auto", 8);
+    assert!(r.time_window.as_ref().unwrap().mentions.len() <= 6);
+    assert!(serde_json::to_vec(&r).unwrap().len() <= tbrain_core::search::SEARCH_JSON_BUDGET + 600);
+}
+
+#[test]
+fn a_neighbouring_turn_is_not_dated_by_this_message() {
+    // U1 on March 1 says "yesterday"; the keyword is in a reply written on March 2. The reply's
+    // window may show U1 as context, but U1's "yesterday" is not resolved against March 2.
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ProjectStore::new(tmp.path(), "t", "T");
+    store.append_message("pi", "s", "user", "We deployed yesterday.", parse_flexible_timestamp("2023-03-01T09:00:00Z").unwrap()).unwrap();
+    store.append_message("pi", "s", "assistant", "The rollback plan is ready.", parse_flexible_timestamp("2023-03-02T09:00:00Z").unwrap()).unwrap();
+    let r = search(&store, "rollback", "2023-03-03T09:00:00Z", "auto", 8);
+    for w in &r.hits[0].windows {
+        assert!(w.dates.iter().all(|d| d.date != "2023-03-01"), "{:?}", w.dates);
+    }
 }

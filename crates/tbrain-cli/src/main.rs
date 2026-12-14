@@ -244,6 +244,17 @@ enum Commands {
         #[command(subcommand)]
         action: GateAction,
     },
+    /// 把时间说法换算成日期区间（“上周三”“two weeks ago”），输出 JSON
+    Dates {
+        #[arg(long, required_unless_present = "stdin_jsonl")]
+        text: Option<String>,
+        /// 基准日期 YYYY-MM-DD，默认本地今天（TBRAIN_NOW / TBRAIN_TZ 可固定）
+        #[arg(long)]
+        anchor: Option<String>,
+        /// 每行一个 {"text": "...", "anchor": "YYYY-MM-DD"}，逐行输出结果
+        #[arg(long, conflicts_with = "text")]
+        stdin_jsonl: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -839,6 +850,29 @@ fn run() -> Result<()> {
                     let removed = remove_git_pre_commit(&repo_dir)?;
                     println!("{}", serde_json::json!({ "ok": true, "removed": removed }));
                 }
+            }
+        }
+        Commands::Dates { text, anchor, stdin_jsonl } => {
+            use tbrain_core::temporal;
+            let today = temporal::local_date(temporal::now(), temporal::zone());
+            let resolve = |text: &str, anchor: Option<&str>| -> Result<Value> {
+                let anchor = match anchor {
+                    Some(raw) => chrono::NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d")
+                        .map_err(|_| anyhow::anyhow!("anchor 须为 YYYY-MM-DD：{raw}"))?,
+                    None => today,
+                };
+                Ok(serde_json::json!({ "anchor": anchor, "mentions": temporal::mentions(text, anchor) }))
+            };
+            if stdin_jsonl {
+                let mut input = String::new();
+                io::stdin().read_to_string(&mut input)?;
+                for line in input.lines().filter(|l| !l.trim().is_empty()) {
+                    let row: Value = serde_json::from_str(line)?;
+                    let text = row["text"].as_str().unwrap_or_default();
+                    println!("{}", resolve(text, row["anchor"].as_str())?);
+                }
+            } else {
+                println!("{}", resolve(text.as_deref().unwrap_or_default(), anchor.as_deref())?);
             }
         }
     }

@@ -132,8 +132,10 @@ def run_one(item: dict, run_dir: Path, exe: Path, bin_sha: str, run_fp: str, arg
     qrec = {"question_id": item["question_id"], "conv_idx": 0, "sample_id": item["question_id"],
             "category": item["question_type"], "answer": str(item["answer"]),
             "question": f"(Today is {item['question_date']}.) {item['question']}"}
+    # "Now" for the reader's tbrain calls is the question date, so "two weeks ago" resolves as asked.
     res = locomo.answer_one_question(qrec, qdir / "qa", mem, PROJECT, run_fp, args.max_turns, args.mem_budget,
-                                     "none", locomo.MAX_TOKENS, exe)
+                                     "none", locomo.MAX_TOKENS, exe,
+                                     extra_env={"TBRAIN_NOW": iso(item["question_date"])})
     if res is None:
         return {"question_id": item["question_id"], "type": item["question_type"], "status": "stopped"}
     hyp = res.get("hypothesis", "")

@@ -366,6 +366,8 @@ class TbrainCLI:
         self.env["TBRAIN_HOME"] = str(tbrain_home)
         self.env["TBRAIN_ROLE"] = "commander"
         self.env["TBRAIN_DISABLE_PUSH_RECALL"] = "1"
+        # Dataset timestamps carry no zone and are stored as UTC; read local dates in UTC too.
+        self.env["TBRAIN_TZ"] = "UTC"
         for pk in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
             self.env.pop(pk, None)
         self.env["NO_PROXY"] = "*"
@@ -694,6 +696,7 @@ def answer_one_question(
     max_tokens: int,
     exe: Path,
     *,
+    extra_env: dict | None = None,
     temperature: float = 0.0,
     rep: int = 1,
 ) -> dict | None:
@@ -718,6 +721,7 @@ def answer_one_question(
         shutil.rmtree(q_mem)
     shutil.copytree(source_mem_root, q_mem)
     tb = TbrainCLI(qdir / "tbrain_home", q_mem, qdir / "work" / proj_name, proj_name, exe)
+    tb.env.update(extra_env or {})
 
     started = time.monotonic()
     res = {

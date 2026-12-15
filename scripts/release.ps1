@@ -4,7 +4,7 @@
 
 .DESCRIPTION
   1. 跑测试（可用 -SkipTests 跳过）
-  2. 构建 tbrain.exe 并放到 Tauri sidecar 位置
+  2. 构建 tbrain.exe、tbrain-embed.exe 并放到 Tauri sidecar 位置
   3. 用更新签名私钥构建并签名安装包
   4. 生成 latest-v2.json，产物统一放到 dist\release\v<版本>\
   5. 加 -Publish 时用 gh 创建 GitHub Release 并上传（默认只构建不发布）
@@ -51,12 +51,13 @@ if (-not $SkipTests) {
   if ($LASTEXITCODE -ne 0) { throw "测试未通过，已停止发布" }
 }
 
-Write-Host "==> 构建 tbrain.exe" -ForegroundColor Cyan
-cargo build -p tbrain-cli --release -j 4
-if ($LASTEXITCODE -ne 0) { throw "tbrain.exe 构建失败" }
+Write-Host "==> 构建 tbrain.exe 与 tbrain-embed.exe（向量兜底的推理小程序，见 docs/VECTOR.md）" -ForegroundColor Cyan
+cargo build -p tbrain-cli -p tbrain-embed --release -j 4
+if ($LASTEXITCODE -ne 0) { throw "tbrain.exe / tbrain-embed.exe 构建失败" }
 $binDir = "crates\tbrain-desktop\binaries"
 New-Item -ItemType Directory -Force $binDir | Out-Null
 Copy-Item "$target\release\tbrain.exe" "$binDir\tbrain-$triple.exe" -Force
+Copy-Item "$target\release\tbrain-embed.exe" "$binDir\tbrain-embed-$triple.exe" -Force
 
 Write-Host "==> 构建并签名安装包" -ForegroundColor Cyan
 $env:TAURI_SIGNING_PRIVATE_KEY = Get-Content -Raw $KeyPath

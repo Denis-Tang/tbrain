@@ -1,0 +1,15 @@
+[package]
+name = "tbrain-embed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Optional local embedding helper for Tbrain's vector fallback"
+
+[[bin]]
+name = "tbrain-embed"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+fastembed = { version = "=7.8.0", default-features = false, features = ["onnx", "ort-download-binaries-native-tls", "fancy-regex"] }
+serde_json.workspace = true

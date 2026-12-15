@@ -12,6 +12,7 @@ pub mod storage;
 pub mod temporal;
 pub mod search;
 pub mod usage;
+pub mod vector;
 pub mod verify;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

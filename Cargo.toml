@@ -4,6 +4,7 @@ members = [
     "crates/tbrain-core",
     "crates/tbrain-cli",
     "crates/tbrain-desktop",
+    "crates/tbrain-embed",
 ]
 
 [workspace.package]

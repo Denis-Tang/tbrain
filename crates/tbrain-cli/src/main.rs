@@ -171,6 +171,9 @@ enum Commands {
         /// auto：查询里的时间说法（“上周”“two weeks ago”）让那段时间的会话排在前面；off：只按关键词
         #[arg(long, default_value = "auto", value_parser = ["auto", "off"])]
         time: String,
+        /// auto：关键词搜不到或结果很少时，用本地向量模型按意思补充（需 `tbrain vector install`）；off：只按关键词
+        #[arg(long, default_value = "auto", value_parser = ["auto", "off"])]
+        vector: String,
         #[arg(long)]
         json: bool,
     },
@@ -247,6 +250,11 @@ enum Commands {
         #[command(subcommand)]
         action: GateAction,
     },
+    /// 可选的本地向量兜底：install 下载模型，status 查看状态，warm 预先计算已有记忆的向量
+    Vector {
+        #[command(subcommand)]
+        action: VectorAction,
+    },
     /// 把时间说法换算成日期区间（“上周三”“two weeks ago”），输出 JSON
     Dates {
         #[arg(long, required_unless_present = "stdin_jsonl")]
@@ -257,6 +265,19 @@ enum Commands {
         /// 每行一个 {"text": "...", "anchor": "YYYY-MM-DD"}，逐行输出结果
         #[arg(long, conflicts_with = "text")]
         stdin_jsonl: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum VectorAction {
+    /// 下载固定版本的多语言小模型（约 250 MB）并逐个校验 SHA-256
+    Install,
+    /// 组件、模型与各项目向量缓存的状态
+    Status,
+    /// 为项目（默认全部）预先计算向量
+    Warm {
+        #[arg(long)]
+        project: Option<String>,
     },
 }
 
@@ -601,6 +622,7 @@ fn run() -> Result<()> {
             snippet_chars,
             no_facts,
             time,
+            vector,
             json,
         } => with_usage("search", &project, |cfg, usage, output| {
             let result = search_memory(
@@ -620,6 +642,8 @@ fn run() -> Result<()> {
                     page,
                     time,
                     clock: None,
+                    vector,
+                    embedder: None,
                 },
             )?;
             usage.set_counts(
@@ -630,8 +654,13 @@ fn run() -> Result<()> {
                 writeln!(output, "{}", serde_json::to_string_pretty(&result)?)?;
             } else {
                 writeln!(output, "{}", result.coverage_summary)?;
+                if let Some(v) = &result.vector {
+                    let what = if v.used { format!("按意思补充 {} 场", v.added_sessions) } else { "未使用".into() };
+                    writeln!(output, "[向量兜底 {}] {what}{}", v.reason, v.note.as_deref().map(|n| format!("：{n}")).unwrap_or_default())?;
+                }
                 for hit in result.hits {
-                    writeln!(output, "\n{}  {}  {}", hit.date, hit.title, hit.path)?;
+                    let tag = if hit.by_meaning { "  [按意思]" } else { "" };
+                    writeln!(output, "\n{}  {}  {}{tag}", hit.date, hit.title, hit.path)?;
                     for window in hit.windows {
                         writeln!(
                             output,
@@ -855,6 +884,46 @@ fn run() -> Result<()> {
                     let (_proj, repo_dir) = resolve_project_and_repo(&cfg, &project, cwd_path)?;
                     let removed = remove_git_pre_commit(&repo_dir)?;
                     println!("{}", serde_json::json!({ "ok": true, "removed": removed }));
+                }
+            }
+        }
+        Commands::Vector { action } => {
+            use tbrain_core::vector;
+            match action {
+                VectorAction::Install => {
+                    let dir = vector::model_dir();
+                    vector::install_model(&dir, |line| eprintln!("{line}"))?;
+                    println!("{}", serde_json::json!({ "ok": true, "model": vector::MODEL_NAME, "dir": dir,
+                        "helper": vector::helper_exe() }));
+                }
+                VectorAction::Status => {
+                    let cfg = load_config()?;
+                    let dir = vector::model_dir();
+                    let caches: Vec<Value> = cfg.projects.iter().map(|p| {
+                        let path = vector::VectorCache::path_for(&p.id, vector::MODEL_NAME);
+                        serde_json::json!({ "project": p.id, "vectors": vector::VectorCache::load(path.clone()).len(), "path": path })
+                    }).collect();
+                    println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                        "helper": vector::helper_exe(),
+                        "model": vector::MODEL_NAME,
+                        "model_dir": dir,
+                        "missing_files": vector::missing_model_files(&dir),
+                        "ready": vector::system_embedder().is_ok(),
+                        "caches": caches,
+                    }))?);
+                }
+                VectorAction::Warm { project } => {
+                    let cfg = load_config()?;
+                    let embedder = vector::system_embedder().map_err(|why| anyhow::anyhow!(why))?;
+                    if let Some(id) = project.as_deref() {
+                        project_store(&cfg, id)?;
+                    }
+                    for p in cfg.projects.iter().filter(|p| project.as_deref().is_none_or(|id| id == p.id)) {
+                        let started = std::time::Instant::now();
+                        let (messages, added) = tbrain_core::search::warm_vectors(&project_store(&cfg, &p.id)?, &embedder)?;
+                        println!("{}", serde_json::json!({ "project": p.id, "messages": messages, "embedded": added,
+                            "seconds": started.elapsed().as_secs_f32() }));
+                    }
                 }
             }
         }

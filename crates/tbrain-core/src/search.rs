@@ -2,6 +2,7 @@ use crate::storage::{
     is_safe_relative_path, parse_session_markdown, IndexMeta, parse_source_ref_blocks, transcript_layout, LongTermRule, MessageBlock,
     ProjectStore, RetiredRule, SessionFact, SessionIndexEntry, TopicsRegistry,
 };
+use crate::temporal::{self, Mention, Span, Zone};
 use anyhow::{anyhow, bail, Result};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
@@ -60,6 +61,12 @@ pub struct SearchRequest {
     pub include_facts: bool,
     pub group_by: String,
     pub page: usize,
+    /// "auto": time words in the query ("two weeks ago", "上周") rank sessions from that time
+    /// first; "off": plain keyword search.
+    pub time: String,
+    /// Fixed "now" and zone for tests; otherwise `TBRAIN_NOW` / `TBRAIN_TZ` or the system clock.
+    #[serde(skip)]
+    pub clock: Option<(chrono::DateTime<chrono::Utc>, Zone)>,
 }
 
 impl Default for SearchRequest {
@@ -77,6 +84,8 @@ impl Default for SearchRequest {
             include_facts: true,
             group_by: "relevance".into(),
             page: 1,
+            time: "auto".into(),
+            clock: None,
         }
     }
 }
@@ -89,6 +98,32 @@ pub struct ChronologyEntry {
     pub block_id: String,
     pub date: String,
     pub time_source: String,
+    /// Whole days from this message to now, in local dates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub days_ago: Option<i64>,
+}
+
+/// A time expression in a window, resolved against the date that message was written.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DateNote {
+    pub text: String,
+    pub date: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approx: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub days_ago: Option<i64>,
+}
+
+/// How the query's time words were read. Sessions inside the window rank first; none are dropped.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimeWindow {
+    pub today: String,
+    pub mentions: Vec<DateNote>,
+    pub searched: Vec<String>,
+    /// Sessions in the window that also match the keywords; they rank first.
+    pub sessions_in_window: usize,
+    /// Sessions in the window that match no keyword, listed after them.
+    pub listed_by_time_only: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,6 +159,8 @@ pub struct SearchResult {
     pub coverage_summary: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unexpanded_sessions: Vec<UnexpandedSession>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_window: Option<TimeWindow>,
 }
 
 fn default_match_mode() -> String {
@@ -166,6 +203,8 @@ pub struct SearchWindow {
     pub anchor_line: usize,
     pub score: f64,
     pub excerpt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dates: Vec<DateNote>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1084,6 +1123,74 @@ struct Document {
     counts: HashMap<usize, (usize, f64)>,
     length: usize,
     phrase_bonus: f64,
+    in_window: bool,
+}
+
+/// Share of the best keyword score that a session inside the query's time window gains. Fixed
+/// before measuring; on LongMemEval it beat ranking the window first (bench/README.md).
+const TIME_PRIOR: f64 = 0.5;
+
+/// More time words than this in one query are ignored (and not reported).
+const MAX_TIME_WORDS: usize = 6;
+
+/// Local dates and the query's time windows.
+struct Clock {
+    tz: Zone,
+    today: NaiveDate,
+    windows: Vec<Span>,
+    /// `--time off` turns off resolved dates and day counts as well.
+    annotate: bool,
+}
+
+impl Clock {
+    fn date_of(&self, timestamp: &str) -> Option<NaiveDate> {
+        crate::storage::parse_flexible_timestamp(timestamp).map(|t| temporal::local_date(t, self.tz))
+    }
+
+    fn days_ago(&self, date: NaiveDate) -> i64 {
+        (self.today - date).num_days()
+    }
+
+    /// Said inside a window, or (user messages) tells of an event inside one. Events coarser than
+    /// a month ("this year") would match almost any window and are ignored.
+    fn block_in_window(&self, block: &MessageBlock) -> bool {
+        let Some(said) = self.date_of(&block.timestamp) else {
+            return false;
+        };
+        if self.windows.iter().any(|w| w.contains(said)) {
+            return true;
+        }
+        block.role == "user"
+            && temporal::mentions(&block.content, said).iter().any(|m| {
+                (m.span.end - m.span.start).num_days() <= 31 && self.windows.iter().any(|w| w.overlaps(&m.span))
+            })
+    }
+
+    fn note(&self, m: &Mention) -> DateNote {
+        DateNote {
+            text: m.text.clone(),
+            date: m.span.label(),
+            approx: m.span.approx,
+            days_ago: (m.span.start == m.span.end).then(|| self.days_ago(m.span.start)),
+        }
+    }
+}
+
+/// The query with its time words blanked out, or None when nothing searchable would remain.
+fn without_time_words(query: &str, found: &[Mention]) -> Option<String> {
+    let mut rest = String::with_capacity(query.len());
+    let mut at = 0;
+    for m in found {
+        rest.push_str(&query[at..m.range.0]);
+        rest.push(' ');
+        at = m.range.1;
+    }
+    rest.push_str(&query[at..]);
+    // Chinese question filler ("我今天做了什么") is not a keyword either.
+    const FILLER: &str = "我你他她它们的了吗呢么什啥做干嘛说讲过哪些有是在都那这个一下吧啊时候怎样要会想记得提到聊谈里";
+    let mut searchable = rest.chars().any(|c| is_cjk(c) && !FILLER.contains(c));
+    tokenize(&rest, false, |term, _| searchable |= !term.chars().any(is_cjk) && !stop_word(&term));
+    searchable.then_some(rest)
 }
 
 fn score(
@@ -1461,6 +1568,7 @@ struct ScoredDoc {
     has_direct_lexical_hit: bool,
     matched_term_ids: HashSet<usize>,
     has_rare_user_hit: bool,
+    in_window: bool,
     matched_facts: Vec<SessionFact>,
     linked_facts: Vec<(SessionFact, Vec<String>)>,
     ratified_predecessors: HashMap<usize, usize>,
@@ -1573,9 +1681,11 @@ fn label_hits_within_budget(result: &mut SearchResult, flags: &HitFlags<'_>, bud
 }
 
 fn rank_docs(scored: &mut [ScoredDoc], limit: usize) {
+    // Equal scores (sessions listed by time alone) go newest first.
     let by_score = |a: &ScoredDoc, b: &ScoredDoc| {
         b.hybrid_score
             .total_cmp(&a.hybrid_score)
+            .then(b.event_sort_ts.cmp(&a.event_sort_ts))
             .then(a.session_id.cmp(&b.session_id))
     };
     scored.sort_by(by_score);
@@ -1634,11 +1744,10 @@ fn rank_docs(scored: &mut [ScoredDoc], limit: usize) {
                     .then_with(|| a.hybrid_score.total_cmp(&b.hybrid_score))
             })
             .map(|(offset, _)| limit + offset);
-        if let Some(newer_idx) = best_newer {
-            let replace = scored[..limit]
-                .iter()
-                .rposition(|doc| !floor.contains(&doc.session_id))
-                .expect("the lexical floor leaves a slot for the latest update");
+        let replace = scored[..limit]
+            .iter()
+            .rposition(|doc| !floor.contains(&doc.session_id) && !doc.in_window);
+        if let (Some(newer_idx), Some(replace)) = (best_newer, replace) {
             scored.swap(replace, newer_idx);
             scored[replace..limit].rotate_left(1);
             scored[limit..].sort_by(by_score);
@@ -1653,6 +1762,7 @@ fn assemble_ranked_hits(
     block_idf: &[f64],
     total_json_budget: usize,
     flags: &HitFlags<'_>,
+    clock: &Clock,
 ) -> (Vec<SearchHit>, bool) {
     // Reserve fixed serialized JSON overhead for envelope, hit headers, facts, and compact
     // session-level chronology so total compact JSON reliably stays inside `total_json_budget`.
@@ -1860,8 +1970,26 @@ fn assemble_ranked_hits(
         }
         chosen_pos.sort_unstable();
         let mut windows = Vec::with_capacity(chosen_pos.len());
-        for (i, cand) in doc.candidates.into_iter().enumerate() {
+        for (i, mut cand) in doc.candidates.into_iter().enumerate() {
             if chosen_pos.binary_search(&i).is_ok() {
+                // The excerpt may carry neighbouring turns written on other days; resolve only
+                // this message's own words, against its own date.
+                let own = doc.blocks_brief.get(cand.block_idx).map(|(_, _, content)| content.as_str());
+                if let (true, Some(said), Some(own)) = (clock.annotate, clock.date_of(&cand.window.timestamp), own) {
+                    let mut seen = HashSet::new();
+                    let notes: Vec<_> = temporal::mentions(own, said)
+                        .iter()
+                        .filter(|m| cand.window.excerpt.contains(m.text.as_str()))
+                        .map(|m| clock.note(m))
+                        .filter(|note| seen.insert((note.text.clone(), note.date.clone())))
+                        .take(4)
+                        .collect();
+                    let cost = serde_json::to_vec(&notes).map_or(usize::MAX, |j| j.len() + 10);
+                    if !notes.is_empty() && used_json.saturating_add(cost) <= total_json_budget {
+                        used_json += cost;
+                        cand.window.dates = notes;
+                    }
+                }
                 windows.push(cand.window);
             }
         }
@@ -1896,7 +2024,7 @@ fn assemble_ranked_hits(
     (hits, truncated_windows)
 }
 
-fn build_chronology(hits: &[SearchHit]) -> Vec<ChronologyEntry> {
+fn build_chronology(hits: &[SearchHit], clock: &Clock) -> Vec<ChronologyEntry> {
     // Emit one compact chronology entry per hit (using the hit's latest matched window or
     // session timestamp), keeping chronology concise and never bloating tool output.
     let mut rows: Vec<(Option<chrono::DateTime<chrono::Utc>>, String, usize, ChronologyEntry)> =
@@ -1946,6 +2074,7 @@ fn build_chronology(hits: &[SearchHit]) -> Vec<ChronologyEntry> {
                 window: w_idx,
                 session_id: hit.session_id.clone(),
                 block_id,
+                days_ago: ts.filter(|_| clock.annotate).map(|t| clock.days_ago(temporal::local_date(t, clock.tz))),
                 date: date_str,
                 time_source: src.into(),
             },
@@ -1967,7 +2096,26 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
     if !matches!(request.group_by.as_str(), "relevance" | "session") {
         bail!("无效的检索 group_by: {}", request.group_by);
     }
-    let query = Query::new(&request.query, request.mode == "all")?;
+    if !matches!(request.time.as_str(), "auto" | "off") {
+        bail!("无效的检索 time: {}", request.time);
+    }
+    let (now, tz) = request.clock.unwrap_or_else(|| (temporal::now(), temporal::zone()));
+    let today = temporal::local_date(now, tz);
+    let time_words = if request.time == "auto" {
+        temporal::mentions(&request.query, today)
+    } else {
+        Vec::new()
+    };
+    let lexical_text = without_time_words(&request.query, &time_words);
+    // Nothing but time words ("what did I do last week"): list that time's sessions by date.
+    let time_only = !time_words.is_empty() && lexical_text.is_none();
+    let clock = Clock {
+        tz,
+        today,
+        windows: time_words.iter().take(MAX_TIME_WORDS).map(|m| m.span.widened()).collect(),
+        annotate: request.time == "auto",
+    };
+    let query = Query::new(lexical_text.as_deref().unwrap_or(&request.query), request.mode == "all")?;
     let aliases = if request.include_facts {
         topic_aliases(&store.load_topics_registry(), &query)
     } else {
@@ -2034,6 +2182,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
                 entry.entities.iter().flat_map(|entity| term_ids(entity, &query)).collect(),
             )
         };
+        let in_window = !clock.windows.is_empty() && blocks.iter().any(|(b, _, _, _)| clock.block_in_window(b));
         let mut doc = Document {
             entry,
             path,
@@ -2043,6 +2192,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
             counts: HashMap::new(),
             length: 0,
             phrase_bonus: 0.0,
+            in_window,
         };
         for (block, terms, _, _) in &doc.blocks {
             let weight = weight(&request.role, &block.role);
@@ -2092,6 +2242,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
 
     let mut exact_scored = Vec::new();
     let mut partial_scored = Vec::new();
+    let mut window_only_docs = Vec::new();
 
     for mut doc in documents {
         let doc_bm25 = score(doc.counts.iter().map(|(&id, &v)| (id, v)), doc.length, average, &doc_idf);
@@ -2133,6 +2284,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
                         anchor_line,
                         score: win_score,
                         excerpt,
+                        dates: Vec::new(),
                     },
                     term_ids,
                     block_idx: b_idx,
@@ -2228,8 +2380,39 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
             fact_blocks.entry(block_idx).or_default().extend(terms);
             matched_facts.push(fact);
         }
-        if matched_term_ids.is_empty() {
+        // A session inside the query's time window is listed even when no keyword matches
+        // ("the milestone I mentioned four weeks ago" vs "signed my first client"), opening on
+        // its first user message.
+        let window_only = matched_term_ids.is_empty() || time_only;
+        if window_only && !doc.in_window {
             continue;
+        }
+        // Strict `--mode all` keeps its meaning; time alone does not satisfy it.
+        if window_only && !time_only && query.require_all {
+            continue;
+        }
+        if window_only {
+            candidates.clear();
+            let first = doc.blocks.iter().position(|(b, ..)| b.role == "user").or((!doc.blocks.is_empty()).then_some(0));
+            if let Some(b_idx) = first {
+                let (block, _, start_line, end_line) = &doc.blocks[b_idx];
+                candidates.push(CandidateWindow {
+                    window: SearchWindow {
+                        block_id: block.block_id.clone(),
+                        role: block.role.clone(),
+                        speaker_tag: speaker_tag(&block.role).into(),
+                        timestamp: block.timestamp.clone(),
+                        start_line: *start_line,
+                        end_line: *end_line,
+                        anchor_line: start_line + 1,
+                        score: 0.0,
+                        excerpt: excerpt_at_char(&block.content, 0, snippet_limit),
+                        dates: Vec::new(),
+                    },
+                    term_ids: Vec::new(),
+                    block_idx: b_idx,
+                });
+            }
         }
         let is_exact = query.matches(matched_term_ids.len());
         // Metadata can add a bounded ranking boost and point to a transcript block.
@@ -2253,13 +2436,18 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
                     anchor_line: start_line + 1,
                     score: term_ids.len().min(3) as f64,
                     excerpt: excerpt_at_char(&block.content, 0, snippet_limit),
+                    dates: Vec::new(),
                 },
                 term_ids,
                 block_idx,
             });
         }
         let title_boost = 0.35 * doc.metadata.counts.len() as f64 / q_len as f64;
-        let hybrid_score = lexical_only_score + title_boost + entity_boost + fact_boost;
+        let hybrid_score = if window_only {
+            0.0 // ordered by date among themselves
+        } else {
+            lexical_only_score + title_boost + entity_boost + fact_boost
+        };
         let blocks_brief: Vec<(String, String, String)> = doc
             .blocks
             .into_iter()
@@ -2279,13 +2467,16 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
             has_direct_lexical_hit,
             matched_term_ids,
             has_rare_user_hit,
+            in_window: doc.in_window,
             matched_facts,
             linked_facts,
             ratified_predecessors,
             blocks_brief,
             candidates,
         };
-        if is_exact {
+        if window_only {
+            window_only_docs.push(sdoc);
+        } else if is_exact {
             exact_scored.push(sdoc);
         } else if query.require_all {
             partial_scored.push(sdoc);
@@ -2293,6 +2484,27 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
     }
 
     let limit = request.limit.clamp(1, 50);
+    // Keyword-less sessions only when they all fit on one page; a wide window ("last year")
+    // would otherwise bury the keyword hits. `list --since/--until` covers that case.
+    let listed_by_time_only = if time_only || window_only_docs.len() <= limit { window_only_docs.len() } else { 0 };
+    let in_window_lexical = exact_scored.iter().filter(|d| d.in_window).count();
+    // Time is a prior, not a filter (docs/TIMELINE.md): sessions in the window gain half of this
+    // search's best keyword score. A strong keyword hit outside the window can still lead, which
+    // multi-point questions ("compared to a few months ago") and requests ("tonight") need.
+    if !clock.windows.is_empty() && !time_only {
+        let top = exact_scored.iter().map(|d| d.hybrid_score).fold(0.0, f64::max);
+        let top_lexical = exact_scored.iter().map(|d| d.lexical_only_score).fold(0.0, f64::max);
+        for doc in exact_scored.iter_mut().filter(|d| d.in_window) {
+            doc.hybrid_score += TIME_PRIOR * top;
+            doc.lexical_only_score += TIME_PRIOR * top_lexical;
+        }
+        for doc in &mut window_only_docs {
+            doc.hybrid_score = TIME_PRIOR * top;
+        }
+    }
+    if listed_by_time_only > 0 {
+        exact_scored.extend(window_only_docs);
+    }
     let page = request.page.max(1);
     let offset = (page - 1).saturating_mul(limit);
     let max_windows = if request.group_by == "session" {
@@ -2306,13 +2518,21 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         SEARCH_JSON_BUDGET.max(snippet_limit + 2_000)
     };
     let total_matching_sessions = exact_scored.len();
+    let time_window = (!time_words.is_empty()).then(|| TimeWindow {
+        today: today.to_string(),
+        mentions: time_words.iter().take(MAX_TIME_WORDS).map(|m| clock.note(m)).collect(),
+        searched: clock.windows.iter().map(Span::label).collect(),
+        sessions_in_window: in_window_lexical,
+        listed_by_time_only,
+    });
     rank_docs(&mut exact_scored, limit);
 
     let mut display_terms = vec![String::new(); q_len];
-    tokenize(&request.query, false, |term, pos| {
+    let query_text = lexical_text.as_deref().unwrap_or(&request.query);
+    tokenize(query_text, false, |term, pos| {
         if let Some(&id) = query.terms.get(&term) {
             if display_terms[id].is_empty() {
-                let rest = &request.query[pos..];
+                let rest = &query_text[pos..];
                 display_terms[id] = if rest.starts_with(is_cjk) {
                     rest.chars().take(term.chars().count()).collect()
                 } else {
@@ -2367,7 +2587,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
             + serde_json::to_vec(&unexpanded_sessions)?.len()
     } else {
         0
-    };
+    } + time_window.as_ref().map_or(0, |tw| serde_json::to_vec(tw).map_or(0, |j| j.len() + 16));
     let (hits, mut truncated_windows) = assemble_ranked_hits(
         docs,
         max_windows,
@@ -2375,6 +2595,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         &block_idf,
         total_json_budget.saturating_sub(metadata_cost),
         &flags,
+        &clock,
     );
     let has_more = offset.saturating_add(hits.len()) < total_matching_sessions;
     let truncated_hits = hits.len() < total_matching_sessions;
@@ -2408,6 +2629,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
             &block_idf,
             total_json_budget.min(8_500).saturating_sub(metadata_cost),
             &flags,
+            &clock,
         );
         partial_hits = p_hits;
         truncated_windows |= p_tw;
@@ -2425,9 +2647,9 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
     }
 
     let chronology = if !hits.is_empty() {
-        build_chronology(&hits)
+        build_chronology(&hits, &clock)
     } else if !partial_hits.is_empty() {
-        build_chronology(&partial_hits)
+        build_chronology(&partial_hits, &clock)
     } else {
         Vec::new()
     };
@@ -2447,6 +2669,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         has_more,
         coverage_summary,
         unexpanded_sessions,
+        time_window,
     };
     if labelled {
         let budget = if partial_fallback { total_json_budget.min(8_500) } else { total_json_budget };

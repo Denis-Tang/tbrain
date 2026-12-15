@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
+regex = "1"
 fs2.workspace = true
 reqwest.workspace = true
 serde.workspace = true

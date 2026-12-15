@@ -168,6 +168,9 @@ enum Commands {
         snippet_chars: usize,
         #[arg(long)]
         no_facts: bool,
+        /// auto：查询里的时间说法（“上周”“two weeks ago”）让那段时间的会话排在前面；off：只按关键词
+        #[arg(long, default_value = "auto", value_parser = ["auto", "off"])]
+        time: String,
         #[arg(long)]
         json: bool,
     },
@@ -243,6 +246,17 @@ enum Commands {
     Gate {
         #[command(subcommand)]
         action: GateAction,
+    },
+    /// 把时间说法换算成日期区间（“上周三”“two weeks ago”），输出 JSON
+    Dates {
+        #[arg(long, required_unless_present = "stdin_jsonl")]
+        text: Option<String>,
+        /// 基准日期 YYYY-MM-DD，默认本地今天（TBRAIN_NOW / TBRAIN_TZ 可固定）；批量时用于没写 anchor 的行
+        #[arg(long)]
+        anchor: Option<String>,
+        /// 每行一个 {"text": "...", "anchor": "YYYY-MM-DD"}，逐行输出结果
+        #[arg(long, conflicts_with = "text")]
+        stdin_jsonl: bool,
     },
 }
 
@@ -586,6 +600,7 @@ fn run() -> Result<()> {
             max_windows,
             snippet_chars,
             no_facts,
+            time,
             json,
         } => with_usage("search", &project, |cfg, usage, output| {
             let result = search_memory(
@@ -603,6 +618,8 @@ fn run() -> Result<()> {
                     include_facts: !no_facts,
                     group_by,
                     page,
+                    time,
+                    clock: None,
                 },
             )?;
             usage.set_counts(
@@ -839,6 +856,29 @@ fn run() -> Result<()> {
                     let removed = remove_git_pre_commit(&repo_dir)?;
                     println!("{}", serde_json::json!({ "ok": true, "removed": removed }));
                 }
+            }
+        }
+        Commands::Dates { text, anchor, stdin_jsonl } => {
+            use tbrain_core::temporal;
+            let today = temporal::local_date(temporal::now(), temporal::zone());
+            let resolve = |text: &str, anchor: Option<&str>| -> Result<Value> {
+                let anchor = match anchor {
+                    Some(raw) => chrono::NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d")
+                        .map_err(|_| anyhow::anyhow!("anchor 须为 YYYY-MM-DD：{raw}"))?,
+                    None => today,
+                };
+                Ok(serde_json::json!({ "anchor": anchor, "mentions": temporal::mentions(text, anchor) }))
+            };
+            if stdin_jsonl {
+                let mut input = String::new();
+                io::stdin().read_to_string(&mut input)?;
+                for line in input.lines().filter(|l| !l.trim().is_empty()) {
+                    let row: Value = serde_json::from_str(line)?;
+                    let text = row["text"].as_str().unwrap_or_default();
+                    println!("{}", resolve(text, row["anchor"].as_str().or(anchor.as_deref()))?);
+                }
+            } else {
+                println!("{}", resolve(text.as_deref().unwrap_or_default(), anchor.as_deref())?);
             }
         }
     }

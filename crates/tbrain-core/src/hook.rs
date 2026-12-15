@@ -276,8 +276,9 @@ fn startup_note(
     // A new session may not have a U1 block yet.
     let target = format!("\"{session_id}\"");
     lines.push(format!(
-        "搜索示例：`{command} search --project \"{id}\" --query \"部署\" --json`\n\
-         多跳问题拆成多个关键词分别搜索。若 `unexpanded_sessions` 或 `coverage_summary` 显示还有未展开会话，加 `--page 2` 翻页，或对具体会话用 `read --around-block`。\n\
+        "搜索示例：`{command} search --project \"{id}\" --query \"<关键词>\" --json`，关键词用记忆原文的语言（原文是英文就用英文搜）。\n\
+         多跳问题拆成多个关键词分别搜索。若 `unexpanded_sessions` 或 `coverage_summary` 显示还有未展开会话，加 `--page 2` 翻页。命中的会话先整场读取，一次可读多场；只有会话很长时才用 `--around-block` 定位局部。\n\
+         问题带时间（“上周”“two weeks ago”）就把时间说法原样写进查询，那段时间的会话会排在前面；结果里的 `dates` 是消息中时间说法换算出的日期，`days_ago` 是距今天数，算日子以它们为准。\n\
          原话示例：`{command} read --project \"{id}\" --target {target} --view raw --json`\n\
          区分 [USER] 原话与 [ASSISTANT] 回复，助手估算不能作为用户事实。"
     ));

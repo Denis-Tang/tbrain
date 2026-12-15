@@ -4650,7 +4650,7 @@ dependencies = [
 
 [[package]]
 name = "tbrain-cli"
-version = "2.7.0"
+version = "2.7.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4662,7 +4662,7 @@ dependencies = [
 
 [[package]]
 name = "tbrain-core"
-version = "2.7.0"
+version = "2.7.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4682,7 +4682,7 @@ dependencies = [
 
 [[package]]
 name = "tbrain-desktop"
-version = "2.7.0"
+version = "2.7.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -4696,7 +4696,7 @@ dependencies = [
 
 [[package]]
 name = "tbrain-embed"
-version = "2.7.0"
+version = "2.7.1"
 dependencies = [
  "anyhow",
  "fastembed",

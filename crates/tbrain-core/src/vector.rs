@@ -22,7 +22,7 @@ pub const MODEL_FILES: &[(&str, &str, u64)] = &[
     ("tokenizer.json", "fa685fc160bbdbab64058d4fc91b60e62d207e8dc60b9af5c002c5ab946ded00", 17_083_009),
     ("config.json", "c8ec081fdad2df991bf5abbf18418fec7a5cdaa421f60ffb060a30040b8c376f", 673),
     ("special_tokens_map.json", "8c785abebea9ae3257b61681b4e6fd8365ceafde980c21970d001e834cf10835", 964),
-    ("tokenizer_config.json", "0666ebf692422757e1dddf3c9fb1ded73ba3dc726c5828671fc89e45bf3609f", 1_416),
+    ("tokenizer_config.json", "0666eebf692422757e1dddf3c9fb1ded73ba3dc726c5828671fc89e45bf3609f", 1_416),
 ];
 
 /// Anything that turns texts into unit vectors of one fixed dimension.
@@ -96,17 +96,25 @@ impl Embed for Helper {
             .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("启动 {}", self.exe.display()))?;
+        // stdin and stderr run on their own threads so no pipe can fill up and stall the others.
         let input = serde_json::to_vec(texts)?;
         let mut stdin = child.stdin.take().expect("piped stdin");
         let writer = std::thread::spawn(move || stdin.write_all(&input));
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        let errors = std::thread::spawn(move || {
+            let mut err = Vec::new();
+            let _ = stderr.read_to_end(&mut err);
+            String::from_utf8_lossy(&err).chars().take(2000).collect::<String>()
+        });
         let mut out = Vec::new();
         child.stdout.take().expect("piped stdout").read_to_end(&mut out)?;
-        let mut err = String::new();
-        child.stderr.take().expect("piped stderr").read_to_string(&mut err)?;
-        writer.join().map_err(|_| anyhow!("写入 tbrain-embed 失败"))??;
-        if !child.wait()?.success() {
+        let status = child.wait()?;
+        let err = errors.join().unwrap_or_default();
+        let wrote = writer.join().map_err(|_| anyhow!("写入 tbrain-embed 失败"))?;
+        if !status.success() {
             bail!("tbrain-embed 失败：{}", err.trim());
         }
+        wrote?;
         decode(&out, texts.len())
     }
 
@@ -120,8 +128,8 @@ fn decode(out: &[u8], expected: usize) -> Result<Vec<Vec<f32>>> {
         Ok(u32::from_le_bytes(out.get(i..i + 4).ok_or_else(|| anyhow!("tbrain-embed 输出被截断"))?.try_into()?))
     };
     let (n, dim) = (word(0)? as usize, word(4)? as usize);
-    if n != expected || out.len() != 8 + n * dim * 4 {
-        bail!("tbrain-embed 输出与输入数量不符（{n} / {expected}）");
+    if n != expected || (n > 0 && dim == 0) || out.len() != 8 + n * dim * 4 {
+        bail!("tbrain-embed 输出与输入不符（{n} 条、{dim} 维，应为 {expected} 条）");
     }
     Ok(out[8..]
         .chunks_exact(dim.max(1) * 4)
@@ -147,7 +155,8 @@ pub fn install_model(dir: &Path, mut progress: impl FnMut(&str)) -> Result<()> {
         progress(&format!("下载 {name}（{:.1} MB）", *size as f64 / 1e6));
         let url = format!("https://huggingface.co/{MODEL_REPO}/resolve/{MODEL_REVISION}/{name}");
         let mut resp = client.get(&url).send()?.error_for_status().with_context(|| url.clone())?;
-        let tmp = path.with_extension("part");
+        // Per-process name: two installers never write the same temporary file.
+        let tmp = path.with_extension(format!("part{}", std::process::id()));
         let mut file = std::fs::File::create(&tmp)?;
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; 1 << 16];
@@ -215,7 +224,12 @@ pub struct VectorCache {
 
 impl VectorCache {
     pub fn path_for(project_id: &str, model: &str) -> PathBuf {
-        let safe = |s: &str| s.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect::<String>();
+        // Injective: other bytes become _xx hex, so 酒店 and 支付 never share a file.
+        let safe = |s: &str| {
+            s.bytes()
+                .map(|b| if b.is_ascii_alphanumeric() || b"-.".contains(&b) { (b as char).to_string() } else { format!("_{b:02x}") })
+                .collect::<String>()
+        };
         app_home().join("cache").join("vectors").join(safe(project_id)).join(format!("{}.bin", safe(model)))
     }
 
@@ -234,8 +248,11 @@ impl VectorCache {
         cache.dim = dim;
         for chunk in bytes[8..].chunks_exact(record) {
             let k = u64::from_le_bytes(chunk[..8].try_into().expect("8 bytes"));
-            let v = chunk[8..].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().expect("4 bytes"))).collect();
-            cache.vectors.insert(k, v);
+            let v: Vec<f32> = chunk[8..].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().expect("4 bytes"))).collect();
+            // A damaged record is dropped and recomputed when next needed.
+            if v.iter().all(|x| x.is_finite()) {
+                cache.vectors.insert(k, v);
+            }
         }
         cache
     }
@@ -248,29 +265,63 @@ impl VectorCache {
         self.vectors.is_empty()
     }
 
-    /// Vectors for `texts`, embedding only what the cache lacks.
-    pub fn vectors(&mut self, embedder: &dyn Embed, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+    /// Vectors for `texts`, embedding at most `max_new` that the cache lacks (earlier texts first);
+    /// `None` for the rest. `query`, when given, is embedded in the same helper run and returned
+    /// but never cached: a cache of one-off queries would only grow and force rewrites.
+    pub fn vectors(
+        &mut self,
+        embedder: &dyn Embed,
+        texts: &[&str],
+        query: Option<&str>,
+        max_new: usize,
+    ) -> Result<Lookup> {
         let mut missing: Vec<String> = Vec::new();
         let mut seen = std::collections::HashSet::new();
+        let mut skipped = 0;
         for t in texts {
             let k = key(t);
             if !self.vectors.contains_key(&k) && seen.insert(k) {
-                missing.push((*t).to_string());
+                if missing.len() < max_new {
+                    missing.push((*t).to_string());
+                } else {
+                    skipped += 1;
+                }
             }
         }
-        for batch in missing.chunks(512) {
-            for (text, v) in batch.iter().zip(embedder.embed(batch)?) {
+        let mut query_vec = None;
+        let mut pending: Vec<String> = query.map(str::to_string).into_iter().collect();
+        let had_query = !pending.is_empty();
+        let mut rest = missing.into_iter();
+        loop {
+            pending.extend(rest.by_ref().take(4096 - pending.len()));
+            if pending.is_empty() {
+                break;
+            }
+            let got = embedder.embed(&pending)?;
+            if got.len() != pending.len() {
+                bail!("向量数量不符（{} / {}）", got.len(), pending.len());
+            }
+            for (i, (text, v)) in pending.iter().zip(got).enumerate() {
                 if self.dim == 0 {
                     self.dim = v.len();
                 }
-                if v.len() != self.dim {
-                    bail!("向量维度变化（{} → {}），请删除缓存 {}", self.dim, v.len(), self.path.display());
+                if v.len() != self.dim || !v.iter().all(|x| x.is_finite()) {
+                    bail!("向量维度或数值异常（{} 维，缓存为 {} 维），可删除缓存 {}", v.len(), self.dim, self.path.display());
                 }
-                self.vectors.insert(key(text), v);
-                self.dirty = true;
+                if had_query && query_vec.is_none() && i == 0 {
+                    query_vec = Some(v);
+                } else {
+                    self.vectors.insert(key(text), v);
+                    self.dirty = true;
+                }
             }
+            pending.clear();
         }
-        Ok(texts.iter().map(|t| self.vectors[&key(t)].clone()).collect())
+        Ok(Lookup {
+            vectors: texts.iter().map(|t| self.vectors.get(&key(t)).cloned()).collect(),
+            query: query_vec,
+            skipped,
+        })
     }
 
     /// Atomic replace; a concurrent writer can only make the other's additions recomputed later.
@@ -298,6 +349,13 @@ impl VectorCache {
         self.dirty = false;
         Ok(())
     }
+}
+
+pub struct Lookup {
+    pub vectors: Vec<Option<Vec<f32>>>,
+    pub query: Option<Vec<f32>>,
+    /// Uncached texts left out by `max_new`.
+    pub skipped: usize,
 }
 
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -343,6 +401,9 @@ mod tests {
         assert_eq!(decode(&out, 1).unwrap(), vec![vec![0.6, 0.8]]);
         assert!(decode(&out, 2).is_err());
         assert!(decode(&out[..10], 1).is_err());
+        let mut zero_dim = 1u32.to_le_bytes().to_vec();
+        zero_dim.extend_from_slice(&0u32.to_le_bytes());
+        assert!(decode(&zero_dim, 1).is_err());
     }
 
     #[test]
@@ -350,5 +411,18 @@ mod tests {
         assert_eq!(key("登录超时"), key("登录超时"));
         assert_ne!(key("a"), key("b"));
         assert_eq!(key(""), 0xcbf2_9ce4_8422_2325);
+    }
+
+    #[test]
+    fn pinned_hashes_are_full_sha256() {
+        for (name, sha, _) in MODEL_FILES {
+            assert!(sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()), "{name}: {sha}");
+        }
+    }
+
+    #[test]
+    fn cache_paths_keep_chinese_projects_apart() {
+        assert_ne!(VectorCache::path_for("酒店", "m"), VectorCache::path_for("支付", "m"));
+        assert_ne!(VectorCache::path_for("a_b", "m"), VectorCache::path_for("a b", "m"));
     }
 }

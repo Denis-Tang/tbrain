@@ -93,11 +93,11 @@ fn a_chinese_query_over_english_memory_is_found_by_meaning() {
     assert!(r.hits[0].by_meaning);
     assert!(v.added_sessions >= 1);
 
-    // The second search reuses the cache (messages and this query): nothing is embedded.
-    let before = calls.calls.load(Ordering::SeqCst);
+    // The second search reuses every message vector; only the query (never cached) is embedded.
+    let before = calls.texts.load(Ordering::SeqCst);
     let r2 = search(&store, "登录 超时", Some(e), "auto");
     assert_eq!(lines(&r2), lines(&r));
-    assert_eq!(calls.calls.load(Ordering::SeqCst), before);
+    assert_eq!(calls.texts.load(Ordering::SeqCst) - before, 1);
 }
 
 #[test]
@@ -163,4 +163,35 @@ fn a_failing_model_leaves_the_keyword_result_alone() {
     let v = with.vector.as_ref().unwrap();
     assert!(!v.used && v.note.as_deref().unwrap().contains("model crashed"));
     assert_eq!(lines(&with), lines(&without));
+}
+
+#[test]
+fn sessions_in_a_wide_time_window_are_ranked_by_meaning_and_open_on_the_match() {
+    use chrono::FixedOffset;
+    use tbrain_core::temporal::Zone;
+    isolated_home();
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ProjectStore::new(tmp.path(), "wide", "wide");
+    let day = |d: u32| parse_flexible_timestamp(&format!("2023-03-{d:02}T09:00:00Z")).unwrap();
+    // Six English sessions last week (more than a page of five), one of them about a login
+    // timeout that only its second message mentions, and one unrelated session today.
+    for (i, text) in ["Lunch plans.", "Garden notes.", "Book club.", "Gym schedule.", "Recipe ideas."].iter().enumerate() {
+        store.append_message("pi", &format!("w{i}"), "user", text, day(20 + i as u32)).unwrap();
+    }
+    store.append_message("pi", "login", "user", "Standup notes.", day(24)).unwrap();
+    store.append_message("pi", "login", "user", "The login page timed out again.", day(24)).unwrap();
+    store.append_message("pi", "today", "user", "Weather is nice.", day(28)).unwrap();
+    let (_, e) = embedder(false);
+    let r = search_memory(&store, &SearchRequest {
+        query: "上周 登录 超时".into(),
+        limit: 5,
+        embedder: Some(e),
+        clock: Some((day(28), Zone::Fixed(FixedOffset::east_opt(0).unwrap()))),
+        ..Default::default()
+    })
+    .unwrap();
+    let v = r.vector.as_ref().unwrap();
+    assert_eq!((v.reason.as_str(), v.used), ("cross_language", true));
+    assert!(r.hits[0].by_meaning, "{:?}", lines(&r));
+    assert!(r.hits[0].windows[0].excerpt.contains("login page timed out"), "{:?}", r.hits[0].windows[0].excerpt);
 }

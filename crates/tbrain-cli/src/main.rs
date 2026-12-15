@@ -654,8 +654,13 @@ fn run() -> Result<()> {
                 writeln!(output, "{}", serde_json::to_string_pretty(&result)?)?;
             } else {
                 writeln!(output, "{}", result.coverage_summary)?;
+                if let Some(v) = &result.vector {
+                    let what = if v.used { format!("按意思补充 {} 场", v.added_sessions) } else { "未使用".into() };
+                    writeln!(output, "[向量兜底 {}] {what}{}", v.reason, v.note.as_deref().map(|n| format!("：{n}")).unwrap_or_default())?;
+                }
                 for hit in result.hits {
-                    writeln!(output, "\n{}  {}  {}", hit.date, hit.title, hit.path)?;
+                    let tag = if hit.by_meaning { "  [按意思]" } else { "" };
+                    writeln!(output, "\n{}  {}  {}{tag}", hit.date, hit.title, hit.path)?;
                     for window in hit.windows {
                         writeln!(
                             output,
@@ -910,6 +915,9 @@ fn run() -> Result<()> {
                 VectorAction::Warm { project } => {
                     let cfg = load_config()?;
                     let embedder = vector::system_embedder().map_err(|why| anyhow::anyhow!(why))?;
+                    if let Some(id) = project.as_deref() {
+                        project_store(&cfg, id)?;
+                    }
                     for p in cfg.projects.iter().filter(|p| project.as_deref().is_none_or(|id| id == p.id)) {
                         let started = std::time::Instant::now();
                         let (messages, added) = tbrain_core::search::warm_vectors(&project_store(&cfg, &p.id)?, &embedder)?;

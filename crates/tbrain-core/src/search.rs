@@ -185,6 +185,9 @@ pub struct VectorNote {
     pub model: Option<String>,
     /// Sessions found by meaning alone (marked `by_meaning` on the hit).
     pub added_sessions: usize,
+    /// Messages left without a vector this time (first run on a large project); see `tbrain vector warm`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub uncomputed: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -1155,6 +1158,16 @@ struct Document {
     in_window: bool,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// New message vectors one search may compute (about six seconds); older sessions wait for
+/// `tbrain vector warm` or later searches.
+const MAX_NEW_VECTORS: usize = 1000;
+/// Sessions found by meaning alone that one search may add.
+const MAX_ADDED_BY_MEANING: usize = 8;
+
 /// Share of the best keyword score that a session inside the query's time window gains. Fixed
 /// before measuring; on LongMemEval it beat ranking the window first (bench/README.md).
 const TIME_PRIOR: f64 = 0.5;
@@ -1218,7 +1231,7 @@ pub fn warm_vectors(store: &ProjectStore, embedder: &EmbedderRef) -> Result<(usi
     let mut cache = VectorCache::load(VectorCache::path_for(&store.project_id, embedder.0.model()));
     let before = cache.len();
     let texts: Vec<&str> = contents.iter().map(String::as_str).collect();
-    cache.vectors(embedder.0.as_ref(), &texts)?;
+    cache.vectors(embedder.0.as_ref(), &texts, None, usize::MAX)?;
     let added = cache.len() - before;
     cache.save()?;
     Ok((contents.len(), added))
@@ -1226,27 +1239,40 @@ pub fn warm_vectors(store: &ProjectStore, embedder: &EmbedderRef) -> Result<(usi
 
 /// docs/VECTOR.md: rank every eligible session by its most similar message, fuse with the keyword
 /// order (reciprocal-rank fusion), and add the best sessions no keyword reached. Any failure
-/// leaves the keyword result untouched and is reported in the note.
+/// leaves the keyword result untouched, hands the in-window documents back for time listing and
+/// is reported in the note.
+#[allow(clippy::too_many_arguments)]
 fn vector_fallback(
     store: &ProjectStore,
     request: &SearchRequest,
     reason: &str,
     ranked: &mut Vec<ScoredDoc>,
+    window_docs: Vec<Document>,
     unmatched: Vec<Document>,
     limit: usize,
     snippet_limit: usize,
-) -> VectorNote {
-    let mut note = VectorNote { reason: reason.into(), used: false, model: None, added_sessions: 0, note: None };
+) -> (VectorNote, Vec<Document>) {
+    let mut note = VectorNote {
+        reason: reason.into(),
+        used: false,
+        model: None,
+        added_sessions: 0,
+        uncomputed: 0,
+        note: None,
+    };
     let embedder = match request.embedder.clone().map_or_else(vector::system_embedder, Ok) {
         Ok(e) => e,
         Err(why) => {
             note.note = Some(why);
-            return note;
+            return (note, window_docs);
         }
     };
     note.model = Some(embedder.0.model().to_string());
+    // Sessions no keyword reached, newest first, so a capped first run covers recent work.
+    let mut pool: Vec<Document> = window_docs.into_iter().chain(unmatched).collect();
+    pool.sort_by(|a, b| b.entry.event_time().cmp(&a.entry.event_time()));
     let mut texts: Vec<&str> = Vec::new();
-    let mut owner: Vec<usize> = Vec::new(); // session index per text
+    let mut owner: Vec<usize> = Vec::new();
     let mut sessions: Vec<&str> = Vec::new();
     for doc in ranked.iter() {
         for (_, _, content) in &doc.blocks_brief {
@@ -1255,33 +1281,38 @@ fn vector_fallback(
         }
         sessions.push(&doc.session_id);
     }
-    for doc in &unmatched {
+    for doc in &pool {
         for (block, ..) in &doc.blocks {
             texts.push(&block.content);
             owner.push(sessions.len());
         }
         sessions.push(&doc.entry.session_id);
     }
-    texts.push(&request.query);
     let mut cache = VectorCache::load(VectorCache::path_for(&store.project_id, embedder.0.model()));
-    let vectors = match cache.vectors(embedder.0.as_ref(), &texts) {
-        Ok(v) => v,
+    let lookup = match cache.vectors(embedder.0.as_ref(), &texts, Some(&request.query), MAX_NEW_VECTORS) {
+        Ok(lookup) => lookup,
         Err(err) => {
             note.note = Some(format!("向量计算失败，仅用关键词：{err:#}"));
-            return note;
+            return (note, pool.into_iter().filter(|d| d.in_window).collect());
         }
     };
     if let Err(err) = cache.save() {
         note.note = Some(format!("向量缓存未能保存：{err:#}"));
     }
-    let (query_vec, block_vecs) = vectors.split_last().expect("query vector");
-    let mut best = vec![(f32::MIN, usize::MAX); sessions.len()];
+    if lookup.skipped > 0 {
+        note.uncomputed = lookup.skipped;
+        note.note = Some(format!("本次只为最近的消息计算了向量，另有 {} 条未计算；可运行 `tbrain vector warm`", lookup.skipped));
+    }
+    let query_vec = lookup.query.expect("query embedded");
+    let mut best = vec![(f32::NEG_INFINITY, usize::MAX); sessions.len()];
     let mut block_of_session = vec![0usize; sessions.len()];
-    for (i, v) in block_vecs.iter().enumerate() {
+    for (i, v) in lookup.vectors.iter().enumerate() {
         let s = owner[i];
-        let sim = vector::dot(query_vec, v);
-        if sim > best[s].0 {
-            best[s] = (sim, block_of_session[s]);
+        if let Some(v) = v {
+            let sim = vector::dot(&query_vec, v);
+            if sim.is_finite() && sim > best[s].0 {
+                best[s] = (sim, block_of_session[s]);
+            }
         }
         block_of_session[s] += 1;
     }
@@ -1291,18 +1322,16 @@ fn vector_fallback(
     let keyword_order: Vec<String> = ranked.iter().map(|d| d.session_id.clone()).collect();
     let keyword_count = ranked.len();
 
-    // Sessions no keyword reached: the best `limit` by meaning become hits.
-    let mut adds: Vec<(usize, usize)> = by_meaning
+    let adds: Vec<(usize, usize)> = by_meaning
         .iter()
         .filter(|&&s| s >= keyword_count)
-        .take(limit)
+        .take(limit.min(MAX_ADDED_BY_MEANING))
         .map(|&s| (s - keyword_count, best[s].1))
         .collect();
-    adds.sort_by(|a, b| b.0.cmp(&a.0));
-    let mut unmatched: Vec<Option<Document>> = unmatched.into_iter().map(Some).collect();
-    for (u, block_idx) in adds {
-        if let Some(doc) = unmatched[u].take() {
-            ranked.push(meaning_only_doc(doc, block_idx, snippet_limit));
+    let mut pool: Vec<Option<Document>> = pool.into_iter().map(Some).collect();
+    for (p, block_idx) in adds {
+        if let Some(doc) = pool[p].take() {
+            ranked.push(doc_from_block(doc, block_idx, snippet_limit, 0.0, true));
             note.added_sessions += 1;
         }
     }
@@ -1310,12 +1339,14 @@ fn vector_fallback(
     let position: HashMap<&str, usize> = fused.iter().enumerate().map(|(i, s)| (s.as_str(), i)).collect();
     ranked.sort_by_key(|d| position.get(d.session_id.as_str()).copied().unwrap_or(usize::MAX));
     note.used = true;
-    note
+    (note, Vec::new())
 }
 
-fn meaning_only_doc(doc: Document, block_idx: usize, snippet_limit: usize) -> ScoredDoc {
+/// A hit for a session no keyword matched, opening on one of its messages.
+fn doc_from_block(doc: Document, block_idx: usize, snippet_limit: usize, score: f64, by_meaning: bool) -> ScoredDoc {
     let event_sort_ts = doc.entry.event_time();
     let view = view_used(&doc.path).to_string();
+    let in_window = doc.in_window;
     let (block, _, start_line, end_line) = &doc.blocks[block_idx];
     let window = SearchWindow {
         block_id: block.block_id.clone(),
@@ -1337,13 +1368,13 @@ fn meaning_only_doc(doc: Document, block_idx: usize, snippet_limit: usize) -> Sc
         event_sort_ts,
         view_used: view,
         path: doc.path,
-        hybrid_score: 0.0,
+        hybrid_score: score,
         lexical_only_score: 0.0,
         has_direct_lexical_hit: false,
         matched_term_ids: HashSet::new(),
         has_rare_user_hit: false,
-        in_window: false,
-        by_meaning: true,
+        in_window,
+        by_meaning,
         matched_facts: Vec::new(),
         linked_facts: Vec::new(),
         ratified_predecessors: HashMap::new(),
@@ -2432,7 +2463,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
 
     let mut exact_scored = Vec::new();
     let mut partial_scored = Vec::new();
-    let mut window_only_docs = Vec::new();
+    let mut window_docs: Vec<Document> = Vec::new();
     let mut unmatched_docs: Vec<Document> = Vec::new();
 
     for mut doc in documents {
@@ -2586,27 +2617,8 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
             continue;
         }
         if window_only {
-            candidates.clear();
-            let first = doc.blocks.iter().position(|(b, ..)| b.role == "user").or((!doc.blocks.is_empty()).then_some(0));
-            if let Some(b_idx) = first {
-                let (block, _, start_line, end_line) = &doc.blocks[b_idx];
-                candidates.push(CandidateWindow {
-                    window: SearchWindow {
-                        block_id: block.block_id.clone(),
-                        role: block.role.clone(),
-                        speaker_tag: speaker_tag(&block.role).into(),
-                        timestamp: block.timestamp.clone(),
-                        start_line: *start_line,
-                        end_line: *end_line,
-                        anchor_line: start_line + 1,
-                        score: 0.0,
-                        excerpt: excerpt_at_char(&block.content, 0, snippet_limit),
-                        dates: Vec::new(),
-                    },
-                    term_ids: Vec::new(),
-                    block_idx: b_idx,
-                });
-            }
+            window_docs.push(doc);
+            continue;
         }
         let is_exact = query.matches(matched_term_ids.len());
         // Metadata can add a bounded ranking boost and point to a transcript block.
@@ -2637,11 +2649,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
             });
         }
         let title_boost = 0.35 * doc.metadata.counts.len() as f64 / q_len as f64;
-        let hybrid_score = if window_only {
-            0.0 // ordered by date among themselves
-        } else {
-            lexical_only_score + title_boost + entity_boost + fact_boost
-        };
+        let hybrid_score = lexical_only_score + title_boost + entity_boost + fact_boost;
         let blocks_brief: Vec<(String, String, String)> = doc
             .blocks
             .into_iter()
@@ -2669,9 +2677,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
             blocks_brief,
             candidates,
         };
-        if window_only {
-            window_only_docs.push(sdoc);
-        } else if is_exact {
+        if is_exact {
             exact_scored.push(sdoc);
         } else if query.require_all {
             partial_scored.push(sdoc);
@@ -2679,27 +2685,47 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
     }
 
     let limit = request.limit.clamp(1, 50);
-    // Keyword-less sessions only when they all fit on one page; a wide window ("last year")
-    // would otherwise bury the keyword hits. `list --since/--until` covers that case.
-    let listed_by_time_only = if time_only || window_only_docs.len() <= limit { window_only_docs.len() } else { 0 };
     let in_window_lexical = exact_scored.iter().filter(|d| d.in_window).count();
     let keyword_sessions = exact_scored.len();
+    let top = exact_scored.iter().map(|d| d.hybrid_score).fold(0.0, f64::max);
     // Time is a prior, not a filter (docs/TIMELINE.md): sessions in the window gain half of this
     // search's best keyword score. A strong keyword hit outside the window can still lead, which
     // multi-point questions ("compared to a few months ago") and requests ("tonight") need.
     if !clock.windows.is_empty() && !time_only {
-        let top = exact_scored.iter().map(|d| d.hybrid_score).fold(0.0, f64::max);
         let top_lexical = exact_scored.iter().map(|d| d.lexical_only_score).fold(0.0, f64::max);
         for doc in exact_scored.iter_mut().filter(|d| d.in_window) {
             doc.hybrid_score += TIME_PRIOR * top;
             doc.lexical_only_score += TIME_PRIOR * top_lexical;
         }
-        for doc in &mut window_only_docs {
-            doc.hybrid_score = TIME_PRIOR * top;
-        }
     }
+    rank_docs(&mut exact_scored, limit);
+    let reason = if request.vector != "auto" || time_only || query.require_all {
+        None
+    } else if cross_language {
+        Some("cross_language")
+    } else if keyword_sessions < 3 {
+        Some("few_hits")
+    } else {
+        None
+    };
+    let mut vector = None;
+    if let Some(reason) = reason {
+        let (note, back) =
+            vector_fallback(store, request, reason, &mut exact_scored, window_docs, unmatched_docs, limit, snippet_limit);
+        vector = Some(note);
+        window_docs = back;
+    }
+    // Keyword-less sessions inside the window that vectors did not rank: listed when they all fit
+    // on one page; a wide window ("last year") would otherwise bury the keyword hits, and
+    // `list --since/--until` covers that case. A query of only time words lists them all.
+    let listed_by_time_only = if time_only || window_docs.len() <= limit { window_docs.len() } else { 0 };
     if listed_by_time_only > 0 {
-        exact_scored.extend(window_only_docs);
+        let score = if time_only { 0.0 } else { TIME_PRIOR * top };
+        exact_scored.extend(window_docs.into_iter().filter_map(|doc| {
+            let first = doc.blocks.iter().position(|(b, ..)| b.role == "user").or((!doc.blocks.is_empty()).then_some(0))?;
+            Some(doc_from_block(doc, first, snippet_limit, score, false))
+        }));
+        rank_docs(&mut exact_scored, limit);
     }
     let page = request.page.max(1);
     let offset = (page - 1).saturating_mul(limit);
@@ -2719,19 +2745,6 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         searched: clock.windows.iter().map(Span::label).collect(),
         sessions_in_window: in_window_lexical,
         listed_by_time_only,
-    });
-    rank_docs(&mut exact_scored, limit);
-    let reason = if request.vector != "auto" || time_only || query.require_all {
-        None
-    } else if cross_language {
-        Some("cross_language")
-    } else if keyword_sessions < 3 {
-        Some("few_hits")
-    } else {
-        None
-    };
-    let vector = reason.map(|reason| {
-        vector_fallback(store, request, reason, &mut exact_scored, unmatched_docs, limit, snippet_limit)
     });
     let total_matching_sessions = exact_scored.len();
 

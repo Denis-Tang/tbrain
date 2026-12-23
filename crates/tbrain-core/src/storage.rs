@@ -278,6 +278,28 @@ pub struct ParsedSession {
     original: Option<String>,
 }
 
+impl ParsedSession {
+    pub(crate) fn index_entry(&self, raw_rel_path: String) -> SessionIndexEntry {
+        let mut entry = SessionIndexEntry {
+            session_id: self.session_id.clone(),
+            date: parse_flexible_timestamp(&self.started_at)
+                .map(|at| at.date_naive().to_string())
+                .unwrap_or_default(),
+            title: self.title.clone(),
+            raw_rel_path,
+            pruned_rel_path: None,
+            host: self.host.clone(),
+            event_at: Some(self.started_at.clone()),
+            recorded_at: None,
+            dreamed_at: None,
+            key_facts: Vec::new(),
+            entities: Vec::new(),
+        };
+        entry.merge_entities(self.blocks.iter().flat_map(|b| message_entities(&b.content)));
+        entry
+    }
+}
+
 pub struct ProjectStore {
     pub project_id: String,
     pub project_name: String,
@@ -539,22 +561,9 @@ impl ProjectStore {
 
         // Register in INDEX.md session list immediately so it is discoverable.
         let mut meta = self.load_index_meta()?;
-        meta.sessions.insert(
-            0,
-            SessionIndexEntry {
-                session_id: session_id.clone(),
-                date: now.format("%Y-%m-%d").to_string(),
-                title: parsed.title.clone(),
-                raw_rel_path: rel_path.clone(),
-                pruned_rel_path: None,
-                host: host.to_string(),
-                event_at: Some(now.to_rfc3339()),
-                recorded_at: Some(Utc::now().to_rfc3339()),
-                dreamed_at: None,
-                key_facts: Vec::new(),
-                entities: Vec::new(),
-            },
-        );
+        let mut entry = parsed.index_entry(rel_path.clone());
+        entry.recorded_at = Some(Utc::now().to_rfc3339());
+        meta.sessions.insert(0, entry);
         self.write_index_and_meta(&meta)?;
 
         let rec = ActiveSessionRecord {
@@ -670,16 +679,7 @@ impl ProjectStore {
         {
             let mut index_changed =
                 entry.dreamed_at.take().is_some() | entry.pruned_rel_path.take().is_some();
-            let scan = if content.len() > 16_000 && content.chars().nth(16_000).is_some() {
-                let end = content
-                    .char_indices()
-                    .nth(8_000)
-                    .map_or(content.len(), |(i, _)| i);
-                &content[..end]
-            } else {
-                content
-            };
-            index_changed |= entry.merge_entities(extract_engineering_entities(scan));
+            index_changed |= entry.merge_entities(message_entities(content));
             if let Some(title) = new_title {
                 if is_default_session_title(&entry.title) {
                     entry.title = title;
@@ -1107,6 +1107,19 @@ pub fn source_ref_basis(source_ref: &str) -> &'static str {
 
 pub(crate) fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn message_entities(content: &str) -> Vec<String> {
+    let scan = if content.len() > 16_000 && content.chars().nth(16_000).is_some() {
+        let end = content
+            .char_indices()
+            .nth(8_000)
+            .map_or(content.len(), |(i, _)| i);
+        &content[..end]
+    } else {
+        content
+    };
+    extract_engineering_entities(scan)
 }
 
 pub fn extract_engineering_entities(text: &str) -> Vec<String> {

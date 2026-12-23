@@ -1,4 +1,4 @@
-//! Rebuild the rule index from the decision records in session Markdown.
+//! Recover missing sessions and replay rule decisions from Markdown.
 use crate::rules::{apply_decision, Decision, RuleAction};
 use crate::storage::{read_and_parse_session, IndexMeta, ProjectStore};
 use anyhow::{Context, Result};
@@ -23,20 +23,17 @@ pub struct Report {
     pub backups: Vec<String>,
 }
 
-/// Every `- [DECISION]` line under `sessions/` and in `decisions.md`, in replay order.
-fn scan_decisions(store: &ProjectStore) -> Result<Vec<Decision>> {
-    fn visit(dir: &Path, out: &mut Vec<Decision>) -> Result<()> {
+/// Collect decisions in replay order and recover missing sessions in the same pass.
+fn scan(store: &ProjectStore, meta: &mut IndexMeta, report: &mut Report) -> Result<Vec<Decision>> {
+    fn visit(dir: &Path, on_file: &mut impl FnMut(&Path) -> Result<()>) -> Result<()> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
             let kind = entry.file_type()?;
             if kind.is_dir() && !entry.file_name().to_string_lossy().starts_with(['_', '.']) {
-                visit(&path, out)?;
+                visit(&path, on_file)?;
             } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "md") {
-                let session = read_and_parse_session(&path)?;
-                for line in &session.change_lines {
-                    push(line, out).with_context(|| path.display().to_string())?;
-                }
+                on_file(&path)?;
             }
         }
         Ok(())
@@ -50,7 +47,23 @@ fn scan_decisions(store: &ProjectStore) -> Result<Vec<Decision>> {
     let mut decisions = Vec::new();
     let sessions = store.root.join("sessions");
     if sessions.try_exists()? {
-        visit(&sessions, &mut decisions)?;
+        let mut indexed: BTreeSet<_> = meta.sessions.iter().map(|s| s.session_id.clone()).collect();
+        visit(&sessions, &mut |path| {
+            let session = read_and_parse_session(path)?;
+            for line in &session.change_lines {
+                push(line, &mut decisions).with_context(|| path.display().to_string())?;
+            }
+            if session.session_id.is_empty() || !indexed.insert(session.session_id.clone()) {
+                return Ok(());
+            }
+            report.differences.push(format!("索引缺少会话 {}", session.session_id));
+            if report.mode == Mode::Write {
+                let relative = path.strip_prefix(&store.root)?.to_string_lossy().replace('\\', "/");
+                meta.sessions.push(session.index_entry(relative));
+            }
+            Ok(())
+        })?;
+        report.differences.sort();
     }
     let extra = store.root.join("decisions.md");
     if extra.try_exists()? {
@@ -113,7 +126,6 @@ fn backup(store: &ProjectStore, relative: &str, report: &mut Report) -> Result<(
 /// `Check` only compares; `Write` backs up and rewrites the index when it differs or is missing.
 pub fn reindex(store: &ProjectStore, mode: Mode) -> Result<Report> {
     let _guard = if mode == Mode::Write { Some(store.lock()?) } else { None };
-    let decisions = scan_decisions(store)?;
     let mut report = Report { mode, decisions: vec![], differences: vec![], backups: vec![] };
     // Normal readers tolerate an unreadable index; never silently treat it as empty here.
     let mut meta: IndexMeta = if store.index_meta_path().try_exists()? {
@@ -121,9 +133,11 @@ pub fn reindex(store: &ProjectStore, mode: Mode) -> Result<Report> {
     } else {
         IndexMeta::default()
     };
+    let decisions = scan(store, &mut meta, &mut report)?;
     project(&decisions, &mut meta, &mut report);
     let missing = !store.index_path().try_exists()? || !store.index_meta_path().try_exists()?;
-    if mode == Mode::Write && (!report.differences.is_empty() || missing && !decisions.is_empty()) {
+    let can_rebuild = !decisions.is_empty() || !meta.sessions.is_empty();
+    if mode == Mode::Write && (!report.differences.is_empty() || missing && can_rebuild) {
         for path in ["INDEX.md", "state/index_meta.json"] {
             if store.root.join(path).try_exists()? {
                 backup(store, path, &mut report)?;

@@ -84,14 +84,14 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// 从会话 Markdown 里的决定记录检查或重建规则索引
+    /// 从会话 Markdown 检查或恢复会话目录和规则索引
     Reindex {
         #[arg(long)]
         project: String,
         /// 只读比较（默认）
         #[arg(long, conflicts_with = "write")]
         check: bool,
-        /// 先备份，再按决定记录写回规则索引
+        /// 先备份，再补齐缺失的会话并按决定记录恢复规则
         #[arg(long)]
         write: bool,
         #[arg(long)]
@@ -393,7 +393,7 @@ fn run() -> Result<()> {
             } else {
                 let result = match mode {
                     Mode::Check => "只读检查",
-                    Mode::Write => "已按决定记录写回，以下为写前差异",
+                    Mode::Write => "写回模式，以下为写前差异",
                 };
                 println!("{result}。决定记录 {} 条，差异 {} 项", report.decisions.len(), report.differences.len());
                 for diff in &report.differences {

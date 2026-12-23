@@ -573,6 +573,7 @@ pub fn read_memory(store: &ProjectStore, request: &ReadRequest) -> Result<ReadRe
     let (path, entry) = resolve_target(store, &request.target.replace('\\', "/"), &request.view)?;
     let raw = read_file(store, &path)?;
     let mut block_line = None;
+    let mut header_lines = Vec::new();
     let (title, session_date, rendered) = if path == "INDEX.md" {
         (
             raw.lines()
@@ -608,6 +609,7 @@ pub fn read_memory(store: &ProjectStore, request: &ReadRequest) -> Result<ReadRe
                 rendered.push_str(&raw[cursor..span.header]);
                 line_number = span.line;
             }
+            header_lines.push(line_number);
             if request.around_block.as_deref() == Some(&block.block_id) {
                 block_line = Some(line_number);
             }
@@ -668,11 +670,14 @@ pub fn read_memory(store: &ProjectStore, request: &ReadRequest) -> Result<ReadRe
         if used_chars > max_chars {
             anchor_truncated = true;
         } else {
-            // First include the rest of the anchored block (up to next `### ` header or budget).
+            // Only parsed headers end the anchored block. The body may quote any heading.
+            let block_end = header_lines
+                .into_iter()
+                .find(|&line| line > a)
+                .map_or(lines.len(), |line| line - 1);
             let mut probe = a_idx + 1;
-            while probe < lines.len()
+            while probe < block_end
                 && (hi - lo + 1) < limit
-                && !lines[probe].starts_with("### ")
                 && used_chars + line_chars[probe] <= max_chars
             {
                 used_chars += line_chars[probe];

@@ -666,10 +666,7 @@ impl ProjectStore {
             }
             raw.push('\n');
         }
-        raw.push_str(&format!(
-            "### {} [{}]\n{}\n\n",
-            block.block_id, block.timestamp, block.content
-        ));
+        write_message_block(&mut raw, &block);
         atomic_write(&abs_path, raw.as_bytes())?;
         let mut meta = self.load_index_meta()?;
         if let Some(entry) = meta
@@ -853,6 +850,37 @@ pub fn render_index_markdown(project_name: &str, meta: &IndexMeta) -> String {
     out
 }
 
+fn write_message_block(out: &mut String, block: &MessageBlock) {
+    out.push_str(&format!("### {} [{}]\n", block.block_id, block.timestamp));
+    // A body line that reads as a message header gets one more backslash, so only real headers
+    // match. Older versions and hand-edited files need nothing else to find the boundaries.
+    for line in block.content.split_inclusive('\n') {
+        if is_header_text(line) {
+            out.push('\\');
+        }
+        out.push_str(line);
+    }
+    out.push_str("\n\n");
+}
+
+fn unescape_body(body: &str) -> String {
+    body.split_inclusive('\n')
+        .map(|line| match line.strip_prefix('\\') {
+            Some(rest) if is_header_text(rest) => rest,
+            _ => line,
+        })
+        .collect()
+}
+
+/// A message header, possibly already escaped any number of times.
+fn is_header_text(line: &str) -> bool {
+    line.trim_end_matches(['\r', '\n'])
+        .trim_start_matches('\\')
+        .strip_prefix("### ")
+        .and_then(parse_block_header)
+        .is_some()
+}
+
 pub fn render_session_markdown(session: &ParsedSession) -> String {
     if let Some(raw) = &session.original {
         if parse_session(raw) == *session {
@@ -884,11 +912,8 @@ pub fn render_session_markdown(session: &ParsedSession) -> String {
         out.push('\n');
     }
     out.push_str("## 会话原话\n\n");
-    for b in &session.blocks {
-        out.push_str(&format!(
-            "### {} [{}]\n{}\n\n",
-            b.block_id, b.timestamp, b.content
-        ));
+    for block in &session.blocks {
+        write_message_block(&mut out, block);
     }
     out
 }
@@ -968,7 +993,7 @@ fn parse_session(raw: &str) -> ParsedSession {
                     block_id: span.id,
                     timestamp: span.timestamp,
                     role: role.to_string(),
-                    content: content.to_string(),
+                    content: unescape_body(content),
                 }
             })
             .collect(),

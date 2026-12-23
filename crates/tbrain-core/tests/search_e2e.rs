@@ -190,6 +190,76 @@ fn markdown_boundaries_and_pruned_markers_round_trip_losslessly() {
 }
 
 #[test]
+fn appending_a_transcript_example_to_a_legacy_session_preserves_the_speaker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, store) = recall_fixture(tmp.path());
+    let at = parse_flexible_timestamp("2026-12-01").unwrap();
+    store.append_message("pi", "chat", "user", "Example?", at).unwrap();
+    let target = store.load_index_meta().unwrap().sessions.remove(0).raw_rel_path;
+    let path = store.root.join(&target);
+    let legacy = "# Chat\r\n\r\n## 会话原话\r\n\r\n### U1 [2026-12-01]\r\nExample?\r\n\r\n";
+    fs::write(&path, legacy).unwrap();
+
+    let example = "示例\r\n\r\n### U2 [2026-12-01]\r\nmarigold\n### A1-2 [2026-12-01 12:00]\n  结束  \n";
+    let append = || store.append_message("pi", "chat", "assistant", example, at).unwrap();
+    let reply = append().unwrap();
+    assert!(append().is_none());
+    let raw = fs::read_to_string(&path).unwrap();
+    assert!(raw.starts_with(legacy));
+    let parsed = parse_session_markdown(&raw).unwrap();
+    assert_eq!(parsed.blocks.len(), 2);
+    assert_eq!(parsed.blocks[0].content, "Example?");
+    assert_eq!(parsed.blocks[1], reply);
+
+    let search = |role: &str| {
+        search_memory(&store, &SearchRequest {
+            query: "marigold".into(), role: role.into(), ..Default::default()
+        }).unwrap()
+    };
+    assert!(search("user").hits.is_empty());
+    let result = search("all");
+    let hit = &result.hits[0].windows[0];
+    assert_eq!(hit.block_id, "A1");
+    assert_eq!(hit.speaker_tag, "[ASSISTANT]");
+    assert_eq!(raw.lines().nth(hit.anchor_line - 1), Some("marigold"));
+    let mut request = ReadRequest { target, around_block: Some("U2".into()), ..Default::default() };
+    assert!(read_memory(&store, &request).is_err());
+    request.around_block = Some("A1".into());
+    request.limit = 1 + example.lines().count();
+    // Shown as stored: the quoted header keeps its backslash, so it never reads as a message.
+    let shown = read_memory(&store, &request).unwrap().content;
+    assert!(shown.contains("\n\\### U2 [2026-12-01]\r\nmarigold\n\\### A1-2 [2026-12-01 12:00]\n  结束  \n"));
+}
+
+#[test]
+fn deleting_body_lines_by_hand_keeps_later_messages_apart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, store) = recall_fixture(tmp.path());
+    let at = parse_flexible_timestamp("2026-12-01").unwrap();
+    for (role, text) in [("user", "Q1"), ("assistant", "a\nb\n### U2 [2026-12-01]\nc"), ("user", "Q2")] {
+        store.append_message("pi", "chat", role, text, at).unwrap();
+    }
+    let path = store.root.join(&store.load_index_meta().unwrap().sessions[0].raw_rel_path);
+    let edited = fs::read_to_string(&path).unwrap().replace("a\nb\n", "");
+    fs::write(&path, &edited).unwrap();
+    let blocks = parse_session_markdown(&edited).unwrap().blocks;
+    let texts: Vec<_> = blocks.iter().map(|b| b.content.as_str()).collect();
+    assert_eq!(texts, ["Q1", "### U2 [2026-12-01]\nc", "Q2"]);
+}
+
+#[test]
+fn rerendered_messages_can_quote_a_complete_escaped_transcript() {
+    let mut session = parse_session_markdown("## 会话原话\n\n### U1 [2026-12-01]\nHello").unwrap();
+    session.title = "Example".into();
+    let nested = render_session_markdown(&session);
+    session.blocks[0].content = format!("  📝\n{nested}\n### A1 [2026-12-01]\nDone\r\n");
+    let rendered = render_session_markdown(&session);
+    let parsed = parse_session_markdown(&rendered).unwrap();
+    assert_eq!(parsed.blocks, session.blocks);
+    assert_eq!(render_session_markdown(&parsed), rendered);
+}
+
+#[test]
 fn event_timestamp_formats_hook_priority_and_automatic_title() {
     let cases = [
         ("2023-05-29T21:47:00+02:00", "19:47:00"),

@@ -1,14 +1,14 @@
 use crate::storage::{
-    is_safe_relative_path, parse_session_markdown, IndexMeta, parse_source_ref_blocks, transcript_layout, LongTermRule, MessageBlock,
-    ProjectStore, RetiredRule, SessionFact, SessionIndexEntry, TopicsRegistry,
+    is_safe_relative_path, parse_session_markdown, IndexMeta, parse_source_ref, transcript_layout, LongTermRule, MessageBlock,
+    ProjectStore, SessionIndexEntry,
 };
 use crate::origin::NOTICE;
 use crate::temporal::{self, Mention, Span, Zone};
 use crate::vector::{self, EmbedderRef, VectorCache};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 
 pub const SEARCH_JSON_BUDGET: usize = 14_400;
@@ -30,7 +30,6 @@ pub struct ListResult {
 pub struct SessionInfo {
     pub session_id: String,
     pub path: String,
-    pub pruned_path: Option<String>,
     pub date: String,
     pub event_at: Option<String>,
     pub title: String,
@@ -40,10 +39,6 @@ pub struct SessionInfo {
     pub assistant_blocks: usize,
     pub raw_bytes: usize,
     pub user_bytes: usize,
-    pub dreamed_at: Option<String>,
-    pub facts_count: usize,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub key_facts: Vec<SessionFact>,
     pub entities: Vec<String>,
     pub user_preview: Option<String>,
 }
@@ -54,13 +49,11 @@ pub struct SearchRequest {
     pub query: String,
     pub mode: String,
     pub role: String,
-    pub view: String,
     pub since: Option<String>,
     pub until: Option<String>,
     pub limit: usize,
     pub max_windows: usize,
     pub snippet_chars: usize,
-    pub include_facts: bool,
     pub group_by: String,
     pub page: usize,
     /// "auto": time words in the query ("two weeks ago", "上周") rank sessions from that time
@@ -83,13 +76,11 @@ impl Default for SearchRequest {
             query: String::new(),
             mode: "any".into(),
             role: "all".into(),
-            view: "auto".into(),
             since: None,
             until: None,
             limit: 12,
             max_windows: 3,
             snippet_chars: 1200,
-            include_facts: true,
             group_by: "relevance".into(),
             page: 1,
             time: "auto".into(),
@@ -148,7 +139,6 @@ pub struct UnexpandedSession {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchResult {
     pub hits: Vec<SearchHit>,
-    pub matched_facts: Vec<SessionFact>,
     pub matched_rules: Vec<LongTermRule>,
     pub total_sessions_scanned: usize,
     pub total_matching_sessions: usize,
@@ -213,10 +203,8 @@ pub struct SearchHit {
     pub date: String,
     pub event_at: Option<String>,
     pub path: String,
-    pub view_used: String,
     pub score: f64,
     pub windows: Vec<SearchWindow>,
-    pub matched_facts: Vec<SessionFact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flag_status: Option<FlagStatus>,
     /// No keyword matched; the vector fallback found this session by meaning.
@@ -245,7 +233,6 @@ pub struct SearchWindow {
 pub struct ReadRequest {
     pub target: String,
     pub role: String,
-    pub view: String,
     pub start: usize,
     pub limit: usize,
     pub around_line: Option<usize>,
@@ -260,7 +247,6 @@ impl Default for ReadRequest {
         Self {
             target: String::new(),
             role: "all".into(),
-            view: "auto".into(),
             start: 1,
             limit: 200,
             around_line: None,
@@ -275,7 +261,6 @@ impl Default for ReadRequest {
 pub struct ReadResult {
     pub target: String,
     pub resolved_path: String,
-    pub view_used: String,
     pub role_filter: String,
     pub session_date: Option<String>,
     pub title: String,
@@ -354,7 +339,6 @@ pub fn list_sessions(store: &ProjectStore, request: &ListRequest) -> Result<List
             Ok(SessionInfo {
                 session_id: s.session_id,
                 path: s.raw_rel_path,
-                pruned_path: s.pruned_rel_path,
                 date: s.date,
                 event_at: s.event_at,
                 title: s.title,
@@ -364,9 +348,6 @@ pub fn list_sessions(store: &ProjectStore, request: &ListRequest) -> Result<List
                 assistant_blocks: parsed.blocks.iter().filter(|b| b.role == "assistant").count(),
                 raw_bytes: raw.len(),
                 user_bytes: users.iter().map(|b| b.content.len()).sum(),
-                dreamed_at: s.dreamed_at,
-                facts_count: s.key_facts.len(),
-                key_facts: Vec::new(),
                 entities: s.entities,
                 user_preview,
             })
@@ -375,107 +356,15 @@ pub fn list_sessions(store: &ProjectStore, request: &ListRequest) -> Result<List
     Ok(ListResult { sessions })
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct FactsRequest {
-    pub since: Option<String>,
-    pub until: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FactTimelineEntry {
-    pub session_id: String,
-    pub session_date: String,
-    pub event_date: Option<String>,
-    pub title: String,
-    pub text: String,
-    pub source_ref: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FactsResult {
-    pub total_facts: usize,
-    pub total_sessions_with_facts: usize,
-    pub rules: Vec<LongTermRule>,
-    pub retired_rules: Vec<RetiredRule>,
-    pub facts: Vec<FactTimelineEntry>,
-}
-
-pub fn list_facts(store: &ProjectStore, request: &FactsRequest) -> Result<FactsResult> {
-    let range = date_range(request.since.as_deref(), request.until.as_deref())?;
-    let meta = store.load_index_meta()?;
-    let mut facts = Vec::new();
-    let mut sessions_with_facts = 0usize;
-    for entry in &meta.sessions {
-        if entry.key_facts.is_empty() {
-            continue;
-        }
-        let mut added = false;
-        for f in &entry.key_facts {
-            let eff_date = f
-                .event_date
-                .as_deref()
-                .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
-                .or_else(|| entry.event_time().map(|t| t.date_naive()));
-            let ok = range.0.is_none_or(|min| eff_date.is_some_and(|d| d >= min))
-                && range.1.is_none_or(|max| eff_date.is_some_and(|d| d <= max));
-            if !ok {
-                continue;
-            }
-            facts.push(FactTimelineEntry {
-                session_id: entry.session_id.clone(),
-                session_date: entry.date.clone(),
-                event_date: f.event_date.clone(),
-                title: entry.title.clone(),
-                text: f.text.clone(),
-                source_ref: f.source_ref.clone(),
-            });
-            added = true;
-        }
-        if added {
-            sessions_with_facts += 1;
-        }
-    }
-    facts.sort_by(|a, b| {
-        let ka = a.event_date.as_deref().unwrap_or(&a.session_date);
-        let kb = b.event_date.as_deref().unwrap_or(&b.session_date);
-        ka.cmp(kb)
-            .then_with(|| a.session_date.cmp(&b.session_date))
-            .then_with(|| a.source_ref.cmp(&b.source_ref))
-    });
-    Ok(FactsResult {
-        total_facts: facts.len(),
-        total_sessions_with_facts: sessions_with_facts,
-        rules: meta.rules,
-        retired_rules: meta.retired_rules,
-        facts,
-    })
-}
-
-fn validate_options(role: &str, view: &str) -> Result<()> {
+fn validate_role(role: &str) -> Result<()> {
     if !matches!(role, "all" | "user" | "assistant") {
         bail!("无效的 role: {role}");
-    }
-    if !matches!(view, "auto" | "raw" | "pruned") {
-        bail!("无效的 view: {view}");
     }
     Ok(())
 }
 
-fn session_path<'a>(s: &'a SessionIndexEntry, view: &str) -> Option<&'a str> {
-    match view {
-        "raw" => Some(&s.raw_rel_path),
-        "pruned" => s.pruned_rel_path.as_deref(),
-        _ => s.pruned_rel_path.as_deref().or(Some(&s.raw_rel_path)),
-    }
-}
-
-fn view_used(path: &str) -> &str {
-    if path.starts_with("pruned/") {
-        "pruned"
-    } else {
-        "raw"
-    }
+fn session_path(entry: &SessionIndexEntry) -> String {
+    entry.raw_rel_path.replace('\\', "/")
 }
 
 fn speaker_tag(role: &str) -> &'static str {
@@ -489,7 +378,6 @@ fn speaker_tag(role: &str) -> &'static str {
 fn resolve_target(
     store: &ProjectStore,
     target: &str,
-    view: &str,
 ) -> Result<(String, Option<SessionIndexEntry>)> {
     if !is_safe_relative_path(target) {
         bail!("无效的读取目标: {target}");
@@ -497,21 +385,13 @@ fn resolve_target(
     if target == "INDEX.md" {
         return Ok((target.to_string(), None));
     }
-    let explicit = target.ends_with(".md")
-        && (target.starts_with("sessions/") || target.starts_with("pruned/"));
+    let explicit = target.ends_with(".md") && target.starts_with("sessions/");
     if target.contains('/') && !explicit {
         bail!("无效的会话路径: {target}");
     }
     let sessions = store.load_index_meta()?.sessions;
     let mut entry = sessions.iter().find(|s| {
-        if explicit {
-            s.raw_rel_path.replace('\\', "/") == target
-                || s.pruned_rel_path
-                    .as_deref()
-                    .is_some_and(|path| path.replace('\\', "/") == target)
-        } else {
-            s.session_id == target
-        }
+        if explicit { session_path(s) == target } else { s.session_id == target }
     });
     // Readers often drop or mistype the `YYYY-MM/` directory (`sessions/<id>.md`, `<id>.md`).
     // When the literal target resolves to nothing, fall back to a unique file-stem match.
@@ -521,19 +401,12 @@ fn resolve_target(
     if stem_fallback {
         entry = unique_session_by_stem(&sessions, target)?;
     }
-    let view = if stem_fallback && view == "auto" {
-        view_used(target)
-    } else {
-        view
-    };
-    let path = if explicit && !stem_fallback && (view == "auto" || view == view_used(target)) {
+    let path = if explicit && !stem_fallback {
         target.to_string()
     } else if let Some(s) = entry {
-        session_path(s, view)
-            .ok_or_else(|| anyhow!("会话没有精简版: {target}"))?
-            .replace('\\', "/")
+        session_path(s)
     } else {
-        bail!("找不到会话或指定版本: {target}");
+        bail!("找不到会话: {target}");
     };
     Ok((path, entry.cloned()))
 }
@@ -553,7 +426,6 @@ fn unique_session_by_stem<'a>(
         .filter(|s| {
             s.session_id == stem
                 || file_stem(&s.raw_rel_path) == Some(stem)
-                || s.pruned_rel_path.as_deref().and_then(file_stem) == Some(stem)
         })
         .collect();
     if matches.len() > 1 {
@@ -570,8 +442,8 @@ fn unique_session_by_stem<'a>(
 }
 
 pub fn read_memory(store: &ProjectStore, request: &ReadRequest) -> Result<ReadResult> {
-    validate_options(&request.role, &request.view)?;
-    let (path, entry) = resolve_target(store, &request.target.replace('\\', "/"), &request.view)?;
+    validate_role(&request.role)?;
+    let (path, entry) = resolve_target(store, &request.target.replace('\\', "/"))?;
     let raw = read_file(store, &path)?;
     let mut block_line = None;
     let mut header_lines = Vec::new();
@@ -646,7 +518,7 @@ pub fn read_memory(store: &ProjectStore, request: &ReadRequest) -> Result<ReadRe
     };
     if request.around_block.is_some() && block_line.is_none() {
         bail!(
-            "指定版本与角色中找不到块: {}",
+            "指定角色中找不到块: {}",
             request.around_block.as_deref().unwrap_or("")
         );
     }
@@ -785,7 +657,6 @@ pub fn read_memory(store: &ProjectStore, request: &ReadRequest) -> Result<ReadRe
     };
     Ok(ReadResult {
         target: request.target.clone(),
-        view_used: view_used(&path).into(),
         resolved_path: path,
         role_filter: request.role.clone(),
         session_date,
@@ -1230,8 +1101,7 @@ pub fn warm_vectors(store: &ProjectStore, embedder: &EmbedderRef) -> Result<(usi
     let meta = store.load_index_meta()?;
     let mut contents = Vec::new();
     for entry in &meta.sessions {
-        let Some(path) = session_path(entry, "auto").map(|p| p.replace('\\', "/")) else { continue };
-        let raw = read_file(store, &path)?;
+        let raw = read_file(store, &session_path(entry))?;
         contents.extend(parse_session_markdown(&raw)?.blocks.into_iter().filter(|b| b.role != NOTICE).map(|b| b.content));
     }
     let mut cache = VectorCache::load(VectorCache::path_for(&store.project_id, embedder.0.model()));
@@ -1351,7 +1221,6 @@ fn vector_fallback(
 /// A hit for a session no keyword matched, opening on one of its messages.
 fn doc_from_block(doc: Document, block_idx: usize, snippet_limit: usize, score: f64, by_meaning: bool) -> ScoredDoc {
     let event_sort_ts = doc.entry.event_time();
-    let view = view_used(&doc.path).to_string();
     let in_window = doc.in_window;
     let (block, _, start_line, end_line) = &doc.blocks[block_idx];
     let window = SearchWindow {
@@ -1372,7 +1241,6 @@ fn doc_from_block(doc: Document, block_idx: usize, snippet_limit: usize, score: 
         date: doc.entry.date,
         event_at: doc.entry.event_at,
         event_sort_ts,
-        view_used: view,
         path: doc.path,
         hybrid_score: score,
         lexical_only_score: 0.0,
@@ -1381,9 +1249,6 @@ fn doc_from_block(doc: Document, block_idx: usize, snippet_limit: usize, score: 
         has_rare_user_hit: false,
         in_window,
         by_meaning,
-        matched_facts: Vec::new(),
-        linked_facts: Vec::new(),
-        ratified_predecessors: HashMap::new(),
         blocks_brief: doc.blocks.into_iter().map(|(b, _, _, _)| (b.block_id, b.role, b.content)).collect(),
         candidates: vec![CandidateWindow { window, term_ids: Vec::new(), block_idx }],
     }
@@ -1431,69 +1296,6 @@ fn term_ids(text: &str, query: &Query) -> HashSet<usize> {
             ids.insert(id);
         }
     });
-    ids
-}
-
-struct TopicAlias {
-    terms: HashSet<String>,
-    original_ids: HashSet<usize>,
-}
-
-fn topic_aliases(registry: &TopicsRegistry, query: &Query) -> Vec<TopicAlias> {
-    let mut siblings = BTreeMap::<String, HashSet<usize>>::new();
-    for label in registry
-        .canonical
-        .iter()
-        .flat_map(|(key, aliases)| std::iter::once(key).chain(aliases))
-    {
-        // Use the same stemming as the lexical query, including for plural aliases.
-        let Ok(label_query) = Query::new(label, true) else {
-            continue;
-        };
-        let original_ids: HashSet<_> = label_query
-            .terms
-            .keys()
-            .filter_map(|term| query.terms.get(term).copied())
-            .collect();
-        if original_ids.len() == label_query.terms.len() {
-            for sibling in registry.expand_term(label, 4) {
-                siblings.entry(sibling).or_default().extend(&original_ids);
-            }
-        }
-    }
-    siblings
-        .into_iter()
-        .filter_map(|(label, original_ids)| {
-            let terms = Query::new(&label, true).ok()?.terms.into_keys().collect();
-            Some(TopicAlias {
-                terms,
-                original_ids,
-            })
-        })
-        .collect()
-}
-
-fn fact_query_terms(fact: &SessionFact, query: &Query, aliases: &[TopicAlias]) -> HashSet<usize> {
-    let mut ids = HashSet::new();
-    for field in std::iter::once(&fact.text)
-        .chain(&fact.topics)
-        .chain(&fact.event_date)
-    {
-        let mut tokens = HashSet::new();
-        tokenize(field, true, |term, _| {
-            if let Some(&id) = query.terms.get(&term) {
-                ids.insert(id);
-            }
-            if !aliases.is_empty() {
-                tokens.insert(term);
-            }
-        });
-        for alias in aliases {
-            if alias.terms.is_subset(&tokens) {
-                ids.extend(&alias.original_ids);
-            }
-        }
-    }
     ids
 }
 
@@ -1669,30 +1471,6 @@ fn json_escaped_len(text: &str) -> usize {
     n
 }
 
-fn enrich_ratified_proposal(
-    block_id: &str,
-    proposal: &str,
-    main_excerpt: &str,
-    snippet_limit: usize,
-    max_extra_json: usize,
-) -> Option<(String, usize)> {
-    let prefix = format!("[prev ASSISTANT {block_id}] ");
-    let max_chars = snippet_limit
-        .saturating_sub(prefix.chars().count() + main_excerpt.chars().count() + 1)
-        .min(800);
-    let byte_budget = max_extra_json.saturating_sub(json_escaped_len(&prefix) + 2);
-    let mut used = 0;
-    let snippet: String = proposal.chars().take(max_chars).take_while(|ch| {
-        used += json_escaped_len(ch.encode_utf8(&mut [0; 4]));
-        used <= byte_budget
-    }).collect();
-    if snippet.is_empty() {
-        return None;
-    }
-    let extra = json_escaped_len(&prefix) + json_escaped_len(&snippet) + 2;
-    Some((format!("{prefix}{snippet}\n{main_excerpt}"), extra))
-}
-
 fn enrich_window_with_neighbors(
     blocks: &[(String, String, String)],
     block_idx: usize,
@@ -1775,7 +1553,6 @@ struct ScoredDoc {
     event_at: Option<String>,
     event_sort_ts: Option<chrono::DateTime<chrono::Utc>>,
     path: String,
-    view_used: String,
     hybrid_score: f64,
     lexical_only_score: f64,
     has_direct_lexical_hit: bool,
@@ -1783,9 +1560,6 @@ struct ScoredDoc {
     has_rare_user_hit: bool,
     in_window: bool,
     by_meaning: bool,
-    matched_facts: Vec<SessionFact>,
-    linked_facts: Vec<(SessionFact, Vec<String>)>,
-    ratified_predecessors: HashMap<usize, usize>,
     blocks_brief: Vec<(String, String, String)>,
     candidates: Vec<CandidateWindow>,
 }
@@ -1809,9 +1583,9 @@ fn rule_version_labels(meta: &IndexMeta) -> Vec<(String, String, FlagStatus, Str
         .collect();
     let mut labels = Vec::new();
     let mut push = |source: &str, status: FlagStatus, prefix: String| {
-        let Some((path, blocks)) = parse_source_ref_blocks(source) else { return };
-        if let (Some(session), Some(block)) = (session_of.get(&path), blocks.last()) {
-            labels.push((session.to_string(), block.clone(), status, prefix));
+        let Some((path, block)) = parse_source_ref(source) else { return };
+        if let Some(session) = session_of.get(&path) {
+            labels.push((session.to_string(), block, status, prefix));
         }
     };
     for old in &meta.retired_rules {
@@ -1978,7 +1752,7 @@ fn assemble_ranked_hits(
     flags: &HitFlags<'_>,
     clock: &Clock,
 ) -> (Vec<SearchHit>, bool) {
-    // Reserve fixed serialized JSON overhead for envelope, hit headers, facts, and compact
+    // Reserve fixed serialized JSON overhead for envelope, hit headers and compact
     // session-level chronology so total compact JSON reliably stays inside `total_json_budget`.
     let mut used_json = 320usize;
     for doc in &scored {
@@ -1992,10 +1766,6 @@ fn assemble_ranked_hits(
                     .count().clamp(1, max_windows);
                 used_json += windows * json_escaped_len(&label.prefix);
             }
-        }
-        for fact in doc.matched_facts.iter().chain(doc.linked_facts.iter().map(|(fact, _)| fact)) {
-            // Facts can appear on both the hit and the top-level response.
-            used_json += 2 * (serde_json::to_vec(fact).map_or(140, |json| json.len()) + 1);
         }
     }
 
@@ -2078,12 +1848,9 @@ fn assemble_ranked_hits(
         let b_idx = scored[d_idx].candidates[w_idx].block_idx;
         let main_exc = scored[d_idx].candidates[w_idx].window.excerpt.clone();
         let doc = &scored[d_idx];
-        let enriched = doc.ratified_predecessors.get(&b_idx)
-            .and_then(|&i| doc.blocks_brief.get(i))
-            .and_then(|(id, _, proposal)| enrich_ratified_proposal(id, proposal, &main_exc, snippet_limit, headroom))
-            .or_else(|| enrich_window_with_neighbors(
-                &doc.blocks_brief, b_idx, &main_exc, &selected_blocks, snippet_limit, headroom.min(520),
-            ));
+        let enriched = enrich_window_with_neighbors(
+            &doc.blocks_brief, b_idx, &main_exc, &selected_blocks, snippet_limit, headroom.min(520),
+        );
         if let Some((enriched, delta_json)) = enriched {
             scored[d_idx].candidates[w_idx].window.excerpt = enriched;
             used_json += delta_json;
@@ -2151,23 +1918,9 @@ fn assemble_ranked_hits(
             let b_idx = scored[d_idx].candidates[w_idx].block_idx;
             let main_exc = scored[d_idx].candidates[w_idx].window.excerpt.clone();
             let doc = &scored[d_idx];
-            let enriched = doc
-                .ratified_predecessors
-                .get(&b_idx)
-                .and_then(|&i| doc.blocks_brief.get(i))
-                .and_then(|(id, _, proposal)| {
-                    enrich_ratified_proposal(id, proposal, &main_exc, snippet_limit, headroom)
-                })
-                .or_else(|| {
-                    enrich_window_with_neighbors(
-                        &doc.blocks_brief,
-                        b_idx,
-                        &main_exc,
-                        &selected_blocks,
-                        snippet_limit,
-                        headroom.min(320),
-                    )
-                });
+            let enriched = enrich_window_with_neighbors(
+                &doc.blocks_brief, b_idx, &main_exc, &selected_blocks, snippet_limit, headroom.min(320),
+            );
             if let Some((enriched, delta_json)) = enriched {
                 scored[d_idx].candidates[w_idx].window.excerpt = enriched;
                 used_json += delta_json;
@@ -2213,22 +1966,14 @@ fn assemble_ranked_hits(
                 .then(a.start_line.cmp(&b.start_line))
         });
         total_selected += windows.len();
-        let mut matched_facts = doc.matched_facts;
-        for (fact, blocks) in doc.linked_facts {
-            if windows.iter().any(|window| blocks.contains(&window.block_id)) {
-                matched_facts.push(fact);
-            }
-        }
         hits.push(SearchHit {
             session_id: doc.session_id,
             title: doc.title,
             date: doc.date,
             event_at: doc.event_at,
-            view_used: doc.view_used,
             path: doc.path,
             score: doc.hybrid_score,
             windows,
-            matched_facts,
             flag_status: None,
             by_meaning: doc.by_meaning,
         });
@@ -2304,7 +2049,7 @@ fn build_chronology(hits: &[SearchHit], clock: &Clock) -> Vec<ChronologyEntry> {
 }
 
 pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<SearchResult> {
-    validate_options(&request.role, &request.view)?;
+    validate_role(&request.role)?;
     if !matches!(request.mode.as_str(), "all" | "any") {
         bail!("无效的检索 mode: {}", request.mode);
     }
@@ -2334,24 +2079,9 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         annotate: request.time == "auto",
     };
     let query = Query::new(lexical_text.as_deref().unwrap_or(&request.query), request.mode == "all")?;
-    let aliases = if request.include_facts {
-        topic_aliases(&store.load_topics_registry(), &query)
-    } else {
-        Vec::new()
-    };
     let range = date_range(request.since.as_deref(), request.until.as_deref())?;
     let meta = store.load_index_meta()?;
     let rule_labels = rule_version_labels(&meta);
-    let mut ratified_sources = HashMap::<String, HashSet<(String, String)>>::new();
-    if request.role == "all" {
-        let sources = meta.rules.iter().map(|rule| &rule.source_ref)
-            .chain(meta.retired_rules.iter().map(|rule| &rule.source_ref));
-        for (path, ids) in sources.filter_map(|source| parse_source_ref_blocks(source)) {
-            if let Ok([proposal, user]) = <[String; 2]>::try_from(ids) {
-                ratified_sources.entry(path).or_default().insert((proposal, user));
-            }
-        }
-    }
     let eligible: HashSet<_> = meta
         .sessions
         .iter()
@@ -2371,9 +2101,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         .into_iter()
         .filter(|s| eligible.contains(&s.session_id))
     {
-        let Some(path) = session_path(&entry, &request.view).map(|p| p.replace('\\', "/")) else {
-            continue;
-        };
+        let path = session_path(&entry);
         let raw = read_file(store, &path)?;
         let (_, spans) = transcript_layout(&raw);
         let blocks: Vec<_> = parse_session_markdown(&raw)?
@@ -2472,7 +2200,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
     let mut window_docs: Vec<Document> = Vec::new();
     let mut unmatched_docs: Vec<Document> = Vec::new();
 
-    for mut doc in documents {
+    for doc in documents {
         let doc_bm25 = score(doc.counts.iter().map(|(&id, &v)| (id, v)), doc.length, average, &doc_idf);
 
         let mut candidates = Vec::new();
@@ -2541,7 +2269,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         let lexical_only_score =
             best_w + 0.25 * second_w + 0.30 * doc_bm25 + doc.phrase_bonus + coverage_bonus;
         let has_direct_lexical_hit = !candidates.is_empty();
-        let mut matched_term_ids: HashSet<_> = doc
+        let matched_term_ids: HashSet<_> = doc
             .counts
             .keys()
             .chain(doc.metadata.counts.keys())
@@ -2549,65 +2277,6 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
             .copied()
             .collect();
         let event_sort_ts = doc.entry.event_time();
-        let raw_path = doc.entry.raw_rel_path.replace('\\', "/");
-        let mut matched_facts = Vec::new();
-        let mut linked_facts = Vec::new();
-        let lexical_blocks: HashSet<_> = candidates.iter().map(|c| c.block_idx).collect();
-        let positions: HashMap<_, _> = doc
-            .blocks
-            .iter()
-            .enumerate()
-            .map(|(i, (block, _, _, _))| (block.block_id.as_str(), i))
-            .collect();
-        let mut ratified_predecessors = HashMap::new();
-        if let Some(sources) = ratified_sources.get(&raw_path) {
-            for (proposal, user) in sources {
-                if let (Some(&a), Some(&u)) = (positions.get(proposal.as_str()), positions.get(user.as_str())) {
-                    if a < u {
-                        let nearest = ratified_predecessors.entry(u).or_insert(a);
-                        *nearest = (*nearest).max(a);
-                    }
-                }
-            }
-        }
-        let mut fact_blocks = BTreeMap::<usize, HashSet<usize>>::new();
-        for fact in std::mem::take(&mut doc.entry.key_facts) {
-            let Some((path, ids)) = parse_source_ref_blocks(&fact.source_ref) else {
-                continue;
-            };
-            if path != raw_path {
-                continue;
-            }
-            // The final block is the user's confirmation for a composite source.
-            let Some(&block_idx) = ids.last().and_then(|id| positions.get(id.as_str())) else {
-                continue;
-            };
-            if let [proposal, _] = ids.as_slice() {
-                if let Some(&a) = positions.get(proposal.as_str()).filter(|&&a| a < block_idx) {
-                    let nearest = ratified_predecessors.entry(block_idx).or_insert(a);
-                    *nearest = (*nearest).max(a);
-                }
-            }
-            if !request.include_facts {
-                continue;
-            }
-            let terms = fact_query_terms(&fact, &query, &aliases);
-            if terms.is_empty() {
-                if ids.len() == 2
-                    && ids.iter().any(|id| {
-                        positions
-                            .get(id.as_str())
-                            .is_some_and(|i| lexical_blocks.contains(i))
-                    })
-                {
-                    linked_facts.push((fact, ids));
-                }
-                continue;
-            }
-            matched_term_ids.extend(&terms);
-            fact_blocks.entry(block_idx).or_default().extend(terms);
-            matched_facts.push(fact);
-        }
         // A session inside the query's time window is listed even when no keyword matches
         // ("the milestone I mentioned four weeks ago" vs "signed my first client"), opening on
         // its first user message.
@@ -2627,35 +2296,8 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
             continue;
         }
         let is_exact = query.matches(matched_term_ids.len());
-        // Metadata can add a bounded ranking boost and point to a transcript block.
-        // The transcript is the sole source of window text.
-        let fact_boost = fact_blocks.values().map(HashSet::len).sum::<usize>().min(3) as f64;
-        for (block_idx, term_ids) in fact_blocks {
-            if lexical_blocks.contains(&block_idx) {
-                continue;
-            }
-            let (block, _, start_line, end_line) = &doc.blocks[block_idx];
-            let mut term_ids: Vec<_> = term_ids.into_iter().collect();
-            term_ids.sort_unstable();
-            candidates.push(CandidateWindow {
-                window: SearchWindow {
-                    block_id: block.block_id.clone(),
-                    role: block.role.clone(),
-                    speaker_tag: speaker_tag(&block.role).into(),
-                    timestamp: block.timestamp.clone(),
-                    start_line: *start_line,
-                    end_line: *end_line,
-                    anchor_line: start_line + 1,
-                    score: term_ids.len().min(3) as f64,
-                    excerpt: excerpt_at_char(&block.content, 0, snippet_limit),
-                    dates: Vec::new(),
-                },
-                term_ids,
-                block_idx,
-            });
-        }
         let title_boost = 0.35 * doc.metadata.counts.len() as f64 / q_len as f64;
-        let hybrid_score = lexical_only_score + title_boost + entity_boost + fact_boost;
+        let hybrid_score = lexical_only_score + title_boost + entity_boost;
         let blocks_brief: Vec<(String, String, String)> = doc
             .blocks
             .into_iter()
@@ -2668,7 +2310,6 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
             date: doc.entry.date,
             event_at: doc.entry.event_at,
             event_sort_ts,
-            view_used: view_used(&doc.path).into(),
             path: doc.path,
             hybrid_score,
             lexical_only_score,
@@ -2677,9 +2318,6 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
             has_rare_user_hit,
             in_window: doc.in_window,
             by_meaning: false,
-            matched_facts,
-            linked_facts,
-            ratified_predecessors,
             blocks_brief,
             candidates,
         };
@@ -2864,16 +2502,6 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         match_mode = "partial_fallback".into();
     }
 
-    let mut matched_facts = Vec::new();
-    for fact in hits.iter().flat_map(|hit| &hit.matched_facts) {
-        if !matched_facts.contains(fact) {
-            matched_facts.push(fact.clone());
-            if matched_facts.len() >= 40 {
-                break;
-            }
-        }
-    }
-
     let chronology = if !hits.is_empty() {
         build_chronology(&hits, &clock)
     } else if !partial_hits.is_empty() {
@@ -2889,7 +2517,6 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         hits,
         partial_hits,
         chronology,
-        matched_facts,
         matched_rules,
         total_sessions_scanned: scanned,
         total_matching_sessions,

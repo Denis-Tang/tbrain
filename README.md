@@ -44,7 +44,7 @@ Tbrain 是一款面向多会话编程开发者的本地记忆工具，挂载在 
 
 ### 1. 原话块只存不改，拒绝二手摘要失真
 
-已保存的会话对话块写入 `sessions/` 后永不修改，检索结果直接渲染磁盘原话与定位指针。任何整理操作只能输出到独立的 `pruned/` 副本，不会覆盖你的原始记录。
+已保存的会话对话块写入 `sessions/` 后永不修改，检索结果直接渲染磁盘原话与定位指针，没有摘要或整理副本。
 
 ### 2. 规则带出处校验，Hook 跳过子任务归档
 
@@ -53,10 +53,6 @@ Tbrain 是一款面向多会话编程开发者的本地记忆工具，挂载在 
 ### 3. 规则自动更新，旧规则不会冒充现行要求
 
 规则分三档：硬约束（每个会话开头连同原话一起显示）、长期原则（显示标题）、决定与经验（按需搜索）。Agent 用 `tbrain flag --op add|supersede|retire` 记录新增、修订或撤销，立即生效；每条修订保留完整历史，搜索到旧版本的原话时会标出“不是现行要求”。同一仓库的所有工作树共享项目规则，也可以把规则限定在某个工作树。详细规格见 [docs/MEMORY_RULES.md](docs/MEMORY_RULES.md)。
-
-### 4. 可选项目检查，防止门禁配置缩水
-
-在仓库中配置 `.tbrain/contract.toml` 后，运行 `tbrain verify` 可执行必跑检查命令、扫描禁止字面模式，并对照既有基线核查必跑项、扫描规则、功能条目数量及同 ID 规则的实际扫描命中数上限。门禁配置一旦数量缩水或命中超限，检查会拦截，直到你在桌面端或通过 `tbrain ratchet approve` 手动批准。（注：保持数量不变却弱化命令，或直接删除合同文件，不在该项数量防退化校验覆盖范围内。）
 
 ---
 
@@ -121,7 +117,7 @@ Tbrain 是一款面向多会话编程开发者的本地记忆工具，挂载在 
 
 ### 4. 日常使用与常用命令
 
-常规开发中不需要手动干预：Hook 会在新会话启动和上下文压缩后注入当前的项目硬约束，之后只在规则变化时提示变化；历史原话不主动推送，由 Agent 按需搜索。需要主动检索、纠偏或验货时，运行以下命令：
+常规开发中不需要手动干预：Hook 会在新会话启动和上下文压缩后注入当前的项目硬约束，之后只在规则变化时提示变化；历史原话不主动推送，由 Agent 按需搜索。需要主动检索或纠偏时，运行以下命令：
 
 ```powershell
 $tbrain = "$env:LOCALAPPDATA\Tbrain\tbrain.exe"
@@ -129,18 +125,15 @@ $tbrain = "$env:LOCALAPPDATA\Tbrain\tbrain.exe"
 # 跨会话搜索原话与长期规则
 & $tbrain search --project Tbrain --query "推送阈值"
 
-# 按 search 返回的相对路径（sessions/ 或 pruned/ 开头）或会话 ID 与块编号展开完整上下文
+# 按 search 返回的相对路径或会话 ID 与块编号展开完整上下文
 & $tbrain read   --project Tbrain --target "sessions/2026-12-08_example.md" --around-block U12
 
 # 用户提出、修改或取消长期要求时记录，立即生效（--host-key 见本会话 Tbrain 提示；规格见 docs/MEMORY_RULES.md）
 & $tbrain flag   --project Tbrain --host-key "codex:<会话 ID>" --op add --level constraint --scope project --title "禁止外部 API" --quote "禁止使用任何外部 API"
 & $tbrain flag   --project Tbrain --host-key "codex:<会话 ID>" --op supersede --target R1 --base-version 1 --title "仅放开地图 API" --quote "可以使用地图 API"
 
-# 查看当前生效的长期规则与硬门禁
+# 查看当前生效的长期规则及其原话
 & $tbrain rules  --project Tbrain
-
-# 运行项目验货检查（需配置 .tbrain/contract.toml）
-& $tbrain verify --project Tbrain
 ```
 
 ---
@@ -169,7 +162,7 @@ $tbrain = "$env:LOCALAPPDATA\Tbrain\tbrain.exe"
 ```text
 Tbrain/
 ├── crates/
-│   ├── tbrain-core/       # 存储、BM25 检索、规则写入与回放、Hook 注入、验货
+│   ├── tbrain-core/       # 存储、BM25 检索、规则写入与回放、Hook 注入
 │   ├── tbrain-cli/        # tbrain.exe：Agent Hook 入口与命令行工具
 │   └── tbrain-desktop/    # tbrain-desktop.exe：Tauri 2 桌面工作台
 ├── docs/

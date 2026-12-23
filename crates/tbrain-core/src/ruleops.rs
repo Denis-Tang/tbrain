@@ -4,7 +4,7 @@ use crate::config::TbrainConfig;
 use crate::flag::{quoted_user_block, resolve_session};
 use crate::rules::{apply_decision, Decision, RuleAction};
 use crate::storage::{
-    collapse_whitespace, parse_flexible_timestamp, parse_source_ref_blocks, read_and_parse_session, source_ref_basis,
+    collapse_whitespace, parse_flexible_timestamp, parse_source_ref, read_and_parse_session,
     IndexMeta, LongTermRule, ProjectStore, RetiredRule, RuleLevel,
 };
 use anyhow::{anyhow, bail, Result};
@@ -205,7 +205,6 @@ pub fn apply_rule_request(cfg: &TbrainConfig, req: &RuleRequest) -> Result<RuleO
                 rule: LongTermRule {
                     id: next_rule_id(&meta),
                     text: title,
-                    basis: source_ref_basis(&source_ref).into(),
                     source_ref,
                     updated_at: today,
                     quote,
@@ -220,7 +219,6 @@ pub fn apply_rule_request(cfg: &TbrainConfig, req: &RuleRequest) -> Result<RuleO
             let rule = LongTermRule {
                 id: old.id.clone(),
                 text: title.unwrap_or_default(),
-                basis: source_ref_basis(&source_ref).into(),
                 source_ref,
                 updated_at: today,
                 quote,
@@ -272,7 +270,7 @@ fn retired_from(rule: &LongTermRule, at: chrono::DateTime<Utc>, by: Option<Strin
 
 /// Worktree recorded in the header of the session that holds `source_ref`.
 fn evidence_worktree(store: &ProjectStore, source_ref: &str) -> Option<String> {
-    let (path, _) = parse_source_ref_blocks(source_ref)?;
+    let (path, _) = parse_source_ref(source_ref)?;
     let session = read_and_parse_session(&store.resolve_memory_file(&path).ok()?).ok()?;
     (!session.worktree.is_empty()).then_some(session.worktree)
 }
@@ -291,10 +289,7 @@ pub const EXCERPT_CHARS: usize = 300;
 /// The rule's whole evidence message, or a window of `limit` characters centred on its quote.
 /// Returns the text and whether it was cut.
 pub fn evidence_excerpt(store: &ProjectStore, rule: &LongTermRule, limit: usize) -> (String, bool) {
-    let Ok((_, blocks)) = store.validated_source_blocks(&rule.source_ref, true) else {
-        return ("（原话无法读取）".into(), false);
-    };
-    let Some(block) = blocks.last() else {
+    let Ok(block) = store.cited_user_block(&rule.source_ref) else {
         return ("（原话无法读取）".into(), false);
     };
     let text: Vec<char> = collapse_whitespace(&block.content).chars().collect();

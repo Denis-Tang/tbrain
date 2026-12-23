@@ -1,69 +1,19 @@
 use crate::config::{atomic_write, ProjectConfig, TbrainConfig};
-use crate::contract::{
-    inspect_git_state, load_contract, path_matches_any, FeatureSpec, GitSnapshot, RepoContract,
-};
+use crate::ruleops::{evidence_excerpt, EXCERPT_CHARS};
 use crate::storage::{
     IndexMeta, LongTermRule, ProjectStore, RetiredRule,
     SessionIndexEntry,
-};
-use crate::verify::{
-    load_latest_verify, load_ratchet, resolve_project_and_repo, RatchetState, VerificationArtifact,
 };
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryRules {
     pub project: ProjectConfig,
     pub rules: Vec<LongTermRule>,
     pub sessions: Vec<SessionIndexEntry>,
-}
-
-#[derive(Default)]
-pub struct Governance {
-    pub repo_dir: String,
-    pub git: GitSnapshot,
-    pub contract: Option<RepoContract>,
-    pub impacted_features: Vec<ImpactedFeatureView>,
-    pub ratchet: RatchetState,
-    pub latest_verify: Option<VerificationArtifact>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EffectiveRule {
-    pub id: String,
-    pub level: String, // "L1" | "L2" | "L3"
-    pub text: String,
-    pub enforcement: String, // "pending_override" | "hard_gate" | "prose_only"
-    pub source_ref: String,
-    #[serde(default)]
-    pub linked_check: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ImpactedFeatureView {
-    pub id: String,
-    pub name: String,
-    pub checks: Vec<String>,
-    pub matched_files: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EffectiveRulesReport {
-    pub project_id: String,
-    pub project_name: String,
-    pub repo_dir: String,
-    pub git: GitSnapshot,
-    pub contract_present: bool,
-    pub ratchet: RatchetState,
-    pub effective_rules: Vec<EffectiveRule>,
-    pub features: Vec<FeatureSpec>,
-    pub impacted_features: Vec<ImpactedFeatureView>,
-    pub latest_verify_passed: Option<bool>,
-    pub latest_verify_at: Option<String>,
 }
 
 fn memory_project<'a>(cfg: &'a TbrainConfig, project_id: &str) -> Result<&'a ProjectConfig> {
@@ -73,142 +23,12 @@ fn memory_project<'a>(cfg: &'a TbrainConfig, project_id: &str) -> Result<&'a Pro
         .ok_or_else(|| anyhow!("未找到项目: {project_id}"))
 }
 
-/// Resolve memory without opening the worktree or reading governance state.
 pub fn resolve_memory_rules(cfg: &TbrainConfig, project_id: &str) -> Result<MemoryRules> {
     let project = memory_project(cfg, project_id)?;
     let store = ProjectStore::new(&cfg.memory_root, &project.id, &project.name);
     store.ensure_initialized()?;
     let meta = store.load_index_meta()?;
     Ok(MemoryRules { project: project.clone(), rules: meta.rules, sessions: meta.sessions })
-}
-
-pub fn resolve_governance(
-    cfg: &TbrainConfig,
-    project_id: &str,
-    repo_override: Option<&Path>,
-) -> Result<Governance> {
-    let (proj, repo_dir) = resolve_project_and_repo(cfg, project_id, repo_override)?;
-    if !repo_dir.is_dir() {
-        return Err(anyhow!("仓库目录不存在: {}", repo_dir.display()));
-    }
-    // `verify` runs contracts in non-Git directories too, so a missing HEAD only empties the Git view.
-    let git = inspect_git_state(&repo_dir);
-    let contract = load_contract(&repo_dir)?.map(|(contract, _)| contract);
-    let mut impacted_features = Vec::new();
-    if let Some(contract) = &contract {
-        for f in &contract.features {
-            let matched: Vec<String> = git
-                .changed_files
-                .iter()
-                .filter(|cf| path_matches_any(cf, &f.paths))
-                .cloned()
-                .collect();
-            if !matched.is_empty() {
-                impacted_features.push(ImpactedFeatureView {
-                    id: f.id.clone(),
-                    name: f.name.clone(),
-                    checks: f.checks.clone(),
-                    matched_files: matched,
-                });
-            }
-        }
-    }
-    let store = ProjectStore::new(&cfg.memory_root, &proj.id, &proj.name);
-    Ok(Governance {
-        repo_dir: repo_dir.display().to_string(),
-        git,
-        contract,
-        impacted_features,
-        ratchet: load_ratchet(&store),
-        latest_verify: load_latest_verify(&store),
-    })
-}
-
-/// L1 stays in the separate, status-labelled pending history.
-pub fn effective_rules(rules: &[LongTermRule], contract: Option<&RepoContract>) -> Vec<EffectiveRule> {
-    let mut effective_rules = Vec::new();
-
-    // L3 rules from repo contract
-    let mut l3_rule_ids = std::collections::HashSet::new();
-
-    if let Some(contract) = contract {
-        for r in &contract.rules {
-            l3_rule_ids.insert(r.id.clone());
-            let linked = r
-                .check_id
-                .clone()
-                .or_else(|| r.fitness_id.clone());
-            effective_rules.push(EffectiveRule {
-                id: r.id.clone(),
-                level: if linked.is_some() { "L3" } else { "L2" }.into(),
-                text: r.text.clone(),
-                enforcement: if linked.is_some() {
-                    "hard_gate"
-                } else {
-                    "prose_only"
-                }
-                .into(),
-                source_ref: ".tbrain/contract.toml".into(),
-                linked_check: linked,
-            });
-        }
-        // Also surface checks/fitness that have no explicit contract.rules entry
-        for c in &contract.checks {
-            if let Some(rid) = &c.rule_id {
-                l3_rule_ids.insert(rid.clone());
-            }
-        }
-        for f in &contract.fitness {
-            if let Some(rid) = &f.rule_id {
-                l3_rule_ids.insert(rid.clone());
-            }
-        }
-    }
-
-    // L2 rules from local INDEX.md metadata (upgrade to L3 if linked to contract check/fitness)
-    for r in rules {
-        if effective_rules.iter().any(|er| er.id == r.id) {
-            continue;
-        }
-        let is_l3 = l3_rule_ids.contains(&r.id);
-        let scope = r.worktree.as_deref().map_or("全项目".to_string(), |w| format!("仅工作树 {w}"));
-        effective_rules.push(EffectiveRule {
-            id: r.id.clone(),
-            level: if is_l3 { "L3" } else { "L2" }.into(),
-            text: format!("v{} · {} · {scope} · {}", r.version, r.level.label(), r.text),
-            enforcement: if is_l3 { "hard_gate" } else { "prose_only" }.into(),
-            source_ref: r.source_ref.clone(),
-            linked_check: None,
-        });
-    }
-
-    effective_rules
-}
-
-/// Preserve the flat `tbrain rules` report even when governance is unavailable.
-pub fn resolve_effective_rules(
-    cfg: &TbrainConfig,
-    project_id: &str,
-    repo_override: Option<&Path>,
-) -> Result<EffectiveRulesReport> {
-    let memory = resolve_memory_rules(cfg, project_id)?;
-    let gov = resolve_governance(cfg, project_id, repo_override).unwrap_or_else(|err| {
-        eprintln!("警告：无法加载治理信息，仅返回记忆规则（{err}）");
-        Governance::default()
-    });
-    Ok(EffectiveRulesReport {
-        project_id: memory.project.id,
-        project_name: memory.project.name,
-        repo_dir: gov.repo_dir,
-        git: gov.git,
-        contract_present: gov.contract.is_some(),
-        ratchet: gov.ratchet,
-        effective_rules: effective_rules(&memory.rules, gov.contract.as_ref()),
-        features: gov.contract.map(|c| c.features).unwrap_or_default(),
-        impacted_features: gov.impacted_features,
-        latest_verify_passed: gov.latest_verify.as_ref().map(|v| v.passed),
-        latest_verify_at: gov.latest_verify.map(|v| v.timestamp),
-    })
 }
 
 /// One entry of the rule history. Replaying all decisions in `at` order with
@@ -284,37 +104,19 @@ pub(crate) fn apply_decision(meta: &mut IndexMeta, decision: &Decision) {
     }
 }
 
-pub fn render_rules_text(report: &EffectiveRulesReport) -> String {
-    let mut out = String::new();
-    out.push_str(&format!(
-        "=== TBRAIN RULES · {} ({} @ {}) ===\n",
-        report.project_name, report.git.branch, report.git.head_sha
-    ));
-    out.push_str("\n[已沉淀规则（L3=程序硬门禁 / L2=待加固文字）]\n");
-    if report.effective_rules.is_empty() {
-        out.push_str("  （暂无）\n");
-    } else {
-        for r in &report.effective_rules {
-            out.push_str(&format!(
-                "  - [{} | {}] {} {} (出处: {})\n",
-                r.level, r.enforcement, r.id, r.text, r.source_ref
-            ));
-        }
+/// Every current rule with the user's own words, for `tbrain rules`.
+pub fn render_rules_text(cfg: &TbrainConfig, memory: &MemoryRules) -> String {
+    let project = &memory.project;
+    let store = ProjectStore::new(&cfg.memory_root, &project.id, &project.name);
+    let mut out = format!("{} · 现行长期规则 {} 条\n", project.name, memory.rules.len());
+    for rule in memory.rules.iter().rev() {
+        let scope = rule.worktree.as_deref().map_or("全项目".to_string(), |w| format!("仅工作树 {w}"));
+        let (words, cut) = evidence_excerpt(&store, rule, EXCERPT_CHARS);
+        out.push_str(&format!(
+            "- {} v{} · {} · {scope} · {}\n  原话：「{words}」{}（出处 {}）\n",
+            rule.id, rule.version, rule.level.label(), rule.text, if cut { "（节选）" } else { "" }, rule.source_ref
+        ));
     }
-
-    if !report.impacted_features.is_empty() {
-        out.push_str("\n[当前 Git 改动命中的用户功能（Feature Map）]\n");
-        for f in &report.impacted_features {
-            out.push_str(&format!(
-                "  - {} ({}) -> 关联检查: [{}] | 改动文件: {}\n",
-                f.name,
-                f.id,
-                f.checks.join(", "),
-                f.matched_files.join(", ")
-            ));
-        }
-    }
-
     out
 }
 

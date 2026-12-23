@@ -7,22 +7,17 @@ use std::fmt::Write as _;
 use std::io::{self, Read};
 use std::path::PathBuf;
 use tbrain_core::config::{config_path, load_config, save_config, TbrainConfig};
-use tbrain_core::contract::write_default_contract;
 use tbrain_core::hook::handle_hook;
 use tbrain_core::hosts::{connect_host, disconnect_host, status_all, ALL_HOSTS};
 use tbrain_core::role::role_and_caller;
-use tbrain_core::rules::{render_rules_text, resolve_effective_rules};
+use tbrain_core::rules::{render_rules_text, resolve_memory_rules};
 use tbrain_core::ruleops::{apply_rule_request, RuleOp, RuleRequest, RuleScope};
 use tbrain_core::search::{
-    list_facts, list_sessions, read_memory_batch, search_memory, FactsRequest, ListRequest,
-    ReadBatchItem, ReadRequest, SearchRequest,
+    list_sessions, read_memory_batch, search_memory, ListRequest, ReadBatchItem, ReadRequest,
+    SearchRequest,
 };
 use tbrain_core::storage::{ProjectStore, RuleLevel};
 use tbrain_core::usage::{message_kind, summarize, Usage};
-use tbrain_core::verify::{
-    approve_ratchet, install_git_pre_commit, remove_git_pre_commit, resolve_project_and_repo,
-    run_verify,
-};
 
 #[derive(Parser)]
 #[command(
@@ -140,7 +135,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// 搜索会话原话、事实与长期规则（命中的原话会标出对应规则是否现行）
+    /// 搜索会话原话与长期规则（命中的原话会标出对应规则是否现行）
     Search {
         #[arg(long)]
         project: String,
@@ -150,8 +145,9 @@ enum Commands {
         mode: String,
         #[arg(long, default_value = "all", value_parser = ["all", "user", "assistant"])]
         role: String,
-        #[arg(long, default_value = "auto", value_parser = ["auto", "raw", "pruned"])]
-        view: String,
+        /// 旧参数，已无作用：只有一份原话。保留它是为了不让旧提示里的命令报错
+        #[arg(long, hide = true)]
+        view: Option<String>,
         #[arg(long)]
         since: Option<String>,
         #[arg(long)]
@@ -166,8 +162,6 @@ enum Commands {
         max_windows: usize,
         #[arg(long, default_value_t = 1200)]
         snippet_chars: usize,
-        #[arg(long)]
-        no_facts: bool,
         /// auto：查询里的时间说法（“上周”“two weeks ago”）让那段时间的会话排在前面；off：只按关键词
         #[arg(long, default_value = "auto", value_parser = ["auto", "off"])]
         time: String,
@@ -187,8 +181,9 @@ enum Commands {
         stdin_json: bool,
         #[arg(long, default_value = "all", value_parser = ["all", "user", "assistant"])]
         role: String,
-        #[arg(long, default_value = "auto", value_parser = ["auto", "raw", "pruned"])]
-        view: String,
+        /// 旧参数，已无作用：只有一份原话。保留它是为了不让旧提示里的命令报错
+        #[arg(long, hide = true)]
+        view: Option<String>,
         #[arg(long, default_value_t = 1)]
         start: usize,
         #[arg(long, default_value_t = 200)]
@@ -204,51 +199,12 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// 按时间线导出全部经 #U# 出处校验的用户原子事实与长期规则
-    Facts {
-        #[arg(long)]
-        project: String,
-        #[arg(long)]
-        since: Option<String>,
-        #[arg(long)]
-        until: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// 确定性查询当前已仲裁规则、硬门禁与 Git 改动命中的用户功能
+    /// 列出现行长期规则及其原话
     Rules {
         #[arg(long)]
         project: String,
         #[arg(long)]
-        cwd: Option<String>,
-        #[arg(long)]
         json: bool,
-    },
-    /// 运行确定性门禁、结构防长歪扫描与单向棘轮验货，生成验货证据单
-    Verify {
-        #[arg(long)]
-        project: String,
-        #[arg(long)]
-        cwd: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// 在项目仓库初始化 .tbrain/contract.toml 模板
-    InitContract {
-        #[arg(long)]
-        project: String,
-        #[arg(long)]
-        cwd: Option<String>,
-    },
-    /// 棘轮人工批准（仅在用户故意删减或放宽旧门禁时使用）
-    Ratchet {
-        #[command(subcommand)]
-        action: RatchetAction,
-    },
-    /// 可选：为指定项目仓库安装或清爽卸载 Git pre-commit 门禁钩子
-    Gate {
-        #[command(subcommand)]
-        action: GateAction,
     },
     /// 可选的本地向量兜底：install 下载模型，status 查看状态，warm 预先计算已有记忆的向量
     Vector {
@@ -278,32 +234,6 @@ enum VectorAction {
     Warm {
         #[arg(long)]
         project: Option<String>,
-    },
-}
-
-#[derive(Subcommand)]
-enum RatchetAction {
-    Approve {
-        #[arg(long)]
-        project: String,
-        #[arg(long)]
-        cwd: Option<String>,
-    },
-}
-
-#[derive(Subcommand)]
-enum GateAction {
-    Install {
-        #[arg(long)]
-        project: String,
-        #[arg(long)]
-        cwd: Option<String>,
-    },
-    Remove {
-        #[arg(long)]
-        project: String,
-        #[arg(long)]
-        cwd: Option<String>,
     },
 }
 
@@ -612,7 +542,7 @@ fn run() -> Result<()> {
             query,
             mode,
             role,
-            view,
+            view: _,
             since,
             until,
             limit,
@@ -620,7 +550,6 @@ fn run() -> Result<()> {
             page,
             max_windows,
             snippet_chars,
-            no_facts,
             time,
             vector,
             json,
@@ -631,13 +560,11 @@ fn run() -> Result<()> {
                     query,
                     mode,
                     role,
-                    view,
                     since,
                     until,
                     limit,
                     max_windows,
                     snippet_chars,
-                    include_facts: !no_facts,
                     group_by,
                     page,
                     time,
@@ -669,18 +596,6 @@ fn run() -> Result<()> {
                         )?;
                     }
                 }
-                for fact in result.matched_facts {
-                    let quote = fact
-                        .quote
-                        .as_deref()
-                        .map(|quote| format!(" | “{quote}”"))
-                        .unwrap_or_default();
-                    writeln!(
-                        output,
-                        "[{}] {} ({}{quote})",
-                        fact.basis, fact.text, fact.source_ref
-                    )?;
-                }
                 for rule in result.matched_rules {
                     writeln!(output, "[长期规则] {} ({})", rule.text, rule.source_ref)?;
                 }
@@ -703,7 +618,7 @@ fn run() -> Result<()> {
             target,
             stdin_json,
             role,
-            view,
+            view: _,
             start,
             limit,
             around_line,
@@ -722,7 +637,6 @@ fn run() -> Result<()> {
                     .map(|target| ReadRequest {
                         target,
                         role: role.clone(),
-                        view: view.clone(),
                         start,
                         limit,
                         around_line,
@@ -762,9 +676,8 @@ fn run() -> Result<()> {
                     };
                     writeln!(
                         output,
-                        "{} [{}] ({}–{}/{})",
+                        "{} ({}–{}/{})",
                         result.resolved_path,
-                        result.view_used,
                         result.start,
                         result.end,
                         result.total_lines
@@ -784,109 +697,19 @@ fn run() -> Result<()> {
             }
             Ok(())
         })?,
-        Commands::Facts {
-            project,
-            since,
-            until,
-            json,
-        } => with_usage("facts", &project, |cfg, usage, output| {
-            let result = list_facts(
-                &project_store(cfg, &project)?,
-                &FactsRequest { since, until },
-            )?;
-            usage.set_counts(result.facts.len(), result.total_facts);
+        Commands::Rules { project, json } => with_usage("rules", &project, |cfg, usage, output| {
+            let memory = resolve_memory_rules(cfg, &project)?;
+            usage.set_counts(memory.rules.len(), memory.rules.len());
             if json {
-                writeln!(output, "{}", serde_json::to_string_pretty(&result)?)?;
-            } else {
-                writeln!(
-                    output,
-                    "共 {} 条已校验事实（覆盖 {} 场会话），{} 条活跃长期规则",
-                    result.total_facts,
-                    result.total_sessions_with_facts,
-                    result.rules.len()
-                )?;
-                for f in result.facts {
-                    let d = f.event_date.as_deref().unwrap_or(&f.session_date);
-                    writeln!(
-                        output,
-                        "- [{} | rec:{}] {} ({})",
-                        d, f.session_date, f.text, f.source_ref
-                    )?;
-                }
-            }
-            Ok(())
-        })?,
-        Commands::Rules { project, cwd, json } => with_usage("rules", &project, |cfg, usage, output| {
-            let cwd_path = cwd.as_deref().map(std::path::Path::new);
-            let report = resolve_effective_rules(cfg, &project, cwd_path)?;
-            usage.set_counts(report.effective_rules.len(), report.effective_rules.len());
-            if json {
+                let report = serde_json::json!({
+                    "project_id": memory.project.id, "project_name": memory.project.name, "rules": memory.rules,
+                });
                 writeln!(output, "{}", serde_json::to_string_pretty(&report)?)?;
             } else {
-                output.push_str(&render_rules_text(&report));
+                output.push_str(&render_rules_text(cfg, &memory));
             }
             Ok(())
         })?,
-        Commands::Verify { project, cwd, json } => {
-            let mut passed = false;
-            with_usage("verify", &project, |cfg, usage, output| {
-                let cwd_path = cwd.as_deref().map(std::path::Path::new);
-                let artifact = run_verify(cfg, &project, cwd_path)?;
-                let total = artifact.checks.len() + artifact.fitness.len();
-                usage.set_counts(total, total);
-                passed = artifact.passed;
-                if !passed {
-                    usage.error_kind = Some("verification_failed");
-                }
-                if json {
-                    writeln!(output, "{}", serde_json::to_string_pretty(&artifact)?)?;
-                } else {
-                    writeln!(
-                        output,
-                        "{}",
-                        std::fs::read_to_string(&artifact.artifact_path)?
-                    )?;
-                }
-                Ok(())
-            })?;
-            if !passed {
-                std::process::exit(1);
-            }
-        }
-        Commands::InitContract { project, cwd } => {
-            let cfg = load_config()?;
-            let cwd_path = cwd.as_deref().map(std::path::Path::new);
-            let (proj, repo_dir) = resolve_project_and_repo(&cfg, &project, cwd_path)?;
-            let path = write_default_contract(&repo_dir, &proj.name)?;
-            println!("{}", serde_json::json!({ "ok": true, "path": path }));
-        }
-        Commands::Ratchet { action } => {
-            let cfg = load_config()?;
-            match action {
-                RatchetAction::Approve { project, cwd } => {
-                    let cwd_path = cwd.as_deref().map(std::path::Path::new);
-                    let next = approve_ratchet(&cfg, &project, cwd_path)?;
-                    println!("{}", serde_json::to_string_pretty(&next)?);
-                }
-            }
-        }
-        Commands::Gate { action } => {
-            let cfg = load_config()?;
-            match action {
-                GateAction::Install { project, cwd } => {
-                    let cwd_path = cwd.as_deref().map(std::path::Path::new);
-                    let (proj, repo_dir) = resolve_project_and_repo(&cfg, &project, cwd_path)?;
-                    let p = install_git_pre_commit(&repo_dir, &current_exe(), &proj.id)?;
-                    println!("{}", serde_json::json!({ "ok": true, "hook": p }));
-                }
-                GateAction::Remove { project, cwd } => {
-                    let cwd_path = cwd.as_deref().map(std::path::Path::new);
-                    let (_proj, repo_dir) = resolve_project_and_repo(&cfg, &project, cwd_path)?;
-                    let removed = remove_git_pre_commit(&repo_dir)?;
-                    println!("{}", serde_json::json!({ "ok": true, "removed": removed }));
-                }
-            }
-        }
         Commands::Vector { action } => {
             use tbrain_core::vector;
             match action {

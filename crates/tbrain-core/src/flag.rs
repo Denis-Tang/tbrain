@@ -25,7 +25,7 @@ pub(crate) fn quoted_user_block(
 ) -> Result<MessageBlock> {
     let relative = rec.session_rel_path.replace('\\', "/");
     if let Some(id) = block.map(str::trim) {
-        store.validate_source_ref(&format!("{relative}#{id}"), true).map_err(|err| anyhow!(err))?;
+        store.cited_user_block(&format!("{relative}#{id}"))?;
     }
     let session = read_and_parse_session(&store.resolve_memory_file(&relative)?)?;
     let said: Vec<_> = session.blocks.into_iter().filter(|b| b.role == "user").collect();

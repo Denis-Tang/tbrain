@@ -3,7 +3,7 @@ use crate::origin::is_host_notice;
 use crate::role::{detect_role, role_and_caller, AgentRole};
 use crate::ruleops::{evidence_excerpt, EXCERPT_CHARS};
 use crate::storage::{
-    parse_flexible_timestamp, parse_source_ref_blocks, ActiveSessionRecord,
+    parse_flexible_timestamp, parse_source_ref, ActiveSessionRecord,
     IndexMeta, LongTermRule, ProjectStore, RuleLevel, SeenRule,
 };
 use crate::usage::Usage;
@@ -279,17 +279,13 @@ fn startup_note(
          用户只是重复强调或纠正已有规则时不要新增。用户的指令与上面的硬约束冲突时，先向用户确认是否修改或撤销该约束。"
     ));
 
-    let total_facts: usize = meta.sessions.iter().map(|s| s.key_facts.len()).sum();
-    if total_facts > 0 {
-        lines.push(format!("可搜 {total_facts} 条历史事实摘要，细节以原话为准。"));
-    }
     // A new session may not have a U1 block yet.
     let target = format!("\"{session_id}\"");
     lines.push(format!(
         "搜索示例：`{command} search --project \"{id}\" --query \"<关键词>\" --json`，关键词用记忆原文的语言（原文是英文就用英文搜）。\n\
          多跳问题拆成多个关键词分别搜索。若 `unexpanded_sessions` 或 `coverage_summary` 显示还有未展开会话，加 `--page 2` 翻页。命中的会话先整场读取，一次可读多场；只有会话很长时才用 `--around-block` 定位局部。\n\
          问题带时间（“上周”“two weeks ago”）就把时间说法原样写进查询，那段时间的会话会排在前面；结果里的 `dates` 是消息中时间说法换算出的日期，`days_ago` 是距今天数，算日子以它们为准。\n\
-         原话示例：`{command} read --project \"{id}\" --target {target} --view raw --json`\n\
+         原话示例：`{command} read --project \"{id}\" --target {target} --json`\n\
          区分 [USER] 原话与 [ASSISTANT] 回复，助手估算不能作为用户事实。"
     ));
     if command.starts_with('"') {
@@ -349,12 +345,10 @@ fn scope_label(rule: &LongTermRule) -> &'static str {
 
 fn read_command(project: &ProjectConfig, source_ref: &str) -> String {
     let command = current_injected_command();
-    match parse_source_ref_blocks(source_ref) {
-        Some((path, blocks)) => format!(
-            "`{command} read --project \"{}\" --target \"{path}\" --around-block {}`",
-            project.id,
-            blocks.last().map(String::as_str).unwrap_or("U1")
-        ),
+    match parse_source_ref(source_ref) {
+        Some((path, block)) => {
+            format!("`{command} read --project \"{}\" --target \"{path}\" --around-block {block}`", project.id)
+        }
         None => format!("出处 {source_ref}"),
     }
 }

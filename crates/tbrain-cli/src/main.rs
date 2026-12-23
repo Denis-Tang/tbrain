@@ -12,10 +12,8 @@ use tbrain_core::hosts::{connect_host, disconnect_host, status_all, ALL_HOSTS};
 use tbrain_core::role::role_and_caller;
 use tbrain_core::rules::{render_rules_text, resolve_memory_rules};
 use tbrain_core::ruleops::{apply_rule_request, RuleOp, RuleRequest, RuleScope};
-use tbrain_core::search::{
-    list_sessions, read_memory_batch, search_memory, ListRequest, ReadBatchItem, ReadRequest,
-    SearchRequest,
-};
+use tbrain_core::read::{list_sessions, read_memory_batch, ListRequest, ReadBatchItem, ReadRequest};
+use tbrain_core::search::{render_text, search_memory, SearchRequest};
 use tbrain_core::storage::{ProjectStore, RuleLevel};
 use tbrain_core::usage::{message_kind, summarize, Usage};
 
@@ -154,18 +152,20 @@ enum Commands {
         until: Option<String>,
         #[arg(long, default_value_t = 12)]
         limit: usize,
-        #[arg(long, default_value = "relevance", value_parser = ["relevance", "session"])]
-        group_by: String,
+        /// 旧参数：session 等于 --max-windows 1
+        #[arg(long, hide = true, value_parser = ["relevance", "session"])]
+        group_by: Option<String>,
         #[arg(long, default_value_t = 1)]
         page: usize,
-        #[arg(long, default_value_t = 3)]
+        /// 一场会话在一页里最多放几条消息
+        #[arg(long, default_value_t = 20)]
         max_windows: usize,
         #[arg(long, default_value_t = 1200)]
         snippet_chars: usize,
         /// auto：查询里的时间说法（“上周”“two weeks ago”）让那段时间的会话排在前面；off：只按关键词
         #[arg(long, default_value = "auto", value_parser = ["auto", "off"])]
         time: String,
-        /// auto：关键词搜不到或结果很少时，用本地向量模型按意思补充（需 `tbrain vector install`）；off：只按关键词
+        /// auto：查询的词在记忆里搜不到时，才用本地向量模型按意思找几条（需 `tbrain vector install`）；off：只按关键词
         #[arg(long, default_value = "auto", value_parser = ["auto", "off"])]
         vector: String,
         #[arg(long)]
@@ -563,9 +563,8 @@ fn run() -> Result<()> {
                     since,
                     until,
                     limit,
-                    max_windows,
+                    max_windows: if group_by.as_deref() == Some("session") { 1 } else { max_windows },
                     snippet_chars,
-                    group_by,
                     page,
                     time,
                     clock: None,
@@ -578,38 +577,9 @@ fn run() -> Result<()> {
                 result.total_matching_sessions,
             );
             if json {
-                writeln!(output, "{}", serde_json::to_string_pretty(&result)?)?;
+                writeln!(output, "{}", serde_json::to_string(&result)?)?;
             } else {
-                writeln!(output, "{}", result.coverage_summary)?;
-                if let Some(v) = &result.vector {
-                    let what = if v.used { format!("按意思补充 {} 场", v.added_sessions) } else { "未使用".into() };
-                    writeln!(output, "[向量兜底 {}] {what}{}", v.reason, v.note.as_deref().map(|n| format!("：{n}")).unwrap_or_default())?;
-                }
-                for hit in result.hits {
-                    let tag = if hit.by_meaning { "  [按意思]" } else { "" };
-                    writeln!(output, "\n{}  {}  {}{tag}", hit.date, hit.title, hit.path)?;
-                    for window in hit.windows {
-                        writeln!(
-                            output,
-                            "{} {}  {}",
-                            window.speaker_tag, window.block_id, window.excerpt
-                        )?;
-                    }
-                }
-                for rule in result.matched_rules {
-                    writeln!(output, "[长期规则] {} ({})", rule.text, rule.source_ref)?;
-                }
-                if !result.unexpanded_sessions.is_empty() {
-                    writeln!(output, "\n后续页会话")?;
-                    for session in result.unexpanded_sessions {
-                        let line: String =
-                            format!("{} {} {}", session.date, session.session_id, session.title)
-                                .chars()
-                                .take(60)
-                                .collect();
-                        writeln!(output, "{line}")?;
-                    }
-                }
+                write!(output, "{}", render_text(&result))?;
             }
             Ok(())
         })?,

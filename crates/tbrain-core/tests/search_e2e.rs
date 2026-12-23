@@ -2,10 +2,8 @@ use std::fs;
 use std::path::Path;
 use tbrain_core::config::{ProjectConfig, RolePolicy, TbrainConfig};
 use tbrain_core::hook::{extract_event_timestamp, handle_hook};
-use tbrain_core::search::{
-    list_sessions, read_memory, read_memory_batch, search_memory, ListRequest, ReadRequest,
-    ReadBatchItem, SearchRequest, SEARCH_JSON_BUDGET,
-};
+use tbrain_core::read::{list_sessions, read_memory, read_memory_batch, ListRequest, ReadBatchItem, ReadRequest};
+use tbrain_core::search::{search_memory, SearchRequest, SEARCH_JSON_BUDGET};
 use tbrain_core::storage::{
     derive_auto_title, is_default_session_title, parse_flexible_timestamp, parse_session_markdown,
     render_session_markdown, IndexMeta, LongTermRule, ProjectStore, SessionIndexEntry,
@@ -92,42 +90,6 @@ fn pre_invocation_skips_startup_already_delivered_by_session_start() {
 }
 
 #[test]
-fn indexed_entities_do_not_displace_strong_verbatim_hits() {
-    let tmp = tempfile::tempdir().unwrap();
-    let store = ProjectStore::new(tmp.path(), "test", "Test");
-    let at = parse_flexible_timestamp("2026-12-05").unwrap();
-    store
-        .append_message("pi", "verbatim", "user", "Keep the cobalt window open.", at)
-        .unwrap();
-    store
-        .append_message("pi", "metadata", "user", "Initial notes", at)
-        .unwrap();
-    let state = store.load_active_state().unwrap();
-    let expected = &state.by_host_key["pi:verbatim"].session_id;
-    let mut meta = store.load_index_meta().unwrap();
-    let metadata = meta
-        .sessions
-        .iter_mut()
-        .find(|entry| &entry.session_id != expected)
-        .unwrap();
-    metadata.entities = (0..64).map(|i| format!("cobalt_window_{i}")).collect();
-    store.write_index_and_meta(&meta).unwrap();
-    let result = search_memory(
-        &store,
-        &SearchRequest {
-            query: "cobalt window".into(),
-            mode: "all".into(),
-            limit: 1,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(result.total_matching_sessions, 2);
-    assert_eq!(&result.hits[0].session_id, expected);
-    assert_eq!(result.hits[0].windows[0].block_id, "U1");
-}
-
-#[test]
 fn legacy_index_fields_default() {
     let tmp = tempfile::tempdir().unwrap();
     let store = ProjectStore::new(tmp.path(), "test", "Test");
@@ -143,6 +105,7 @@ fn legacy_index_fields_default() {
             "session_id":entry.session_id, "date":entry.date, "title":entry.title,
             "raw_rel_path":entry.raw_rel_path, "host":entry.host,
             // Fields of versions before 2.8, no longer used.
+            "entities":["QueueStore"],
             "pruned_rel_path":"pruned/x.md", "dreamed_at":"2024-03-01",
             "key_facts":[{"text":"Existing fact","source_ref":"legacy"}]
         }]
@@ -206,8 +169,12 @@ fn appending_a_transcript_example_to_a_legacy_session_preserves_the_speaker() {
     let result = search("all");
     let hit = &result.hits[0].windows[0];
     assert_eq!(hit.block_id, "A1");
-    assert_eq!(hit.speaker_tag, "[ASSISTANT]");
-    assert_eq!(raw.lines().nth(hit.anchor_line - 1), Some("marigold"));
+    assert_eq!((hit.role.as_str(), hit.excerpt.as_str()), ("assistant", example));
+    let short = SearchRequest { query: "marigold".into(), snippet_chars: 40, ..Default::default() };
+    let hit = search_memory(&store, &short).unwrap().hits.remove(0).windows.remove(0);
+    assert!(hit.truncated && hit.excerpt.contains("marigold"));
+    let first = hit.excerpt.lines().next().unwrap();
+    assert!(raw.lines().nth(hit.line - 1).unwrap().ends_with(first), "{} {first}", hit.line);
     let mut request = ReadRequest { target, around_block: Some("U2".into()), ..Default::default() };
     assert!(read_memory(&store, &request).is_err());
     request.around_block = Some("A1".into());
@@ -369,7 +336,7 @@ fn source_refs_are_validated() {
 }
 
 #[test]
-fn search_combines_lexical_normalization_bm25_roles_and_entities() {
+fn search_normalises_words_and_keeps_speakers_apart() {
     let tmp = tempfile::tempdir().unwrap();
     let store = ProjectStore::new(tmp.path(), "test", "Test");
     let at = parse_flexible_timestamp("2024-07-03").unwrap();
@@ -398,7 +365,6 @@ fn search_combines_lexical_normalization_bm25_roles_and_entities() {
     let sid = entry.session_id.clone();
     let path = entry.raw_rel_path.clone();
     let reference = format!("{path}#U2");
-    entry.entities.push("North Wing".into());
     meta.rules.push(LongTermRule {
         id: "R1".into(),
         text: "Catalogue library sessions".into(),
@@ -429,18 +395,19 @@ fn search_combines_lexical_normalization_bm25_roles_and_entities() {
     // The same words from the assistant in the other session rank after the user's own.
     assert_eq!(exact.total_matching_sessions, 2);
     assert_eq!(exact.hits[0].session_id, sid);
-    assert_eq!(exact.hits[0].windows[0].speaker_tag, "[USER]");
+    assert_eq!(exact.hits[0].windows[0].role, "user");
     assert!(exact.hits[0].windows[0].excerpt.chars().count() <= 60);
     let library = search("图书馆", "all", "all");
     assert_eq!(library.hits[0].session_id, sid);
     assert!(library.hits[0].windows[0].excerpt.contains("图书馆"));
     assert_eq!(
-        search("图书馆", "all", "assistant").hits[0].windows[0].speaker_tag,
-        "[ASSISTANT]"
+        search("图书馆", "all", "assistant").hits[0].windows[0].role,
+        "assistant"
     );
     assert_eq!(search("500", "any", "user").total_matching_sessions, 0);
-    assert_eq!(search("catalog", "any", "all").matched_rules.len(), 1);
-    assert_eq!(search("North Wing", "all", "user").hits[0].session_id, sid);
+    let by_title = search("catalog", "any", "all");
+    assert_eq!((by_title.hits.len(), by_title.hits[0].windows[0].block_id.as_str()), (1, "U2"));
+    assert_eq!(by_title.hits[0].windows[0].rule.as_deref(), Some("规则 R1 v1 现行：Catalogue library sessions"));
     assert!(search("the", "any", "all").total_matching_sessions > 0);
 }
 
@@ -520,7 +487,7 @@ fn read_reports_each_truncation_and_resumes_unicode_inside_a_line() {
 }
 
 #[test]
-fn v23_anchor_first_read_context_windows_partial_fallback_and_latest_update() {
+fn reads_partial_matches_latest_updates_and_dense_pages() {
     let tmp = tempfile::tempdir().unwrap();
     let store = ProjectStore::new(tmp.path(), "v23", "V23");
 
@@ -561,7 +528,7 @@ fn v23_anchor_first_read_context_windows_partial_fallback_and_latest_update() {
     );
     assert!(rd.returned_chars <= 400);
 
-    // 2. Adjacent context excerpt + anchor_line + mode=all partial fallback
+    // 2. No session has every word: the closest are offered apart
     let t1 = parse_flexible_timestamp("2026-02-01T09:00:00Z").unwrap();
     store
         .append_message("codex", "ctx", "user", "Question about Aurora gateway?", t1)
@@ -572,23 +539,6 @@ fn v23_anchor_first_read_context_windows_partial_fallback_and_latest_update() {
     store
         .append_message("codex", "ctx", "user", "Confirmed by ops lead.", t1)
         .unwrap();
-    let res = search_memory(
-        &store,
-        &SearchRequest {
-            query: "9443".into(),
-            snippet_chars: 600,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(res.hits.len(), 1);
-    let win = &res.hits[0].windows[0];
-    assert!(win.anchor_line > 0);
-    assert!(win.excerpt.contains("9443"));
-    assert!(win.excerpt.contains("Aurora gateway"));
-    assert!(win.excerpt.contains("Confirmed by ops lead"));
-    assert!(win.excerpt.chars().count() <= 600);
-
     let fallback = search_memory(
         &store,
         &SearchRequest {
@@ -602,9 +552,8 @@ fn v23_anchor_first_read_context_windows_partial_fallback_and_latest_update() {
     assert_eq!(fallback.total_matching_sessions, 0);
     assert_eq!(fallback.match_mode, "partial_fallback");
     assert!(!fallback.partial_hits.is_empty());
-    assert!(!fallback.chronology.is_empty());
 
-    // 3. Same-topic latest brief update survives verbose older sessions & appears first in chronology
+    // 3. Same-topic latest brief update survives verbose older sessions
     let t_old1 = parse_flexible_timestamp("2026-01-05T09:00:00Z").unwrap();
     let t_old2 = parse_flexible_timestamp("2026-01-15T09:00:00Z").unwrap();
     let t_new = parse_flexible_timestamp("2026-03-20T09:00:00Z").unwrap();
@@ -651,11 +600,9 @@ fn v23_anchor_first_read_context_windows_partial_fallback_and_latest_update() {
             .any(|h| h.windows.iter().any(|w| w.excerpt.contains("Thursdays 06:00"))),
         "latest brief update must survive into top-limit hits"
     );
-    assert!(rev.chronology[0].date.starts_with("2026-03-20"));
-    assert_eq!(rev.chronology.len(), rev.hits.len());
 
-    // 4. Dense 10-session multi-hop search stays compact (< 14_000 JSON chars), never starves
-    //    hits, and promotes an uncovered rare query term from outside top-K.
+    // 4. A dense search stays inside the budget, opens every session it can and reaches the
+    //    rare word outside the best matches.
     let tmp_dense = tempfile::tempdir().unwrap();
     let dstore = ProjectStore::new(tmp_dense.path(), "dense", "Dense");
     let base_ts = parse_flexible_timestamp("2026-01-01T10:00:00Z").unwrap();
@@ -700,32 +647,11 @@ fn v23_anchor_first_read_context_windows_partial_fallback_and_latest_update() {
     )
     .unwrap();
     let compact_json = serde_json::to_string(&dense_res).unwrap();
-    // Allow for the difference between estimated and serialized hit/envelope metadata.
-    const METADATA_ESTIMATE_MARGIN: usize = 800;
-    assert!(
-        compact_json.len() <= SEARCH_JSON_BUDGET + METADATA_ESTIMATE_MARGIN,
-        "compact search JSON exceeded the engine budget plus metadata margin: {} bytes",
-        compact_json.len()
-    );
+    assert!(compact_json.len() <= SEARCH_JSON_BUDGET, "{} bytes", compact_json.len());
     assert_eq!(dense_res.hits.len(), 8);
     assert!(dense_res.hits.iter().all(|h| !h.windows.is_empty()));
-    assert_eq!(dense_res.chronology.len(), dense_res.hits.len());
-    assert!(
-        dense_res.truncated_hits && dense_res.total_matching_sessions > dense_res.hits.len(),
-        "dense overflow should still be surfaced via truncated_hits and total_matching_sessions"
-    );
-    // Primary windows in dense multi-turn sessions must receive adjacent turn context.
-    let multi_turn_hit = dense_res
-        .hits
-        .iter()
-        .find(|h| h.windows[0].excerpt.contains("ceramics"))
-        .expect("expected a multi-turn ceramics session in top hits");
-    assert!(
-        multi_turn_hit.windows[0].excerpt.contains("[prev ")
-            || multi_turn_hit.windows[0].excerpt.contains("[next "),
-        "multi-turn primary window should include adjacent context before secondary windows consume budget, got: {}",
-        multi_turn_hit.windows[0].excerpt
-    );
+    assert!(dense_res.has_more && dense_res.total_matching_sessions > dense_res.hits.len());
+    assert!(compact_json.contains("bursary approval arrived"));
 }
 
 fn write_corpus_session(store: &ProjectStore, index: usize, transcript: &str) -> SessionIndexEntry {
@@ -745,12 +671,11 @@ fn write_corpus_session(store: &ProjectStore, index: usize, transcript: &str) ->
         host: "codex".into(),
         event_at: None,
         recorded_at: None,
-        entities: Vec::new(),
     }
 }
 
 #[test]
-fn coverage_and_session_grouping_page_through_the_same_ranking() {
+fn coverage_and_pages_go_through_the_same_ranking() {
     let tmp = tempfile::tempdir().unwrap();
     let store = ProjectStore::new(tmp.path(), "pages", "Pages");
     store.ensure_initialized().unwrap();
@@ -769,7 +694,7 @@ fn coverage_and_session_grouping_page_through_the_same_ranking() {
     let request = SearchRequest {
         query: "Orchard".into(),
         limit: 4,
-        group_by: "session".into(),
+        max_windows: 1,
         ..Default::default()
     };
     let first = search_memory(&store, &request).unwrap();
@@ -826,8 +751,9 @@ fn coverage_and_session_grouping_page_through_the_same_ranking() {
     )
     .unwrap();
     assert_eq!(third.hits.len(), 4);
-    assert!(!third.has_more);
     assert!(third.unexpanded_sessions.is_empty());
+    // Every session has appeared; the second message of each is still to come.
+    assert_eq!((third.has_more, third.user_messages.matched, third.user_messages.shown), (true, 24, 12));
     let beyond = search_memory(
         &store,
         &SearchRequest {
@@ -842,7 +768,7 @@ fn coverage_and_session_grouping_page_through_the_same_ranking() {
         &store,
         &SearchRequest {
             page: 0,
-            group_by: "relevance".into(),
+            max_windows: 20,
             ..request
         },
     )
@@ -865,7 +791,7 @@ fn search_scales_and_pages_across_hundreds_of_sessions() {
         let request = SearchRequest {
             query: "archives".into(),
             limit: 8,
-            group_by: "session".into(),
+            max_windows: 1,
             ..Default::default()
         };
         let result = search_memory(&store, &request).unwrap();

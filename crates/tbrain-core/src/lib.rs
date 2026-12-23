@@ -10,7 +10,9 @@ pub mod rules;
 pub mod ruleops;
 pub mod storage;
 pub mod temporal;
+pub mod read;
 pub mod search;
+mod text;
 pub mod usage;
 pub mod vector;
 

@@ -379,12 +379,12 @@ fn search_marks_the_words_behind_an_old_rule_version_as_not_current() {
     fx.say("b", "缓存 TTL 改成 600s。");
     fx.supersede("b", "R1", 1, "缓存 TTL 改成 600s", "缓存 TTL 600s").unwrap();
     let result = search_memory(&fx.store, &SearchRequest { query: "TTL".into(), ..Default::default() }).unwrap();
-    let excerpt = |session: &str| {
+    let label = |session: &str| {
         let id = fx.store.load_active_state().unwrap().by_host_key[&format!("codex:{session}")].session_id.clone();
-        result.hits.iter().find(|h| h.session_id == id).unwrap().windows[0].excerpt.clone()
+        result.hits.iter().find(|h| h.session_id == id).unwrap().windows[0].rule.clone().unwrap()
     };
-    assert!(excerpt("a").starts_with("[SUPERSEDED 规则 R1 v1 已被 v2 取代"), "{}", excerpt("a"));
-    assert!(!excerpt("b").contains("SUPERSEDED"), "{}", excerpt("b"));
+    assert!(label("a").starts_with("规则 R1 v1 已被 v2 取代") && label("a").contains("不是现行要求"), "{}", label("a"));
+    assert!(label("b").starts_with("规则 R1 v2 现行"), "{}", label("b"));
 }
 
 #[test]
@@ -402,7 +402,7 @@ fn a_superseded_label_never_lands_on_the_current_words_of_the_same_session() {
     let windows: Vec<_> = result.hits.iter().flat_map(|h| &h.windows).collect();
     assert!(windows.iter().any(|w| w.excerpt.contains("600s")), "{windows:?}");
     for w in windows.iter().filter(|w| !w.excerpt.contains("300s")) {
-        assert!(!w.excerpt.contains("SUPERSEDED"), "{}", w.excerpt);
+        assert!(!w.rule.as_deref().unwrap_or_default().contains("不是现行要求"), "{w:?}");
     }
 }
 

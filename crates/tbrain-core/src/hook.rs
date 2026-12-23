@@ -279,14 +279,10 @@ fn startup_note(
          用户只是重复强调或纠正已有规则时不要新增。用户的指令与上面的硬约束冲突时，先向用户确认是否修改或撤销该约束。"
     ));
 
-    // A new session may not have a U1 block yet.
-    let target = format!("\"{session_id}\"");
     lines.push(format!(
-        "搜索示例：`{command} search --project \"{id}\" --query \"<关键词>\" --json`，关键词用记忆原文的语言（原文是英文就用英文搜）。\n\
-         多跳问题拆成多个关键词分别搜索。若 `unexpanded_sessions` 或 `coverage_summary` 显示还有未展开会话，加 `--page 2` 翻页。命中的会话先整场读取，一次可读多场；只有会话很长时才用 `--around-block` 定位局部。\n\
-         问题带时间（“上周”“two weeks ago”）就把时间说法原样写进查询，那段时间的会话会排在前面；结果里的 `dates` 是消息中时间说法换算出的日期，`days_ago` 是距今天数，算日子以它们为准。\n\
-         原话示例：`{command} read --project \"{id}\" --target {target} --json`\n\
-         区分 [USER] 原话与 [ASSISTANT] 回复，助手估算不能作为用户事实。"
+        "查以前说过的话：`{command} search --project \"{id}\" --query \"<关键词>\"`。关键词用记忆原文的语言，几件事分开搜；问题带时间（“上周”“two weeks ago”）就原样写进查询。\n\
+         结果先列用户原话 [USER]，再列助手回复 [ASSISTANT]；助手的估算不能当作用户事实。第一行写明还有多少没显示，需要就加 `--page 2`。算日子以结果给出的日期和天数为准。\n\
+         要细看就先读整场，一次可读多场：`{command} read --project \"{id}\" --target \"<会话路径>\"`；会话很长时才加 `--around-block <消息编号>`。"
     ));
     if command.starts_with('"') {
         lines.push(POWERSHELL_COMMAND_HINT.into());

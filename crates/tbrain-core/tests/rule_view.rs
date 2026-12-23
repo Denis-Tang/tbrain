@@ -225,7 +225,8 @@ fn host_notices_are_not_stored_and_mid_run_messages_are() {
 // S27: files written by 2.7.1 and earlier.
 #[test]
 fn notices_stored_by_older_versions_are_recognised_on_read() {
-    use tbrain_core::search::{list_sessions, read_memory, search_memory, ListRequest, ReadRequest, SearchRequest};
+    use tbrain_core::read::{list_sessions, read_memory, ListRequest, ReadRequest};
+    use tbrain_core::search::{search_memory, SearchRequest};
     let fx = fixture();
     let store = ProjectStore::new(&fx.cfg.memory_root, "app", "App");
     let note = "<task-notification>\n<summary>编译完成</summary>\n</task-notification>";

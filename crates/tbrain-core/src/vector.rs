@@ -1,5 +1,5 @@
-//! Vector fallback (docs/VECTOR.md): when keyword search has little to go on, a small local
-//! multilingual model ranks sessions by meaning and the two rankings are fused.
+//! Vector fallback (docs/VECTOR.md): when the words of a query are nowhere in the memory, a
+//! small local multilingual model finds the messages closest in meaning.
 //!
 //! Everything here is optional and derived. The model and the `tbrain-embed` helper are installed
 //! on demand; vectors are cached outside the memory directory and can be deleted at any time.
@@ -362,34 +362,9 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-/// Reciprocal-rank fusion (k = 60, the usual constant): order by the sum of 1 / (k + rank).
-pub fn rrf(rankings: &[Vec<String>]) -> Vec<String> {
-    let mut score: HashMap<&str, f64> = HashMap::new();
-    let mut first_seen: Vec<&str> = Vec::new();
-    for ranking in rankings {
-        for (i, id) in ranking.iter().enumerate() {
-            let entry = score.entry(id.as_str()).or_insert_with(|| {
-                first_seen.push(id.as_str());
-                0.0
-            });
-            *entry += 1.0 / (61.0 + i as f64);
-        }
-    }
-    let mut order: Vec<&str> = first_seen;
-    order.sort_by(|a, b| score[b].total_cmp(&score[a]));
-    order.into_iter().map(str::to_string).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rrf_rewards_agreement_and_keeps_ties_stable() {
-        let a = vec!["x".to_string(), "y".into(), "z".into()];
-        let b = vec!["y".to_string(), "w".into()];
-        assert_eq!(rrf(&[a, b]), vec!["y", "x", "w", "z"]);
-    }
 
     #[test]
     fn decode_checks_counts() {

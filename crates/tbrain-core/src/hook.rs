@@ -1,4 +1,5 @@
 use crate::config::{normalize_path_key, ProjectConfig, TbrainConfig};
+use crate::origin::is_host_notice;
 use crate::role::{detect_role, role_and_caller, AgentRole};
 use crate::ruleops::{evidence_excerpt, EXCERPT_CHARS};
 use crate::storage::{
@@ -109,8 +110,8 @@ pub fn handle_hook(cfg: &TbrainConfig, host: &str, event: &str, payload: &Value)
     if usage.enabled() {
         usage.project = project.map(|project| project.id.clone());
         usage.event = Some(match event {
-            "session_start" | "post_compact" | "user_prompt" | "pre_invocation" | "stop"
-            | "session_end" => event.into(),
+            "session_start" | "post_compact" | "user_prompt" | "user_message" | "pre_invocation"
+            | "stop" | "session_end" => event.into(),
             _ => "other".into(),
         });
         usage.out_chars = result.as_ref().map_or(3, |out| out.to_string().chars().count() + 1);
@@ -165,7 +166,7 @@ fn handle_project_hook(
         }
         "user_prompt" | "pre_invocation" => {
             let prompt = extract_prompt(payload);
-            if !prompt.is_empty() {
+            if !prompt.is_empty() && !is_host_notice(host, &prompt) {
                 let _ = store.append_message_from(host, &host_session_id, "user", &prompt, now, origin.as_ref())?;
             }
             let state = store.load_active_state()?;
@@ -189,6 +190,15 @@ fn handle_project_hook(
                 }
             };
             Ok((context, 0))
+        }
+        // Words the user sends while the agent is working. The host cannot take any context
+        // back at this point, so nothing is injected and no rule is marked as seen.
+        "user_message" => {
+            let prompt = extract_prompt(payload);
+            if !prompt.is_empty() && !is_host_notice(host, &prompt) {
+                store.append_message_from(host, &host_session_id, "user", &prompt, now, origin.as_ref())?;
+            }
+            Ok((String::new(), 0))
         }
         "stop" | "session_end" => {
             // 1. Direct assistant reply from payload if provided

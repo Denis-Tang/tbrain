@@ -1,5 +1,6 @@
 use crate::config::atomic_write;
 use crate::gitinfo::{display_path, Worktree};
+use crate::origin::{is_host_notice, NOTICE};
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use fs2::FileExt;
@@ -254,7 +255,7 @@ pub struct ActiveSessionsState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageBlock {
     pub block_id: String,
-    pub role: String, // "user" | "assistant"
+    pub role: String, // "user" | "assistant" | "notice" (origin.rs)
     pub round: u32,
     pub timestamp: String,
     pub content: String,
@@ -965,6 +966,35 @@ fn parse_session(raw: &str) -> ParsedSession {
         }
     }
 
+    let blocks = layout
+        .into_iter()
+        .map(|span| {
+            let body = &raw[span.body..span.end];
+            // Writers add two line endings after each block. Preserve all body whitespace.
+            let content = body
+                .strip_suffix("\n\n")
+                .or_else(|| body.strip_suffix("\r\n\r\n"))
+                .unwrap_or(body);
+            let content = unescape_body(content);
+            // Versions up to 2.7.1 stored host notices as user messages. The file keeps
+            // them; they are told apart on every read.
+            let role = if !span.id.starts_with('U') {
+                "assistant"
+            } else if is_host_notice(&host, &content) {
+                NOTICE
+            } else {
+                "user"
+            };
+            MessageBlock {
+                round: parse_round_from_block_id(&span.id),
+                block_id: span.id,
+                timestamp: span.timestamp,
+                role: role.to_string(),
+                content,
+            }
+        })
+        .collect();
+
     ParsedSession {
         session_id,
         host,
@@ -974,29 +1004,7 @@ fn parse_session(raw: &str) -> ParsedSession {
         branch,
         title,
         change_lines,
-        blocks: layout
-            .into_iter()
-            .map(|span| {
-                let role = if span.id.starts_with('U') {
-                    "user"
-                } else {
-                    "assistant"
-                };
-                let body = &raw[span.body..span.end];
-                // Writers add two line endings after each block. Preserve all body whitespace.
-                let content = body
-                    .strip_suffix("\n\n")
-                    .or_else(|| body.strip_suffix("\r\n\r\n"))
-                    .unwrap_or(body);
-                MessageBlock {
-                    round: parse_round_from_block_id(&span.id),
-                    block_id: span.id,
-                    timestamp: span.timestamp,
-                    role: role.to_string(),
-                    content: unescape_body(content),
-                }
-            })
-            .collect(),
+        blocks,
         original: Some(raw.to_string()),
     }
 }

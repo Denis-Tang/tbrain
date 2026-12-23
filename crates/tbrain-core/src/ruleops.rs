@@ -1,10 +1,10 @@
 //! `tbrain flag`: the only writer of long-term rules (docs/MEMORY_RULES.md §3).
 //! The agent supplies the semantic judgement; everything else is checked here.
 use crate::config::TbrainConfig;
-use crate::flag::{resolve_session, session_user_block};
+use crate::flag::{quoted_user_block, resolve_session};
 use crate::rules::{apply_decision, Decision, RuleAction};
 use crate::storage::{
-    collapse_whitespace, parse_source_ref_blocks, read_and_parse_session, source_ref_basis,
+    collapse_whitespace, parse_flexible_timestamp, parse_source_ref_blocks, read_and_parse_session, source_ref_basis,
     IndexMeta, LongTermRule, ProjectStore, RetiredRule, RuleLevel,
 };
 use anyhow::{anyhow, bail, Result};
@@ -43,7 +43,7 @@ pub struct RuleRequest {
     pub op: RuleOp,
     /// Words from the evidence message that locate the requirement.
     pub quote: Option<String>,
-    /// User block of this session holding the evidence; the latest one by default.
+    /// Pins the user block holding the evidence; by default the latest one with the quote.
     pub block: Option<String>,
     /// Re-read the target's existing evidence instead of a new user message.
     pub reuse_evidence: bool,
@@ -115,10 +115,7 @@ pub fn apply_rule_request(cfg: &TbrainConfig, req: &RuleRequest) -> Result<RuleO
             if quote.is_empty() {
                 bail!("需要 --quote：用户原话中表明这项要求的一段原文");
             }
-            let block = session_user_block(&store, &session, req.block.as_deref())?;
-            if !collapse_whitespace(&block.content).contains(&quote) {
-                bail!("--quote 不在用户消息 {} 里，请逐字摘取原文", block.block_id);
-            }
+            let block = quoted_user_block(&store, &session, &quote, req.block.as_deref())?;
             let source = format!("{}#{}", session.session_rel_path.replace('\\', "/"), block.block_id);
             (source, Some(quote), Some(block.timestamp))
         }
@@ -168,9 +165,13 @@ pub fn apply_rule_request(cfg: &TbrainConfig, req: &RuleRequest) -> Result<RuleO
             RuleOp::Retire => true,
             _ => level != Some(RuleLevel::Constraint) || (worktree.is_some() && worktree != old.worktree),
         };
-        if weakens && source_ref == old.source_ref {
+        // Words from before the constraint was stated cannot be about lifting it.
+        let earlier = evidence_at.as_deref().and_then(parse_flexible_timestamp)
+            .zip(old.evidence_at.as_deref().and_then(parse_flexible_timestamp))
+            .is_some_and(|(new, old)| new < old);
+        if weakens && (source_ref == old.source_ref || earlier) {
             bail!(
-                "{} 是硬约束：撤销、降级或缩小范围必须以用户的新消息为依据，不能沿用原依据。请先向用户确认，再引用用户的回答。",
+                "{} 是硬约束：撤销、降级或缩小范围必须以用户的新消息为依据，不能沿用原依据或更早的话。请先向用户确认，再引用用户的回答。",
                 old.id
             );
         }

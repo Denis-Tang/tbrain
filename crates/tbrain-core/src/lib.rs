@@ -5,6 +5,7 @@ pub mod gitinfo;
 pub mod hook;
 pub mod hosts;
 pub mod reindex;
+pub mod origin;
 pub mod role;
 pub mod rules;
 pub mod ruleops;

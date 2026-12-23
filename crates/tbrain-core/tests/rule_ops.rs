@@ -196,6 +196,16 @@ fn bad_evidence_or_targets_are_rejected_without_writing() {
     req.block = Some("A1".into());
     let error = apply_rule_request(&fx.cfg, &req).unwrap_err();
     assert!(error.to_string().contains("来源必须是用户块"), "{error}");
+    // The host's own notice sits in a user slot of older files; it is nobody's requirement.
+    let note = "<task-notification><summary>以后都用 zsh</summary></task-notification>";
+    fx.store.append_message("claude", "c", "user", note, Utc::now()).unwrap();
+    let mut from_notice = req.clone();
+    from_notice.host_key = "claude:c".into();
+    from_notice.quote = Some("以后都用 zsh".into());
+    for block in [None, Some("U1".to_string())] {
+        from_notice.block = block;
+        assert!(apply_rule_request(&fx.cfg, &from_notice).is_err());
+    }
     req.block = None;
     for quote in ["以后都用 bash", "   "] {
         req.quote = Some(quote.into());
@@ -418,6 +428,48 @@ fn evidence_keeps_its_own_time_and_an_unknown_session_is_refused() {
     let error = apply_rule_request(&fx.cfg, &stranger).unwrap_err().to_string();
     assert!(error.contains("没有会话 codex:missing"), "{error}");
     assert_eq!(fx.store.load_index_meta().unwrap().rules.len(), 1);
+}
+
+// S24
+#[test]
+fn the_program_finds_the_message_that_holds_the_quote() {
+    let fx = fixture();
+    let first = fx.say("a", "以后都用 pwsh。");
+    fx.say("a", "先看看日志。");
+    let rule = fx.add("a", "以后都用 pwsh", "用 pwsh", RuleLevel::Constraint);
+    assert_eq!(rule.source_ref, format!("{}#U1", session_path(&fx, "a")));
+    assert_eq!(rule.evidence_at, Some(first));
+
+    // Said twice: the latest one counts.
+    fx.say("a", "文档用中文。");
+    fx.say("a", "再说一遍，文档用中文。");
+    let rule = fx.add("a", "文档用中文", "文档用中文", RuleLevel::Principle);
+    assert!(rule.source_ref.ends_with("#U4"), "{}", rule.source_ref);
+
+    // Two passages glued together, and a wrong block, are refused with a way out.
+    let mut req = fx.req("a", RuleOp::Add);
+    req.title = Some("x".into());
+    req.level = Some(RuleLevel::Principle);
+    req.scope = Some(RuleScope::Project);
+    req.quote = Some("先看看日志。文档用中文。".into());
+    let error = apply_rule_request(&fx.cfg, &req).unwrap_err().to_string();
+    assert!(error.contains("4 条用户消息") && error.contains("不要改写或拼接"), "{error}");
+    req.quote = Some("先看看日志".into());
+    req.block = Some("U1".into());
+    let error = apply_rule_request(&fx.cfg, &req).unwrap_err().to_string();
+    assert!(error.contains("它在 U2"), "{error}");
+}
+
+// S22: finding older words must not become a way around the user.
+#[test]
+fn words_older_than_a_constraint_cannot_lift_it() {
+    let fx = fixture();
+    fx.say("a", "外部 API 先随便用。");
+    fx.say("a", "以后禁止使用外部 API。");
+    fx.add("a", "以后禁止使用外部 API", "禁止外部 API", RuleLevel::Constraint);
+    let error = fx.retire("a", "R1", 1, "外部 API 先随便用").unwrap_err().to_string();
+    assert!(error.contains("更早的话"), "{error}");
+    assert!(fx.rule("R1").is_some());
 }
 
 // From the replay evaluation: a repeated correction must not add a twin rule.

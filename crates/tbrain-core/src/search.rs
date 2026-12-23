@@ -2,6 +2,7 @@ use crate::storage::{
     is_safe_relative_path, parse_session_markdown, IndexMeta, parse_source_ref_blocks, transcript_layout, LongTermRule, MessageBlock,
     ProjectStore, RetiredRule, SessionFact, SessionIndexEntry, TopicsRegistry,
 };
+use crate::origin::NOTICE;
 use crate::temporal::{self, Mention, Span, Zone};
 use crate::vector::{self, EmbedderRef, VectorCache};
 use anyhow::{anyhow, bail, Result};
@@ -360,7 +361,7 @@ pub fn list_sessions(store: &ProjectStore, request: &ListRequest) -> Result<List
                 host: s.host,
                 total_blocks: parsed.blocks.len(),
                 user_blocks: users.len(),
-                assistant_blocks: parsed.blocks.len() - users.len(),
+                assistant_blocks: parsed.blocks.iter().filter(|b| b.role == "assistant").count(),
                 raw_bytes: raw.len(),
                 user_bytes: users.iter().map(|b| b.content.len()).sum(),
                 dreamed_at: s.dreamed_at,
@@ -478,10 +479,10 @@ fn view_used(path: &str) -> &str {
 }
 
 fn speaker_tag(role: &str) -> &'static str {
-    if role == "user" {
-        "[USER]"
-    } else {
-        "[ASSISTANT]"
+    match role {
+        "user" => "[USER]",
+        "assistant" => "[ASSISTANT]",
+        _ => "[HOST NOTICE]",
     }
 }
 
@@ -1231,7 +1232,7 @@ pub fn warm_vectors(store: &ProjectStore, embedder: &EmbedderRef) -> Result<(usi
     for entry in &meta.sessions {
         let Some(path) = session_path(entry, "auto").map(|p| p.replace('\\', "/")) else { continue };
         let raw = read_file(store, &path)?;
-        contents.extend(parse_session_markdown(&raw)?.blocks.into_iter().map(|b| b.content));
+        contents.extend(parse_session_markdown(&raw)?.blocks.into_iter().filter(|b| b.role != NOTICE).map(|b| b.content));
     }
     let mut cache = VectorCache::load(VectorCache::path_for(&store.project_id, embedder.0.model()));
     let before = cache.len();
@@ -2379,7 +2380,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
             .blocks
             .into_iter()
             .zip(spans)
-            .filter(|(b, _)| request.role == "all" || request.role == b.role)
+            .filter(|(b, _)| b.role != NOTICE && (request.role == "all" || request.role == b.role))
             .map(|(block, span)| {
                 let terms = Terms::new(&block.content, &query);
                 let end_line = span.line + block.content.lines().count();

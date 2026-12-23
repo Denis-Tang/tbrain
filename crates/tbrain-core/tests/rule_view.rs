@@ -61,6 +61,16 @@ impl Fx {
         apply_rule_request(&self.cfg, &req).unwrap();
     }
 
+    fn add_as(&self, host_key: &str, quote: &str, title: &str) {
+        self.flag("", RuleOp::Add, |r| {
+            r.host_key = host_key.into();
+            r.quote = Some(quote.into());
+            r.title = Some(title.into());
+            r.level = Some(RuleLevel::Constraint);
+            r.scope = Some(RuleScope::Project);
+        });
+    }
+
     fn add(&self, session: &str, quote: &str, title: &str, level: RuleLevel, scope: RuleScope) {
         self.flag(session, RuleOp::Add, |r| {
             r.quote = Some(quote.into());
@@ -185,4 +195,58 @@ fn subagents_see_constraints_and_write_nothing() {
     let note = out["additionalContext"].as_str().unwrap();
     assert!(note.contains("当前为子任务") && note.contains("R1 v1 接口鉴权"), "{note}");
     assert_eq!(store.load_active_state().unwrap().by_host_key.len(), before);
+}
+
+// S25, S26
+#[test]
+fn host_notices_are_not_stored_and_mid_run_messages_are() {
+    let fx = fixture();
+    let main = fx.main.clone();
+    let send = |event: &str, prompt: &str| {
+        let payload = serde_json::json!({"cwd": main.display().to_string(), "session_id": "c", "prompt": prompt});
+        handle_hook(&fx.cfg, "claude", event, &payload).unwrap()
+    };
+    send("session_start", "");
+    send("user_prompt", "以后都用中文。");
+    let note = "<task-notification>\n<task-id>b1</task-id>\n</task-notification>";
+    assert_eq!(send("user_prompt", note), serde_json::json!({}));
+    send("user_prompt", &format!("{note}\n这个先停掉"));
+
+    let store = ProjectStore::new(&fx.cfg.memory_root, "app", "App");
+    fx.add_as("claude:c", "以后都用中文", "用中文");
+    assert_eq!(send("user_message", "拿不准的不准开工"), serde_json::json!({}), "nothing can be injected mid-run");
+    assert!(send("user_prompt", "继续").to_string().contains("R1"), "the change is still delivered at the next turn");
+    let rel = store.load_index_meta().unwrap().sessions[0].raw_rel_path.clone();
+    let session = tbrain_core::storage::read_and_parse_session(&store.root.join(rel)).unwrap();
+    let said: Vec<_> = session.blocks.iter().map(|b| b.content.lines().last().unwrap()).collect();
+    assert_eq!(said, ["以后都用中文。", "这个先停掉", "拿不准的不准开工", "继续"]);
+}
+
+// S27: files written by 2.7.1 and earlier.
+#[test]
+fn notices_stored_by_older_versions_are_recognised_on_read() {
+    use tbrain_core::search::{list_sessions, read_memory, search_memory, ListRequest, ReadRequest, SearchRequest};
+    let fx = fixture();
+    let store = ProjectStore::new(&fx.cfg.memory_root, "app", "App");
+    let note = "<task-notification>\n<summary>编译完成</summary>\n</task-notification>";
+    let now = chrono::Utc::now();
+    for text in ["先编译一下", note] {
+        store.append_message("claude", "old", "user", text, now).unwrap();
+    }
+    store.append_message("claude", "old", "assistant", "编译完成了", now).unwrap();
+    let file = store.root.join(&store.load_index_meta().unwrap().sessions[0].raw_rel_path);
+    let before = fs::read(&file).unwrap();
+
+    let info = &list_sessions(&store, &ListRequest::default()).unwrap().sessions[0];
+    assert_eq!((info.total_blocks, info.user_blocks, info.assistant_blocks), (3, 1, 1));
+    let found = search_memory(&store, &SearchRequest { query: "编译".into(), vector: "off".into(), ..Default::default() }).unwrap();
+    let text = serde_json::to_string(&found).unwrap();
+    assert!(!text.contains("task-notification"), "{text}");
+    let read = |role: &str| {
+        let target = info.session_id.clone();
+        read_memory(&store, &ReadRequest { target, role: role.into(), ..Default::default() }).unwrap().content
+    };
+    assert!(!read("user").contains("编译完成"));
+    assert!(read("all").contains("编译完成</summary>"), "nothing is hidden from a full read");
+    assert_eq!(fs::read(&file).unwrap(), before, "stored words never change");
 }

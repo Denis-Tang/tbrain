@@ -320,6 +320,12 @@ fn pieces(text: &str, limit: usize) -> Vec<((usize, usize), usize)> {
     out
 }
 
+/// `end`, or one character later when the cut separates two Chinese characters.
+fn word_end(text: &str, end: usize) -> usize {
+    let next = text[end..].chars().next().filter(|c| is_cjk(*c));
+    next.filter(|_| text[..end].ends_with(is_cjk)).map_or(end, |c| end + c.len_utf8())
+}
+
 /// Word statistics over the passages of one speaker.
 #[derive(Default)]
 struct Stats {
@@ -460,7 +466,8 @@ fn rule_notes(meta: &IndexMeta) -> HashMap<(String, String), RuleNote> {
     let mut titles = Vec::new();
     for rule in &meta.rules {
         let scope = rule.worktree.as_deref().map(|w| format!("，仅工作树 {w}")).unwrap_or_default();
-        let label = format!("规则 {} v{} 现行{scope}：{}", rule.id, rule.version, rule.text);
+        let state = if meta.is_doubtful(&rule.id) { "变更记录有损坏，可能已改" } else { "现行" };
+        let label = format!("规则 {} v{} {state}{scope}：{}", rule.id, rule.version, rule.text);
         if let Some(key) = add(&rule.source_ref, label) {
             titles.push((key, (rule.text.clone(), rule.quote.clone().unwrap_or_default())));
         }
@@ -492,16 +499,21 @@ fn load_sessions(
                 continue;
             }
             let first = passages.len();
+            let in_window = clock.in_window(block, &block.content);
             for (range, lines) in pieces(&block.content, piece_chars) {
-                let text = &block.content[range.0..range.1];
+                // Unpunctuated Chinese can only be cut inside a word; that word counts for the first piece.
+                let text = &block.content[range.0..word_end(&block.content, range.1)];
                 passages.push(Passage {
                     block: index,
                     range,
                     line: span.line + 1 + lines,
                     terms: Terms::new(text, query),
                     title_terms: HashSet::new(),
-                    in_window: clock.in_window(block, text),
+                    in_window,
                 });
+            }
+            if passages.len() == first {
+                continue; // An empty message has nothing to show.
             }
             for (title, quote) in notes.get(&(path.clone(), block.block_id.clone())).iter().flat_map(|n| &n.current) {
                 let ids = Terms::new(title, query).counts.into_keys();
@@ -926,7 +938,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
 
     // Vectors only when the words of the query find nothing.
     let text_sessions: HashSet<usize> = pool.iter().map(|e| e.session).collect();
-    let chinese: Vec<&usize> = query.terms.iter().filter(|(t, _)| t.chars().all(is_cjk)).map(|(_, id)| id).collect();
+    let chinese: Vec<&usize> = query.terms.iter().filter(|(t, _)| t.chars().count() > 1 && t.chars().all(is_cjk)).map(|(_, id)| id).collect();
     let absent = |id: &usize| !pool.iter().any(|e| e.terms.contains(id));
     let reason = if request.vector != "auto" || time_only || strict {
         None
@@ -988,12 +1000,15 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         fill_page(&mut page, &mut pool, &seen, limit, per_session, snippet);
         if spare > 0 {
             page.left += spare;
+            let place = |s: usize, p: usize| (s, sessions[s].passages[p].block);
             let fresh: Vec<_> = meaning.iter().copied()
-                .filter(|&(s, p)| !pool.iter().any(|e| e.shown && (e.session, e.passage) == (s, p)))
+                .filter(|&(s, p)| !pool.iter().any(|e| e.shown && message(e) == place(s, p)))
                 .collect();
             let cap = page.shared_cap(&fresh, page.left, snippet);
             for (s, p) in fresh {
                 if page.add(s, p, cap, true) {
+                    // Counts as shown: a later page must not repeat it for a word it also holds.
+                    pool.iter_mut().filter(|e| message(e) == place(s, p)).for_each(|e| e.shown = true);
                     vector.as_mut().expect("noted").added += 1;
                 }
             }

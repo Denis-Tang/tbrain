@@ -1,4 +1,4 @@
-//! docs/SEARCH.md, cases Q01-Q10.
+//! docs/SEARCH.md, cases Q01-Q12.
 use std::collections::HashSet;
 use tbrain_core::search::{render_text, search_memory, SearchRequest, SearchResult, SearchWindow, SEARCH_JSON_BUDGET};
 use tbrain_core::storage::{parse_flexible_timestamp, LongTermRule, ProjectStore, RetiredRule};
@@ -198,5 +198,26 @@ fn q10_the_page_stays_inside_its_budget() {
             // `search` checks the size.
             search(&store, SearchRequest { query: "库存 quoted 同步 昨天".into(), limit, page, ..Default::default() });
         }
+    }
+}
+
+#[test]
+fn q11_an_emptied_message_behind_a_rule_does_not_break_searching() {
+    let (_tmp, store) = store_with(&[("a", 1, "user", "不要调第三方的东西"), ("b", 2, "user", "外部接口先放着")]);
+    let path = store.load_index_meta().unwrap().sessions.iter().find(|s| s.date.ends_with("01")).unwrap().raw_rel_path.clone();
+    let mut meta = store.load_index_meta().unwrap();
+    meta.rules.push(LongTermRule { id: "R1".into(), text: "禁止外部接口".into(), source_ref: format!("{path}#U1"), version: 1, ..Default::default() });
+    store.write_index_and_meta(&meta).unwrap();
+    let file = store.root.join(&path);
+    std::fs::write(&file, std::fs::read_to_string(&file).unwrap().replace("不要调第三方的东西", "")).unwrap();
+    assert_eq!(windows(&ask(&store, "外部接口"))[0].excerpt, "外部接口先放着");
+}
+
+#[test]
+fn q12_a_word_is_found_wherever_a_long_message_is_cut() {
+    for before in 1195..1205 {
+        let text = format!("{}库存{}", "好".repeat(before), "的".repeat(100));
+        let (_tmp, store) = store_with(&[("a", 1, "user", &text)]);
+        assert_eq!(ask(&store, "库存").user_messages.matched, 1, "{before}");
     }
 }

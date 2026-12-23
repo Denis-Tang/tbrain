@@ -14,6 +14,9 @@ pub struct MemoryRules {
     pub project: ProjectConfig,
     pub rules: Vec<LongTermRule>,
     pub sessions: Vec<SessionIndexEntry>,
+    /// Empty unless decisions could not be read (docs/MEMORY_RULES.md §4).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub damage: String,
 }
 
 fn memory_project<'a>(cfg: &'a TbrainConfig, project_id: &str) -> Result<&'a ProjectConfig> {
@@ -27,7 +30,7 @@ pub fn resolve_memory_rules(cfg: &TbrainConfig, project_id: &str) -> Result<Memo
     let project = memory_project(cfg, project_id)?;
     let store = ProjectStore::new(&cfg.memory_root, &project.id, &project.name);
     let meta = store.load_index_meta()?;
-    Ok(MemoryRules { project: project.clone(), rules: meta.rules, sessions: meta.sessions })
+    Ok(MemoryRules { project: project.clone(), damage: damage_note(&meta), rules: meta.rules, sessions: meta.sessions })
 }
 
 /// One entry of the rule history. Replaying all decisions in `at` order with
@@ -85,8 +88,15 @@ pub(crate) fn apply_decision(meta: &mut IndexMeta, decision: &Decision) {
         }
     }
     fn activate(meta: &mut IndexMeta, rule: &LongTermRule) {
-        meta.rules.retain(|old| old.id != rule.id);
-        meta.rules.push(rule.clone());
+        let mut rule = rule.clone();
+        // 2.7 revises rules without knowing about repeats: what was counted stays counted.
+        if let Some(at) = meta.rules.iter().position(|old| old.id == rule.id) {
+            let mut repeats = meta.rules.remove(at).repeats;
+            repeats.retain(|r| rule.repeats.iter().all(|known| known.source_ref != r.source_ref));
+            repeats.append(&mut rule.repeats);
+            rule.repeats = repeats;
+        }
+        meta.rules.push(rule);
     }
     // A version that has already been retired never comes back, whatever order equal or
     // skewed timestamps put the decisions in.
@@ -98,8 +108,8 @@ pub(crate) fn apply_decision(meta: &mut IndexMeta, decision: &Decision) {
         RuleAction::Replace { retired, rule } if superseded(meta, rule) => retire(meta, retired),
         RuleAction::Add { rule } => activate(meta, rule),
         RuleAction::Replace { retired, rule } => {
-            retire(meta, retired);
             activate(meta, rule);
+            retire(meta, retired);
         }
         RuleAction::Revoke { retired } => retire(meta, retired),
         RuleAction::Repeat { id, repeat } => {
@@ -112,11 +122,23 @@ pub(crate) fn apply_decision(meta: &mut IndexMeta, decision: &Decision) {
     }
 }
 
+/// Says which rules may be out of date because a change to them cannot be read.
+pub(crate) fn damage_note(meta: &IndexMeta) -> String {
+    meta.damaged.iter().map(|d| {
+        let what = match (d.whole_file, d.rules.is_empty()) {
+            (true, _) => "整个文件读不出来或会话编号重复，里面若有规则变更就没有生效".to_string(),
+            (false, true) => "有一行规则决定读不出来，看不出涉及哪条规则".to_string(),
+            (false, false) => format!("有一行规则决定读不出来，涉及 {}：可能已被修改或撤销，用到前先向用户确认", d.rules.join("、")),
+        };
+        format!("\n【规则记录有损坏】{}：{what}。修好后运行 `reindex --write`。", d.file)
+    }).collect()
+}
+
 /// Every current rule with the user's own words, for `tbrain rules`.
 pub fn render_rules_text(cfg: &TbrainConfig, memory: &MemoryRules) -> String {
     let project = &memory.project;
     let store = ProjectStore::new(&cfg.memory_root, &project.id, &project.name);
-    let mut out = format!("{} · 现行长期规则 {} 条\n", project.name, memory.rules.len());
+    let mut out = format!("{} · 现行长期规则 {} 条{}\n", project.name, memory.rules.len(), memory.damage);
     for rule in memory.rules.iter().rev() {
         let scope = rule.worktree.as_deref().map_or("全项目".to_string(), |w| format!("仅工作树 {w}"));
         let (words, cut) = evidence_excerpt(&store, rule, EXCERPT_CHARS);

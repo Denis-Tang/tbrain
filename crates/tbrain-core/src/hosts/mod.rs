@@ -111,6 +111,10 @@ fn mark_stale_exe(mut st: HostStatus, exe_path: &Path) -> HostStatus {
     if !references_current {
         st.status = "stale".into();
         st.detail = format!("钩子仍指向旧位置的 tbrain.exe，需要重新接通到 {}", raw);
+    } else if st.host == "pi" && st.config_paths.iter().any(|p| fs::read_to_string(p).is_ok_and(|text| text != pi_extension_source(&raw))) {
+        // An upgrade replaces tbrain.exe but not the extension, which decides what Pi records.
+        st.status = "stale".into();
+        st.detail = "Pi 扩展是旧版本写的（或被改过），新功能不会生效，需要重新接通".into();
     }
     st
 }
@@ -912,5 +916,26 @@ mod tests {
         let arr = doc["hooks"]["SessionStart"].as_array().unwrap();
         assert_eq!(arr.len(), 1);
         assert!(arr[0].to_string().contains("orca"));
+    }
+
+    #[test]
+    fn a_pi_extension_from_an_older_version_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exe, ext) = (dir.path().join("tbrain.exe"), dir.path().join("tbrain-v2.ts"));
+        fs::write(&exe, "").unwrap();
+        let current = pi_extension_source(&exe.display().to_string());
+        for (text, status) in [(current.clone(), "connected"), (current.replace("message_end", "x"), "stale")] {
+            fs::write(&ext, text).unwrap();
+            let st = HostStatus {
+                host: "pi".into(),
+                display_name: "Pi".into(),
+                connected: true,
+                status: "connected".into(),
+                detail: String::new(),
+                reload_hint: String::new(),
+                config_paths: vec![ext.display().to_string()],
+            };
+            assert_eq!(mark_stale_exe(st, &exe).status, status);
+        }
     }
 }

@@ -169,18 +169,26 @@ pub fn apply_rule_request(cfg: &TbrainConfig, req: &RuleRequest) -> Result<RuleO
     let title = req.title.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string)
         .or_else(|| target.as_ref().map(|r| r.text.clone()));
 
-    // 4. A constraint is only retired, downgraded or narrowed on new user words.
+    // 4. The user's later words win: nothing said before the rule was last stated can change it.
+    let said = |at: Option<&str>| at.and_then(parse_flexible_timestamp);
+    let last_stated = target.as_ref().and_then(|r| {
+        r.repeats.iter().map(|again| said(Some(&again.evidence_at))).chain([said(r.evidence_at.as_deref())]).flatten().max()
+    });
+    let outdated = said(evidence_at.as_deref()).zip(last_stated).is_some_and(|(new, last)| new < last);
+    if let Some(old) = target.as_ref().filter(|r| outdated && req.op != RuleOp::Repeat && !req.reuse_evidence && source_ref != r.source_ref) {
+        bail!(
+            "这句话比 {} 现有的依据（或用户最近一次重申）更早，不能用来修改或撤销它。请引用用户后来说的话；只纠正记错的标题、级别或范围，用 --reuse-evidence。",
+            old.id
+        );
+    }
+    // A constraint is only retired, downgraded or narrowed on new user words.
     if let Some(old) = target.as_ref().filter(|r| r.level == RuleLevel::Constraint) {
         let weakens = match req.op {
             RuleOp::Retire => true,
             RuleOp::Repeat => false,
             _ => level != Some(RuleLevel::Constraint) || (worktree.is_some() && worktree != old.worktree),
         };
-        // Words from before the constraint was stated cannot be about lifting it.
-        let earlier = evidence_at.as_deref().and_then(parse_flexible_timestamp)
-            .zip(old.evidence_at.as_deref().and_then(parse_flexible_timestamp))
-            .is_some_and(|(new, old)| new < old);
-        if weakens && (source_ref == old.source_ref || earlier) {
+        if weakens && source_ref == old.source_ref {
             bail!(
                 "{} 是硬约束：撤销、降级或缩小范围必须以用户的新消息为依据，不能沿用原依据或更早的话。请先向用户确认，再引用用户的回答。",
                 old.id
@@ -210,6 +218,17 @@ pub fn apply_rule_request(cfg: &TbrainConfig, req: &RuleRequest) -> Result<RuleO
                 bail!(
                     "已有同名规则 {} v{}「{}」。用户只是又强调或纠正了一次，用 --op repeat --target {}；要求本身有变化，用 --op supersede --target {} --base-version {}",
                     existing.id, existing.version, existing.text, existing.id, existing.id, existing.version
+                );
+            }
+            // Words that already gave way to later ones do not come back as a new rule.
+            let gone = meta.retired_rules.iter().find(|r| {
+                r.source_ref == source_ref && collapse_whitespace(&r.text).to_lowercase() == collapse_whitespace(&title).to_lowercase()
+            });
+            if let Some(gone) = gone {
+                let state = if gone.superseded_by.is_some() { "已被新版本取代" } else { "已撤销" };
+                bail!(
+                    "这句话记过规则 {} v{}「{}」，后来{state}（{}），不能再当作新要求。用户要恢复它，请引用用户后来说的话。",
+                    gone.id, gone.version, gone.text, gone.reason.as_deref().unwrap_or_default()
                 );
             }
             RuleAction::Add {

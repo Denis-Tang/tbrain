@@ -30,6 +30,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// 旧命令，已移除：只为不挡住旧版 Git 钩子（verify || exit 1）里的提交
+    #[command(hide = true)]
+    Verify {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        _args: Vec<String>,
+    },
     /// 只读汇总最近 N 天的本地使用日志
     Usage {
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..))]
@@ -295,6 +301,7 @@ fn with_usage(
 fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Commands::Verify { .. } => eprintln!("`tbrain verify` 已移除；这个 Git 钩子可以删掉"),
         Commands::Usage { days, json } => {
             let summary = summarize(days)?;
             if json {

@@ -276,7 +276,7 @@ fn startup_note(
         "用户提出、修改或取消长期要求，或纠正你违反了要求时，用 flag 记录（依据是用户原话）：\n\
          新增 `{command} flag --project \"{id}\" --host-key \"{host_key}\" --op add --level constraint|principle|decision --scope project|worktree --title \"<短标题>\" --quote \"<原话片段>\"`\n\
          修改或撤销加 `--op supersede|retire --target R<n> --base-version <当前版本>`；只纠正记错的标题、级别或范围时用 `--reuse-evidence` 代替 `--quote`。\n\
-         用户又强调或纠正一条已有规则时不要新增，用 `--op repeat --target R<n> --quote \"<原话片段>\"` 记一次。用户的指令与上面的硬约束冲突时，先向用户确认是否修改或撤销该约束。"
+         用户因为你没做到而再次强调或纠正一条已有规则时不要新增，用 `--op repeat --target R<n> --quote \"<原话片段>\"` 记一次；布置任务时顺带提到规则不用记。用户的指令与上面的硬约束冲突时，先向用户确认是否修改或撤销该约束。"
     ));
 
     lines.push(format!(
@@ -394,6 +394,7 @@ pub(crate) fn render_rules(store: &ProjectStore, project: &ProjectConfig, meta: 
         let titles: Vec<_> = principles.iter().map(|r| format!("{} {}{}", r.id, r.text, r.repeat_note())).collect();
         out.push_str(&format!("\n【长期原则】{}（原话用 `rules` 或 `read` 查看）", titles.join("；")));
     }
+    out.push_str(&crate::rules::damage_note(meta));
     if often {
         out.push_str("\n标明“重复纠正”的规则光靠提醒没有管住：动手前先逐条核对；能自动检查的，向用户提议在项目里加测试或检查脚本。");
     }

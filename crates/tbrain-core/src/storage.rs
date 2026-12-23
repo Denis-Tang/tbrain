@@ -271,36 +271,41 @@ impl ProjectStore {
     pub fn ensure_initialized(&self) -> Result<()> {
         fs::create_dir_all(self.root.join("sessions"))?;
         fs::create_dir_all(self.root.join("state"))?;
-        let stored = self.stored_index_meta()?;
-        if self.index_path().exists() && stored.is_some() {
+        // The index is derived from the sessions: put back what is lost or unreadable.
+        let (meta, complete) = self.index_meta_or_rebuilt()?;
+        if self.index_path().exists() && complete {
             return Ok(());
         }
-        // The index is derived from the sessions: put back what is lost or unreadable.
-        let meta = match stored {
-            Some(meta) => meta,
-            None => {
-                let path = self.index_meta_path();
-                if path.exists() {
-                    let name = format!("index_meta.json.bad-{}", Utc::now().format("%Y%m%dT%H%M%S%fZ"));
-                    fs::copy(&path, path.with_file_name(name))?;
-                }
-                crate::reindex::rebuild(self)?
-            }
-        };
+        let path = self.index_meta_path();
+        if !complete && path.exists() {
+            let name = format!("index_meta.json.bad-{}", Utc::now().format("%Y%m%dT%H%M%S%fZ"));
+            fs::copy(&path, path.with_file_name(name))?;
+        }
         self.write_index_and_meta(&meta)
     }
 
     pub fn load_index_meta(&self) -> Result<IndexMeta> {
-        match self.stored_index_meta()? {
-            Some(meta) => Ok(meta),
-            None => crate::reindex::rebuild(self),
+        Ok(self.index_meta_or_rebuilt()?.0)
+    }
+
+    /// The stored index when it is usable and lists every session file, else one completed from
+    /// the sessions; and whether the stored one was good.
+    fn index_meta_or_rebuilt(&self) -> Result<(IndexMeta, bool)> {
+        let stored = self.stored_index_meta()?;
+        let files = crate::reindex::session_files(self)?.len();
+        match stored {
+            Some(meta) if files <= meta.sessions.len() + meta.damaged.iter().filter(|d| d.whole_file).count() => Ok((meta, true)),
+            stored => Ok((crate::reindex::rebuild(self, stored.unwrap_or_default())?, false)),
         }
     }
 
-    /// The index file as stored; `None` when it is missing or not readable as an index.
+    /// The index file as stored; `None` when it is missing or not an index. Every version has
+    /// written all three lists, so `{}` is damage, not an empty project.
     fn stored_index_meta(&self) -> Result<Option<IndexMeta>> {
         match fs::read(self.index_meta_path()) {
-            Ok(raw) => Ok(serde_json::from_slice(&raw).ok()),
+            Ok(raw) => Ok(serde_json::from_slice::<serde_json::Value>(&raw).ok()
+                .filter(|v| ["rules", "sessions", "retired_rules"].iter().all(|key| v[key].is_array()))
+                .and_then(|v| serde_json::from_value(v).ok())),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err.into()),
         }
@@ -408,10 +413,11 @@ impl ProjectStore {
             blocks: Vec::new(),
             original: None,
         };
+        // Loaded first: with the new file on disk the index would look incomplete.
+        let mut meta = self.load_index_meta()?;
         atomic_write(&abs_path, render_session_markdown(&parsed).as_bytes())?;
 
         // Register in INDEX.md session list immediately so it is discoverable.
-        let mut meta = self.load_index_meta()?;
         let mut entry = parsed.index_entry(rel_path.clone());
         entry.recorded_at = Some(Utc::now().to_rfc3339());
         meta.sessions.insert(0, entry);
@@ -607,6 +613,27 @@ pub struct IndexMeta {
     pub sessions: Vec<SessionIndexEntry>,
     #[serde(default)]
     pub retired_rules: Vec<RetiredRule>,
+    /// What a rebuild could not read. Rules it may have changed are not certain to be current.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub damaged: Vec<Damage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Damage {
+    /// Relative to the project's memory directory.
+    pub file: String,
+    /// Rules named in the unreadable decision, as far as can be told.
+    #[serde(default)]
+    pub rules: Vec<String>,
+    /// The whole file is unusable, not one decision line in it.
+    #[serde(default)]
+    pub whole_file: bool,
+}
+
+impl IndexMeta {
+    pub fn is_doubtful(&self, rule_id: &str) -> bool {
+        self.damaged.iter().any(|d| d.rules.iter().any(|id| id == rule_id))
+    }
 }
 
 pub fn render_index_markdown(project_name: &str, meta: &IndexMeta) -> String {

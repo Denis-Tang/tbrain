@@ -18,10 +18,12 @@ pub fn is_host_notice(host: &str, text: &str) -> bool {
         }
         return rest.is_empty();
     }
-    // Sent by Claude Code itself when a usage limit resets.
-    rest.starts_with("Your claude.ai usage limit has reset. Continue the task you were working on when the limit was reached")
-        && !rest.contains('\n')
+    rest == LIMIT_RESET
 }
+
+/// Sent by Claude Code itself when a usage limit resets. Compared whole: a wording not seen yet is
+/// kept as the user's, which loses nothing.
+const LIMIT_RESET: &str = "Your claude.ai usage limit has reset. Continue the task you were working on when the limit was reached; do not repeat work that is already complete.";
 
 #[cfg(test)]
 mod tests {
@@ -36,6 +38,8 @@ mod tests {
         assert!(!is_host_notice("claude", &format!("{NOTE}\n这个任务先停掉")));
         assert!(!is_host_notice("claude", &format!("看一下这个 {NOTE}")));
         assert!(!is_host_notice("claude", "<task-notification> 没有闭合"));
+        assert!(is_host_notice("claude", LIMIT_RESET));
+        assert!(!is_host_notice("claude", &format!("{} 另外先别动数据库", LIMIT_RESET)));
         assert!(!is_host_notice("pi", NOTE), "only Claude Code sends these");
         assert!(!is_host_notice("claude", "<pasted_content id=\"1\">以后都用中文</pasted_content>"));
     }

@@ -204,3 +204,29 @@ fn sessions_in_a_wide_time_window_are_ranked_by_meaning_and_open_on_the_match() 
     assert!(r.hits[0].windows[0].by_meaning, "{:?}", lines(&r));
     assert!(r.hits[0].windows[0].excerpt.contains("login page timed out"), "{:?}", r.hits[0].windows[0].excerpt);
 }
+
+#[test]
+fn a_message_found_by_meaning_is_not_repeated_on_a_later_page() {
+    let (_tmp, store) = store_with("once", &[
+        ("a", "Miso miso miso eats."),
+        ("b", "The login page timed out, says Miso."),
+    ]);
+    let (_, e) = embedder(false);
+    let mut seen = Vec::new();
+    for page in 1..=3 {
+        let r = search_memory(&store, &SearchRequest {
+            query: "登录 超时 Miso".into(), limit: 1, max_windows: 1, page, embedder: Some(e.clone()), ..Default::default()
+        }).unwrap();
+        seen.extend(r.hits.iter().flat_map(|h| h.windows.iter().map(|w| (h.session_id.clone(), w.block_id.clone()))));
+    }
+    let distinct: std::collections::HashSet<_> = seen.iter().collect();
+    assert_eq!((seen.len(), distinct.len()), (2, 2), "{seen:?}");
+}
+
+#[test]
+fn a_single_chinese_character_does_not_trigger() {
+    let (_tmp, store) = english_memory("single");
+    let (calls, e) = embedder(false);
+    assert!(search(&store, "Miso 猫", Some(e), "auto").vector.is_none());
+    assert_eq!(calls.calls.load(Ordering::SeqCst), 0);
+}

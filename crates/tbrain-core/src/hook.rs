@@ -61,6 +61,53 @@ mod tests {
         assert!(!is_follow_up_invocation("user_prompt", &json!({ "invocationNum": 3 })));
     }
 
+    // S36
+    #[test]
+    fn messages_added_while_antigravity_works_are_stored_at_the_end_of_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = TbrainConfig::default();
+        cfg.role_policy.ignore_subprocesses = false;
+        cfg.memory_root = dir.path().join("memory");
+        let repo = dir.path().join("repo").display().to_string();
+        let project = cfg.upsert_project("Demo".into(), vec![repo.clone()]);
+        let store = ProjectStore::new(&cfg.memory_root, &project.id, &project.name);
+        let log = dir.path().join("transcript.jsonl");
+        let mut rows = Vec::new();
+        let mut say = |minute: u32, kind: &str, text: &str| {
+            let user = kind == "USER_INPUT";
+            let content = if user { format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>") } else { text.into() };
+            rows.push(json!({ "type": kind, "source": if user { "USER_EXPLICIT" } else { "MODEL" }, "content": content,
+                "created_at": format!("2026-12-01T08:{minute:02}:00Z") }).to_string());
+            let cut: Vec<String> = rows.iter().map(|row| row.replace("结尾", "<truncated>")).collect();
+            fs::write(&log, cut.join("\n")).unwrap();
+            fs::write(dir.path().join("transcript_full.jsonl"), rows.join("\n")).unwrap();
+        };
+        let hook = |event: &str, minute: u32, extra: Value| {
+            let mut payload = json!({ "cwd": repo, "session_id": "s", "timestamp": format!("2026-12-01T08:{minute:02}:01Z"),
+                "transcriptPath": log.display().to_string() });
+            payload.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            handle_hook(&cfg, "antigravity", event, &payload).unwrap();
+        };
+        let long = format!("{}结尾", "长".repeat(250));
+        say(0, "USER_INPUT", "登记之前说的");
+        say(1, "USER_INPUT", "换个配色");
+        hook("pre_invocation", 1, json!({ "invocationNum": 0, "lastUserInput": "换个配色" }));
+        say(2, "USER_INPUT", "忘记说了，只换蓝色");
+        say(3, "USER_INPUT", &long);
+        hook("pre_invocation", 3, json!({ "invocationNum": 4 }));
+        say(4, "PLANNER_RESPONSE", "好了");
+        hook("stop", 4, json!({}));
+        hook("stop", 5, json!({}));
+        say(6, "USER_INPUT", "换个配色");
+        hook("pre_invocation", 6, json!({ "invocationNum": 0, "lastUserInput": "换个配色" }));
+        say(7, "PLANNER_RESPONSE", "又换了");
+        hook("stop", 7, json!({}));
+        let path = store.root.join(&store.load_index_meta().unwrap().sessions[0].raw_rel_path);
+        let blocks: Vec<_> = crate::storage::read_and_parse_session(&path).unwrap().blocks.into_iter().map(|b| (b.block_id, b.content)).collect();
+        let expected = [("U1", "换个配色"), ("U2", "忘记说了，只换蓝色"), ("U3", &long), ("A3", "好了"), ("U4", "换个配色"), ("A4", "又换了")];
+        assert_eq!(blocks, expected.map(|(id, text)| (id.to_string(), text.to_string())));
+    }
+
     #[test]
     fn reads_last_antigravity_planner_reply_from_transcript() {
         let dir = tempfile::tempdir().unwrap();
@@ -201,6 +248,11 @@ fn handle_project_hook(
             Ok((String::new(), 0))
         }
         "stop" | "session_end" => {
+            if host.eq_ignore_ascii_case("antigravity") {
+                for (text, at) in unrecorded_antigravity_messages(&store, &host_session_id, payload)? {
+                    store.append_message_from(host, &host_session_id, "user", &text, at, origin.as_ref())?;
+                }
+            }
             // 1. Direct assistant reply from payload if provided
             let reply = extract_assistant_reply(payload);
             if !reply.is_empty() {
@@ -564,6 +616,62 @@ fn extract_transcript_path(payload: &Value) -> Option<String> {
         }
     }
     None
+}
+
+/// Antigravity tells hooks of a user message only when it starts a turn. What the user added while
+/// the agent worked is in the transcript: the messages since the last stored reply that are not
+/// stored yet, in order.
+fn unrecorded_antigravity_messages(
+    store: &ProjectStore,
+    host_session_id: &str,
+    payload: &Value,
+) -> Result<Vec<(String, DateTime<Utc>)>> {
+    let state = store.load_active_state()?;
+    let Some(rec) = state.by_host_key.get(&format!("antigravity:{host_session_id}")) else {
+        return Ok(Vec::new());
+    };
+    let Some(path) = extract_transcript_path(payload).map(std::path::PathBuf::from) else {
+        return Ok(Vec::new());
+    };
+    // transcript.jsonl cuts long messages short; the full copy is next to it.
+    let full = path.with_file_name("transcript_full.jsonl");
+    let Ok(raw) = fs::read(&full).or_else(|_| fs::read(&path)) else {
+        return Ok(Vec::new());
+    };
+    let session = crate::storage::read_and_parse_session(&store.root.join(&rec.session_rel_path))?;
+    let replied = session.blocks.iter().rposition(|b| b.role == "assistant");
+    let since = replied
+        .and_then(|at| parse_flexible_timestamp(&session.blocks[at].timestamp))
+        // The first message is written down a moment after it was sent.
+        .or_else(|| parse_flexible_timestamp(&session.started_at).map(|t| t - chrono::Duration::seconds(5)));
+    let key = |text: &str| crate::storage::collapse_whitespace(text).chars().take(200).collect::<String>();
+    let mut stored: Vec<String> = session.blocks[replied.map_or(0, |at| at + 1)..]
+        .iter()
+        .filter(|b| b.role == "user")
+        .map(|b| key(&b.content))
+        .collect();
+    let mut missing = Vec::new();
+    for line in String::from_utf8_lossy(&raw).lines().filter(|l| l.contains("USER_INPUT")) {
+        let Ok(row) = serde_json::from_str::<Value>(line) else { continue };
+        let field = |name: &str| row.get(name).and_then(Value::as_str).unwrap_or_default();
+        if field("type") != "USER_INPUT" || field("source") != "USER_EXPLICIT" {
+            continue;
+        }
+        let Some(at) = parse_flexible_timestamp(field("created_at")).filter(|at| since.is_none_or(|since| *at > since)) else {
+            continue;
+        };
+        let text = field("content").split_once("<USER_REQUEST>")
+            .and_then(|(_, rest)| rest.rsplit_once("</USER_REQUEST>"))
+            .map_or("", |(text, _)| text.trim());
+        if text.is_empty() {
+            continue;
+        }
+        match stored.iter().position(|known| *known == key(text)) {
+            Some(known) => drop(stored.remove(known)),
+            None => missing.push((text.to_string(), at)),
+        }
+    }
+    Ok(missing)
 }
 
 fn read_latest_assistant_from_transcript(path: &Path) -> Option<String> {

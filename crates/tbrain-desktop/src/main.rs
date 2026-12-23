@@ -184,7 +184,7 @@ async fn save_settings(new_config: TbrainConfig) -> Result<TbrainConfig, String>
         save_config(&new_config).map_err(|e| e.to_string())?;
         for proj in &new_config.projects {
             let store = ProjectStore::new(&new_config.memory_root, &proj.id, &proj.name);
-            let _ = store.ensure_initialized();
+            let _ = store.lock().and_then(|_guard| store.ensure_initialized());
         }
         Ok(new_config)
     })
@@ -199,7 +199,7 @@ async fn add_project(name: String, path: String) -> Result<TbrainConfig, String>
         let proj = cfg.upsert_project(name, vec![path]);
         save_config(&cfg).map_err(|e| e.to_string())?;
         let store = ProjectStore::new(&cfg.memory_root, &proj.id, &proj.name);
-        store.ensure_initialized().map_err(|e| e.to_string())?;
+        store.lock().and_then(|_guard| store.ensure_initialized()).map_err(|e| e.to_string())?;
         Ok(cfg)
     })
     .await

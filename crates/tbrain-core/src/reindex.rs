@@ -23,8 +23,20 @@ pub struct Report {
     pub backups: Vec<String>,
 }
 
-/// Collect decisions in replay order and recover missing sessions in the same pass.
-fn scan(store: &ProjectStore, meta: &mut IndexMeta, report: &mut Report) -> Result<Vec<Decision>> {
+/// The index computed from the sessions alone, for when the stored one is lost or unreadable.
+/// Never fails because of one damaged file: the user's next message must still be stored and the
+/// other rules shown.
+pub(crate) fn rebuild(store: &ProjectStore) -> Result<IndexMeta> {
+    let mut meta = IndexMeta::default();
+    let mut report = Report { mode: Mode::Write, decisions: vec![], differences: vec![], backups: vec![] };
+    let decisions = scan(store, &mut meta, &mut report, true)?;
+    project(&decisions, &mut meta, &mut report);
+    Ok(meta)
+}
+
+/// Collect decisions in replay order and recover missing sessions in the same pass. `lenient`
+/// skips what cannot be read instead of naming it in an error.
+fn scan(store: &ProjectStore, meta: &mut IndexMeta, report: &mut Report, lenient: bool) -> Result<Vec<Decision>> {
     fn visit(dir: &Path, on_file: &mut impl FnMut(&Path) -> Result<()>) -> Result<()> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -38,18 +50,25 @@ fn scan(store: &ProjectStore, meta: &mut IndexMeta, report: &mut Report) -> Resu
         }
         Ok(())
     }
-    fn push(line: &str, out: &mut Vec<Decision>) -> Result<()> {
+    let push = |line: &str, out: &mut Vec<Decision>| -> Result<()> {
         if let Some(json) = line.strip_prefix("- [DECISION] ") {
-            out.push(serde_json::from_str(json)?);
+            match serde_json::from_str(json) {
+                Ok(decision) => out.push(decision),
+                Err(_) if lenient => {}
+                Err(err) => return Err(err.into()),
+            }
         }
         Ok(())
-    }
+    };
     let mut decisions = Vec::new();
     let sessions = store.root.join("sessions");
     if sessions.try_exists()? {
         let mut indexed: BTreeSet<_> = meta.sessions.iter().map(|s| s.session_id.clone()).collect();
         visit(&sessions, &mut |path| {
-            let session = read_and_parse_session(path)?;
+            let session = match read_and_parse_session(path) {
+                Err(_) if lenient => return Ok(()),
+                session => session?,
+            };
             for line in &session.change_lines {
                 push(line, &mut decisions).with_context(|| path.display().to_string())?;
             }
@@ -85,6 +104,7 @@ fn project(decisions: &[Decision], meta: &mut IndexMeta, report: &mut Report) {
             RuleAction::Add { rule } => ("add", rule.id.as_str()),
             RuleAction::Replace { rule, .. } => ("replace", rule.id.as_str()),
             RuleAction::Revoke { retired } => ("revoke", retired.id.as_str()),
+            RuleAction::Repeat { id, .. } => ("repeat", id.as_str()),
         };
         touched.insert(id);
         apply_decision(&mut rebuilt, d);
@@ -127,13 +147,13 @@ fn backup(store: &ProjectStore, relative: &str, report: &mut Report) -> Result<(
 pub fn reindex(store: &ProjectStore, mode: Mode) -> Result<Report> {
     let _guard = if mode == Mode::Write { Some(store.lock()?) } else { None };
     let mut report = Report { mode, decisions: vec![], differences: vec![], backups: vec![] };
-    // Normal readers tolerate an unreadable index; never silently treat it as empty here.
+    // An unreadable index is replaced on the next write; here it is reported.
     let mut meta: IndexMeta = if store.index_meta_path().try_exists()? {
         serde_json::from_slice(&fs::read(store.index_meta_path())?).context("index_meta.json")?
     } else {
         IndexMeta::default()
     };
-    let decisions = scan(store, &mut meta, &mut report)?;
+    let decisions = scan(store, &mut meta, &mut report, false)?;
     project(&decisions, &mut meta, &mut report);
     let missing = !store.index_path().try_exists()? || !store.index_meta_path().try_exists()?;
     let can_rebuild = !decisions.is_empty() || !meta.sessions.is_empty();

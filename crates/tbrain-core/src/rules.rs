@@ -1,7 +1,7 @@
 use crate::config::{atomic_write, ProjectConfig, TbrainConfig};
 use crate::ruleops::{evidence_excerpt, EXCERPT_CHARS};
 use crate::storage::{
-    IndexMeta, LongTermRule, ProjectStore, RetiredRule,
+    IndexMeta, LongTermRule, ProjectStore, Repeat, RetiredRule,
     SessionIndexEntry,
 };
 use anyhow::{anyhow, Result};
@@ -26,7 +26,6 @@ fn memory_project<'a>(cfg: &'a TbrainConfig, project_id: &str) -> Result<&'a Pro
 pub fn resolve_memory_rules(cfg: &TbrainConfig, project_id: &str) -> Result<MemoryRules> {
     let project = memory_project(cfg, project_id)?;
     let store = ProjectStore::new(&cfg.memory_root, &project.id, &project.name);
-    store.ensure_initialized()?;
     let meta = store.load_index_meta()?;
     Ok(MemoryRules { project: project.clone(), rules: meta.rules, sessions: meta.sessions })
 }
@@ -49,6 +48,8 @@ pub(crate) enum RuleAction {
     Add { rule: LongTermRule },
     Revoke { retired: RetiredRule },
     Replace { retired: RetiredRule, rule: LongTermRule },
+    /// The user had to say rule `id` again.
+    Repeat { id: String, repeat: Repeat },
 }
 
 impl Decision {
@@ -101,6 +102,13 @@ pub(crate) fn apply_decision(meta: &mut IndexMeta, decision: &Decision) {
             activate(meta, rule);
         }
         RuleAction::Revoke { retired } => retire(meta, retired),
+        RuleAction::Repeat { id, repeat } => {
+            if let Some(rule) = meta.rules.iter_mut().find(|rule| rule.id == *id) {
+                if rule.repeats.iter().all(|known| known.source_ref != repeat.source_ref) {
+                    rule.repeats.push(repeat.clone());
+                }
+            }
+        }
     }
 }
 
@@ -113,8 +121,8 @@ pub fn render_rules_text(cfg: &TbrainConfig, memory: &MemoryRules) -> String {
         let scope = rule.worktree.as_deref().map_or("全项目".to_string(), |w| format!("仅工作树 {w}"));
         let (words, cut) = evidence_excerpt(&store, rule, EXCERPT_CHARS);
         out.push_str(&format!(
-            "- {} v{} · {} · {scope} · {}\n  原话：「{words}」{}（出处 {}）\n",
-            rule.id, rule.version, rule.level.label(), rule.text, if cut { "（节选）" } else { "" }, rule.source_ref
+            "- {} v{} · {} · {scope}{} · {}\n  原话：「{words}」{}（出处 {}）\n",
+            rule.id, rule.version, rule.level.label(), rule.repeat_note(), rule.text, if cut { "（节选）" } else { "" }, rule.source_ref
         ));
     }
     out

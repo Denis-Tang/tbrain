@@ -323,6 +323,7 @@ function renderProjects() {
       <div class="item-row" title="${escapeHtml(r.source_ref)}">
         <span class="row-lead ${r.level === "constraint" ? "gate" : ""}">${escapeHtml(RULE_LEVEL[r.level] || r.level)}</span>
         <span class="row-text wrap">${escapeHtml(r.text)}</span>
+        ${r.repeats?.length ? `<span class="host-tag">纠正 ${r.repeats.length} 次</span>` : ""}
         <span class="host-tag">${escapeHtml(`${r.id} v${r.version}`)}</span>
       </div>`);
     const rulesSec = sectionRows(`${p.id}:rules`, ruleRows);

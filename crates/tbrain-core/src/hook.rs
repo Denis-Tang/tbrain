@@ -276,7 +276,7 @@ fn startup_note(
         "用户提出、修改或取消长期要求，或纠正你违反了要求时，用 flag 记录（依据是用户原话）：\n\
          新增 `{command} flag --project \"{id}\" --host-key \"{host_key}\" --op add --level constraint|principle|decision --scope project|worktree --title \"<短标题>\" --quote \"<原话片段>\"`\n\
          修改或撤销加 `--op supersede|retire --target R<n> --base-version <当前版本>`；只纠正记错的标题、级别或范围时用 `--reuse-evidence` 代替 `--quote`。\n\
-         用户只是重复强调或纠正已有规则时不要新增。用户的指令与上面的硬约束冲突时，先向用户确认是否修改或撤销该约束。"
+         用户又强调或纠正一条已有规则时不要新增，用 `--op repeat --target R<n> --quote \"<原话片段>\"` 记一次。用户的指令与上面的硬约束冲突时，先向用户确认是否修改或撤销该约束。"
     ));
 
     lines.push(format!(
@@ -317,15 +317,18 @@ fn deliver_startup(
     Ok(context)
 }
 
-/// Constraints and principles that apply here, most recently changed first.
+/// Constraints and principles that apply here: those the user had to repeat most, then the most
+/// recently changed.
 fn visible_rules<'a>(meta: &'a IndexMeta, worktree: Option<&str>) -> Vec<&'a LongTermRule> {
     let here = worktree.map(normalize_path_key);
-    meta.rules
+    let mut rules: Vec<_> = meta.rules
         .iter()
         .rev()
         .filter(|r| r.level != RuleLevel::Decision)
         .filter(|r| r.worktree.as_deref().is_none_or(|w| Some(normalize_path_key(w)) == here))
-        .collect()
+        .collect();
+    rules.sort_by_key(|r| std::cmp::Reverse(r.repeats.len()));
+    rules
 }
 
 fn seen_rules(rules: &[&LongTermRule]) -> Vec<SeenRule> {
@@ -353,12 +356,13 @@ fn read_command(project: &ProjectConfig, source_ref: &str) -> String {
 fn render_constraint(store: &ProjectStore, project: &ProjectConfig, rule: &LongTermRule, head: &str) -> String {
     let (excerpt, cut) = evidence_excerpt(store, rule, EXCERPT_CHARS);
     let tail = if cut { format!("（已截断，全文 {}）", read_command(project, &rule.source_ref)) } else { String::new() };
-    format!("- {head}{} v{} {}（{}）\n  原话：「{excerpt}」{tail}", rule.id, rule.version, rule.text, scope_label(rule))
+    format!("- {head}{} v{} {}（{}{}）\n  原话：「{excerpt}」{tail}", rule.id, rule.version, rule.text, scope_label(rule), rule.repeat_note())
 }
 
 /// The rules block of the startup note (docs/MEMORY_RULES.md §4).
 pub(crate) fn render_rules(store: &ProjectStore, project: &ProjectConfig, meta: &IndexMeta, worktree: Option<&str>) -> String {
     let visible = visible_rules(meta, worktree);
+    let often = visible.iter().any(|r| r.repeats.len() >= 2);
     let (constraints, principles): (Vec<_>, Vec<_>) =
         visible.into_iter().partition(|r| r.level == RuleLevel::Constraint);
     let mut out = String::from("【项目硬约束】必须遵守，以用户原话为准：");
@@ -378,8 +382,8 @@ pub(crate) fn render_rules(store: &ProjectStore, project: &ProjectConfig, meta: 
             out.push_str(&entry);
         } else {
             overflow.push(format!(
-                "- {} v{} {}（{}）原话 {}",
-                rule.id, rule.version, rule.text, scope_label(rule), read_command(project, &rule.source_ref)
+                "- {} v{} {}（{}{}）原话 {}",
+                rule.id, rule.version, rule.text, scope_label(rule), rule.repeat_note(), read_command(project, &rule.source_ref)
             ));
         }
     }
@@ -387,8 +391,11 @@ pub(crate) fn render_rules(store: &ProjectStore, project: &ProjectConfig, meta: 
         out.push_str(&format!("\n另有 {} 条硬约束因篇幅未展开原话，同样必须遵守：\n{}", overflow.len(), overflow.join("\n")));
     }
     if !principles.is_empty() {
-        let titles: Vec<_> = principles.iter().map(|r| format!("{} {}", r.id, r.text)).collect();
+        let titles: Vec<_> = principles.iter().map(|r| format!("{} {}{}", r.id, r.text, r.repeat_note())).collect();
         out.push_str(&format!("\n【长期原则】{}（原话用 `rules` 或 `read` 查看）", titles.join("；")));
+    }
+    if often {
+        out.push_str("\n标明“重复纠正”的规则光靠提醒没有管住：动手前先逐条核对；能自动检查的，向用户提议在项目里加测试或检查脚本。");
     }
     out
 }

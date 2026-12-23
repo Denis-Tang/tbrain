@@ -50,10 +50,30 @@ pub struct LongTermRule {
     /// Time of the user message at `source_ref`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_at: Option<String>,
+    /// Later user messages that had to say it again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repeats: Vec<Repeat>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Repeat {
+    pub source_ref: String,
+    pub quote: String,
+    pub evidence_at: String,
 }
 
 fn first_version() -> u32 {
     1
+}
+
+impl LongTermRule {
+    /// " · 用户已重复纠正 N 次", or nothing.
+    pub fn repeat_note(&self) -> String {
+        match self.repeats.len() {
+            0 => String::new(),
+            n => format!(" · 用户已重复纠正 {n} 次"),
+        }
+    }
 }
 
 impl Default for LongTermRule {
@@ -68,6 +88,7 @@ impl Default for LongTermRule {
             level: RuleLevel::default(),
             worktree: None,
             evidence_at: None,
+            repeats: Vec::new(),
         }
     }
 }
@@ -246,24 +267,43 @@ impl ProjectStore {
         Ok(file)
     }
 
+    /// Called under the project lock: it may write the index.
     pub fn ensure_initialized(&self) -> Result<()> {
         fs::create_dir_all(self.root.join("sessions"))?;
         fs::create_dir_all(self.root.join("state"))?;
-        if !self.index_path().exists() {
-            // Only INDEX.md lost: re-render it rather than resetting the rules behind it.
-            let meta = self.load_index_meta()?;
-            self.write_index_and_meta(&meta)?;
+        let stored = self.stored_index_meta()?;
+        if self.index_path().exists() && stored.is_some() {
+            return Ok(());
         }
-        Ok(())
+        // The index is derived from the sessions: put back what is lost or unreadable.
+        let meta = match stored {
+            Some(meta) => meta,
+            None => {
+                let path = self.index_meta_path();
+                if path.exists() {
+                    let name = format!("index_meta.json.bad-{}", Utc::now().format("%Y%m%dT%H%M%S%fZ"));
+                    fs::copy(&path, path.with_file_name(name))?;
+                }
+                crate::reindex::rebuild(self)?
+            }
+        };
+        self.write_index_and_meta(&meta)
     }
 
     pub fn load_index_meta(&self) -> Result<IndexMeta> {
-        let p = self.index_meta_path();
-        if !p.exists() {
-            return Ok(IndexMeta::default());
+        match self.stored_index_meta()? {
+            Some(meta) => Ok(meta),
+            None => crate::reindex::rebuild(self),
         }
-        let raw = fs::read_to_string(&p)?;
-        Ok(serde_json::from_str(&raw).unwrap_or_default())
+    }
+
+    /// The index file as stored; `None` when it is missing or not readable as an index.
+    fn stored_index_meta(&self) -> Result<Option<IndexMeta>> {
+        match fs::read(self.index_meta_path()) {
+            Ok(raw) => Ok(serde_json::from_slice(&raw).ok()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
     }
 
     pub fn write_index_and_meta(&self, meta: &IndexMeta) -> Result<()> {
@@ -579,8 +619,8 @@ pub fn render_index_markdown(project_name: &str, meta: &IndexMeta) -> String {
         for r in &meta.rules {
             let scope = r.worktree.as_deref().map_or("全项目".to_string(), |w| format!("仅工作树 {w}"));
             out.push_str(&format!(
-                "- **{} v{}** [{} · {scope}] {} `[来源: {} | 更新: {}]`\n",
-                r.id, r.version, r.level.label(), r.text, r.source_ref, r.updated_at
+                "- **{} v{}** [{} · {scope}{}] {} `[来源: {} | 更新: {}]`\n",
+                r.id, r.version, r.level.label(), r.repeat_note(), r.text, r.source_ref, r.updated_at
             ));
         }
         out.push('\n');

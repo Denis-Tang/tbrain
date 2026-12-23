@@ -488,3 +488,115 @@ fn an_add_with_the_title_of_an_active_rule_is_refused() {
     assert!(error.contains("已有同名规则 R1"), "{error}");
     assert_eq!(fx.store.load_index_meta().unwrap().rules.len(), 1);
 }
+
+impl Fx {
+    fn repeat(&self, session: &str, target: &str, quote: &str) -> anyhow::Result<tbrain_core::ruleops::RuleOutcome> {
+        let mut req = self.req(session, RuleOp::Repeat);
+        req.target = Some(target.into());
+        req.quote = Some(quote.into());
+        apply_rule_request(&self.cfg, &req)
+    }
+
+    fn startup(&self, session: &str) -> String {
+        let payload = serde_json::json!({ "cwd": self.cfg.projects[0].paths[0], "session_id": session });
+        let mut cfg = self.cfg.clone();
+        cfg.role_policy.ignore_subprocesses = false;
+        let out = tbrain_core::hook::handle_hook(&cfg, "codex", "session_start", &payload).unwrap();
+        out["hookSpecificOutput"]["additionalContext"].as_str().unwrap().to_string()
+    }
+}
+
+// S30
+#[test]
+fn a_correction_said_again_is_counted_once_per_message() {
+    let fx = fixture();
+    three_constraints(&fx);
+    fx.say("b", "我说过了，不要用外部 API！");
+    let done = fx.repeat("b", "R1", "不要用外部 API").unwrap();
+    assert_eq!((done.action, done.rule.version, done.rule.repeats.len()), ("repeat", 1, 1));
+    assert_eq!(done.rule.repeats[0].source_ref, format!("{}#U1", session_path(&fx, "b")));
+    let again = fx.repeat("b", "R1", "我说过了").unwrap();
+    assert_eq!((again.action, again.rule.repeats.len()), ("unchanged", 1));
+
+    // The rule's own evidence, or anything older, is not a repetition.
+    assert!(fx.repeat("a", "R1", "禁止使用外部 API").unwrap_err().to_string().contains("原依据"));
+    assert!(fx.repeat("a", "R3", "必须本地运行").is_err());
+    assert!(fx.repeat("b", "R9", "不要用外部 API").is_err());
+    let mut changes = fx.req("b", RuleOp::Repeat);
+    changes.target = Some("R1".into());
+    changes.quote = Some("不要用外部 API".into());
+    changes.title = Some("新标题".into());
+    assert!(apply_rule_request(&fx.cfg, &changes).is_err());
+    assert_eq!(fx.rule("R1").unwrap().repeats.len(), 1);
+}
+
+// S31
+#[test]
+fn repeated_corrections_survive_a_revision_and_lead_the_startup_note() {
+    let fx = fixture();
+    three_constraints(&fx);
+    for session in ["b", "c"] {
+        assert!(!fx.startup("early").contains("动手前先逐条核对"));
+        fx.say(session, "怎么又调外部 API 了？");
+        fx.repeat(session, "R1", "又调外部 API").unwrap();
+    }
+    fx.say("d", "外部 API 一律不许用，测试里也不行。");
+    fx.supersede("d", "R1", 1, "测试里也不行", "禁止外部 API，含测试").unwrap();
+    assert_eq!(fx.rule("R1").unwrap().repeats.len(), 2);
+
+    let note = fx.startup("e");
+    let (first, other) = (note.find("- R1 v2").unwrap(), note.find("- R3 v1").unwrap());
+    assert!(first < other, "{note}");
+    assert!(note.contains("用户已重复纠正 2 次") && note.contains("动手前先逐条核对"), "{note}");
+
+    let before = fx.store.load_index_meta().unwrap();
+    fs::remove_file(fx.store.index_meta_path()).unwrap();
+    reindex(&fx.store, Mode::Write).unwrap();
+    assert_eq!(fx.store.load_index_meta().unwrap().rules, before.rules);
+}
+
+// S28
+#[test]
+fn a_broken_index_is_rebuilt_and_the_broken_file_kept() {
+    let fx = fixture();
+    three_constraints(&fx);
+    fx.say("b", "本地运行这条撤掉吧。");
+    fx.retire("b", "R2", 1, "本地运行这条撤掉吧").unwrap();
+    let healthy = fx.store.load_index_meta().unwrap();
+    for (i, broken) in [Some(""), Some("{\"rules\": [{\"id\""), None].into_iter().enumerate() {
+        match broken {
+            Some(text) => fs::write(fx.store.index_meta_path(), text).unwrap(),
+            None => fs::remove_file(fx.store.index_meta_path()).unwrap(),
+        }
+        // Reading alone already sees the rules; it writes nothing.
+        assert_eq!(fx.store.load_index_meta().unwrap().rules, healthy.rules);
+        let note = fx.startup(&format!("new{i}"));
+        assert!(note.contains("- R1 v1") && note.contains("- R3 v1") && !note.contains("- R2"), "{note}");
+        let stored: tbrain_core::storage::IndexMeta =
+            serde_json::from_slice(&fs::read(fx.store.index_meta_path()).unwrap()).unwrap();
+        assert_eq!((&stored.rules, &stored.retired_rules), (&healthy.rules, &healthy.retired_rules));
+        assert_eq!(stored.sessions.len(), healthy.sessions.len() + i + 1);
+    }
+    let kept = fs::read_dir(fx.store.root.join("state")).unwrap()
+        .filter(|f| f.as_ref().unwrap().file_name().to_string_lossy().starts_with("index_meta.json.bad-"))
+        .count();
+    assert_eq!(kept, 2);
+}
+
+// S29
+#[test]
+fn one_damaged_decision_does_not_take_the_others_down() {
+    let fx = fixture();
+    three_constraints(&fx);
+    fx.say("b", "提交信息用英文。");
+    fx.add("b", "提交信息用英文", "提交信息用英文", RuleLevel::Constraint);
+    let path = fx.store.root.join(session_path(&fx, "b"));
+    let raw = fs::read_to_string(&path).unwrap();
+    fs::write(&path, raw.replace("- [DECISION] {", "- [DECISION] {{手改坏了")).unwrap();
+    fs::remove_file(fx.store.index_meta_path()).unwrap();
+    fx.say("b", "继续。");
+    let ids: Vec<_> = fx.store.load_index_meta().unwrap().rules.into_iter().map(|r| r.id).collect();
+    assert_eq!(ids, ["R1", "R2", "R3"]);
+    let error = format!("{:#}", reindex(&fx.store, Mode::Check).err().unwrap());
+    assert!(error.contains(path.file_name().unwrap().to_str().unwrap()), "{error}");
+}

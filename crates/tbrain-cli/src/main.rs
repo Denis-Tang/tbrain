@@ -51,7 +51,7 @@ enum Commands {
         /// 本会话的宿主键，见 Tbrain 启动提示；找不到该会话时报错，不改用其他会话
         #[arg(long)]
         host_key: String,
-        #[arg(long, value_parser = ["add", "supersede", "retire"])]
+        #[arg(long, value_parser = ["add", "supersede", "retire", "repeat"])]
         op: String,
         /// 用户原话中表明这项要求的一段原文（逐字）
         #[arg(long)]
@@ -354,6 +354,7 @@ fn run() -> Result<()> {
                 op: match op.as_str() {
                     "add" => RuleOp::Add,
                     "supersede" => RuleOp::Supersede,
+                    "repeat" => RuleOp::Repeat,
                     _ => RuleOp::Retire,
                 },
                 quote,
@@ -384,9 +385,11 @@ fn run() -> Result<()> {
                     "add" => format!("已新增 {} v{}（{} · {scope}）：{}", r.id, r.version, r.level.label(), r.text),
                     "supersede" => format!("已修订 {} → v{}（{} · {scope}）：{}", r.id, r.version, r.level.label(), r.text),
                     "retire" => format!("已撤销 {} v{}：{}", r.id, r.version, r.text),
-                    _ => format!("已有相同规则 {} v{}，未重复记录：{}", r.id, r.version, r.text),
+                    "repeat" => format!("已记录：{} v{} {}{}", r.id, r.version, r.text, r.repeat_note()),
+                    _ => format!("这句话已经记录在 {} v{}，未重复记录：{}", r.id, r.version, r.text),
                 };
-                writeln!(output, "{line}\n依据 {}", r.source_ref)?;
+                let source = r.repeats.last().filter(|_| outcome.action == "repeat").map_or(&r.source_ref, |again| &again.source_ref);
+                writeln!(output, "{line}\n依据 {source}")?;
             }
             Ok(())
         })?,
@@ -454,6 +457,7 @@ fn run() -> Result<()> {
                     let proj = cfg.upsert_project(name, paths);
                     save_config(&cfg)?;
                     let store = ProjectStore::new(&cfg.memory_root, &proj.id, &proj.name);
+                    let _guard = store.lock()?;
                     store.ensure_initialized()?;
                     println!("{}", serde_json::to_string_pretty(&proj)?);
                 }
@@ -488,7 +492,6 @@ fn run() -> Result<()> {
                 .find(|p| p.id == project || p.name.eq_ignore_ascii_case(&project))
                 .ok_or_else(|| anyhow::anyhow!("未找到项目: {}", project))?;
             let store = ProjectStore::new(&cfg.memory_root, &proj.id, &proj.name);
-            store.ensure_initialized()?;
             let meta = store.load_index_meta()?;
             if json {
                 println!(

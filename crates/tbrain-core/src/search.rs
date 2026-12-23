@@ -787,9 +787,10 @@ pub fn warm_vectors(store: &ProjectStore, embedder: &EmbedderRef) -> Result<(usi
     Ok((contents.len(), added))
 }
 
-/// docs/VECTOR.md: the message closest in meaning from each of the closest sessions. A failure is
+/// docs/VECTOR.md: the message closest in meaning from each of the closest sessions, leaving out
+/// those `found` by words, which have their own place in the pages. A failure is
 /// reported in the note and changes nothing else.
-fn by_meaning(store: &ProjectStore, request: &SearchRequest, reason: &str, sessions: &[Session]) -> (VectorNote, Vec<(usize, usize)>) {
+fn by_meaning(store: &ProjectStore, request: &SearchRequest, reason: &str, sessions: &[Session], found: &HashSet<(usize, usize)>) -> (VectorNote, Vec<(usize, usize)>) {
     let mut note = VectorNote { reason: reason.into(), used: false, model: None, added: 0, uncomputed: 0, note: None };
     let embedder = match request.embedder.clone().map_or_else(vector::system_embedder, Ok) {
         Ok(e) => e,
@@ -806,7 +807,7 @@ fn by_meaning(store: &ProjectStore, request: &SearchRequest, reason: &str, sessi
     for s in order {
         let mut last = None;
         for (p, passage) in sessions[s].passages.iter().enumerate() {
-            if last.replace(passage.block) != Some(passage.block) {
+            if last.replace(passage.block) != Some(passage.block) && !found.contains(&(s, passage.block)) {
                 places.push((s, p));
             }
         }
@@ -951,7 +952,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
     };
     let (mut vector, meaning) = match reason {
         Some(reason) => {
-            let (note, places) = by_meaning(store, request, reason, &sessions);
+            let (note, places) = by_meaning(store, request, reason, &sessions, &pool.iter().map(message).collect());
             (Some(note), places)
         }
         None => (None, Vec::new()),
@@ -1000,15 +1001,12 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         fill_page(&mut page, &mut pool, &seen, limit, per_session, snippet);
         if spare > 0 {
             page.left += spare;
-            let place = |s: usize, p: usize| (s, sessions[s].passages[p].block);
             let fresh: Vec<_> = meaning.iter().copied()
-                .filter(|&(s, p)| !pool.iter().any(|e| e.shown && message(e) == place(s, p)))
+                .filter(|&(s, p)| !pool.iter().any(|e| message(e) == (s, sessions[s].passages[p].block)))
                 .collect();
             let cap = page.shared_cap(&fresh, page.left, snippet);
             for (s, p) in fresh {
                 if page.add(s, p, cap, true) {
-                    // Counts as shown: a later page must not repeat it for a word it also holds.
-                    pool.iter_mut().filter(|e| message(e) == place(s, p)).for_each(|e| e.shown = true);
                     vector.as_mut().expect("noted").added += 1;
                 }
             }

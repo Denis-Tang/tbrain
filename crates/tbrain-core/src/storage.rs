@@ -292,7 +292,8 @@ impl ProjectStore {
     /// the sessions; and whether the stored one was good.
     fn index_meta_or_rebuilt(&self) -> Result<(IndexMeta, bool)> {
         let stored = self.stored_index_meta()?;
-        let files = crate::reindex::session_files(self)?.len();
+        // A folder that cannot be listed says nothing against a readable index.
+        let files = crate::reindex::session_files(self, true)?.len();
         match stored {
             Some(meta) if files <= meta.sessions.len() + meta.damaged.iter().filter(|d| d.whole_file).count() => Ok((meta, true)),
             stored => Ok((crate::reindex::rebuild(self, stored.unwrap_or_default())?, false)),
@@ -300,11 +301,11 @@ impl ProjectStore {
     }
 
     /// The index file as stored; `None` when it is missing or not an index. Every version has
-    /// written all three lists, so `{}` is damage, not an empty project.
+    /// written these two lists, so `{}` is damage, not an empty project.
     fn stored_index_meta(&self) -> Result<Option<IndexMeta>> {
         match fs::read(self.index_meta_path()) {
             Ok(raw) => Ok(serde_json::from_slice::<serde_json::Value>(&raw).ok()
-                .filter(|v| ["rules", "sessions", "retired_rules"].iter().all(|key| v[key].is_array()))
+                .filter(|v| ["rules", "sessions"].iter().all(|key| v[key].is_array()))
                 .and_then(|v| serde_json::from_value(v).ok())),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err.into()),
@@ -902,15 +903,9 @@ fn parse_block_header(rest: &str) -> Option<(String, String)> {
 
 fn is_block_id(id: &str) -> bool {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if let Some(user) = id.strip_prefix('U') {
-        digits(user)
-    } else if let Some(assistant) = id.strip_prefix('A') {
-        assistant
-            .split_once('-')
-            .map_or_else(|| digits(assistant), |(a, b)| digits(a) && digits(b))
-    } else {
-        false
-    }
+    // `A3-2`: second reply of round 3. `U3-2`: a user message put back after round 3 began.
+    id.strip_prefix(['U', 'A'])
+        .is_some_and(|n| n.split_once('-').map_or_else(|| digits(n), |(a, b)| digits(a) && digits(b)))
 }
 
 /// Splits `sessions/….md#U3` into path and block id. Versions before 2.7 could also cite a

@@ -128,7 +128,7 @@ fn legacy_index_fields_default() {
 
 #[test]
 fn markdown_boundaries_round_trip_losslessly() {
-    let headings = "  leading spaces  \r\n### Steps\r\n  keep this\r\n### Note [1]\r\n### A2 [2024-99-99]\r\n### U7-2 [2024-05-29]\r\n### U9 [2024-05-29] trailing\r\n## 变更区\r\n## 会话原话\r\n  trailing spaces  ";
+    let headings = "  leading spaces  \r\n### Steps\r\n  keep this\r\n### Note [1]\r\n### A2 [2024-99-99]\r\n### U7-2-1 [2024-05-29]\r\n### U9 [2024-05-29] trailing\r\n## 变更区\r\n## 会话原话\r\n  trailing spaces  ";
     let raw = format!("# Meeting\r\n\r\n## 会话原话\r\n\r\n### U1 [2024-05-29]\r\n{headings}\r\n\r\n### A1-2 [2024-05-29 19:47]\r\nDone");
     let parsed = parse_session_markdown(&raw).unwrap();
     assert_eq!(parsed.blocks.len(), 2);

@@ -700,3 +700,64 @@ fn a_replacement_written_by_2_7_keeps_the_count() {
     let r1 = fx.rule("R1").unwrap();
     assert_eq!((r1.version, r1.repeats.len()), (2, 1));
 }
+
+/// Leaves the index as it is but one session short, so that it is completed.
+fn add_unlisted_session(fx: &Fx) {
+    let path = fx.store.root.join(session_path(fx, "a"));
+    let raw = fs::read_to_string(&path).unwrap();
+    let id = path.file_stem().unwrap().to_string_lossy().to_string();
+    let copy: String = raw.replace(&id, "2026-12-01_000000_unlist").lines().filter(|l| !l.starts_with("- [DECISION]")).map(|l| format!("{l}\n")).collect();
+    fs::write(path.with_file_name("2026-12-01_000000_unlist.md"), copy).unwrap();
+}
+
+// S35
+#[test]
+fn completing_an_index_does_not_revive_what_it_lists_as_retired() {
+    let fx = fixture();
+    three_constraints(&fx);
+    fx.say("b", "外部 API 可以用了。");
+    fx.retire("b", "R1", 1, "外部 API 可以用了").unwrap();
+    let path = fx.store.root.join(session_path(&fx, "b"));
+    let raw = fs::read_to_string(&path).unwrap();
+    fs::write(&path, raw.lines().filter(|l| !l.starts_with("- [DECISION]")).map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+    add_unlisted_session(&fx);
+    let note = fx.startup("c");
+    assert!(!note.contains("- R1") && note.contains("- R2 v1"), "{note}");
+}
+
+#[test]
+fn an_id_given_out_twice_keeps_the_new_rule_and_says_so() {
+    let fx = fixture();
+    fx.say("a", "以后禁止外部 API。");
+    fx.add("a", "禁止外部 API", "禁止外部 API", RuleLevel::Constraint);
+    fx.say("a", "外部 API 那条不要了。");
+    fx.retire("a", "R1", 1, "外部 API 那条不要了").unwrap();
+    // What 2.7.1 did on an unreadable index: start over from nothing.
+    fs::write(fx.store.index_meta_path(), r#"{"rules":[],"sessions":[],"retired_rules":[]}"#).unwrap();
+    let hidden = fx.store.root.join("sessions");
+    let aside = fx.store.root.join("aside");
+    fs::rename(&hidden, &aside).unwrap();
+    fx.say("b", "提交信息用英文。");
+    assert_eq!(fx.add("b", "提交信息用英文", "提交信息用英文", RuleLevel::Constraint).id, "R1");
+    for month in fs::read_dir(&aside).unwrap() {
+        for file in fs::read_dir(month.unwrap().path()).unwrap() {
+            let file = file.unwrap();
+            fs::rename(file.path(), hidden.join("2026-12").join(file.file_name())).unwrap();
+        }
+    }
+    let note = fx.startup("c");
+    assert!(note.contains("提交信息用英文") && note.contains("编号被两条规则用过"), "{note}");
+    assert!(!note.contains("- R1 v1 禁止外部 API"), "{note}");
+}
+
+#[test]
+fn an_index_from_2_0_keeps_its_rules() {
+    let fx = fixture();
+    fx.say("a", "你好。");
+    let mut meta = serde_json::to_value(fx.store.load_index_meta().unwrap()).unwrap();
+    meta["rules"] = serde_json::json!([{ "id": "R1", "text": "不要写死", "source_ref": "x", "updated_at": "2026-01-01" }]);
+    meta.as_object_mut().unwrap().remove("retired_rules");
+    fs::write(fx.store.index_meta_path(), meta.to_string()).unwrap();
+    fx.startup("b");
+    assert_eq!(fx.rule("R1").unwrap().text, "不要写死");
+}

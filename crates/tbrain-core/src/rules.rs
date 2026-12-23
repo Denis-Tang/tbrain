@@ -103,8 +103,15 @@ pub(crate) fn apply_decision(meta: &mut IndexMeta, decision: &Decision) {
     let superseded = |meta: &IndexMeta, rule: &LongTermRule| {
         meta.retired_rules.iter().any(|old| old.id == rule.id && old.version >= rule.version)
     };
+    // Unless the ID was given out again: a new rule, added after all of that.
+    let id_reused = |meta: &IndexMeta, rule: &LongTermRule| {
+        meta.retired_rules.iter().filter(|old| old.id == rule.id).all(|old| {
+            old.source_ref != rule.source_ref
+                && crate::storage::parse_flexible_timestamp(&old.retired_at).is_some_and(|gone| gone < decision.at)
+        })
+    };
     match &decision.action {
-        RuleAction::Add { rule } if superseded(meta, rule) => {}
+        RuleAction::Add { rule } if superseded(meta, rule) && !id_reused(meta, rule) => {}
         RuleAction::Replace { retired, rule } if superseded(meta, rule) => retire(meta, retired),
         RuleAction::Add { rule } => activate(meta, rule),
         RuleAction::Replace { retired, rule } => {
@@ -128,7 +135,7 @@ pub(crate) fn damage_note(meta: &IndexMeta) -> String {
         let what = match (d.whole_file, d.rules.is_empty()) {
             (true, _) => "整个文件读不出来或会话编号重复，里面若有规则变更就没有生效".to_string(),
             (false, true) => "有一行规则决定读不出来，看不出涉及哪条规则".to_string(),
-            (false, false) => format!("有一行规则决定读不出来，涉及 {}：可能已被修改或撤销，用到前先向用户确认", d.rules.join("、")),
+            (false, false) => format!("有一行规则决定读不出来，或编号被两条规则用过，涉及 {}：可能已被修改或撤销，用到前先向用户确认", d.rules.join("、")),
         };
         format!("\n【规则记录有损坏】{}：{what}。修好后运行 `reindex --write`。", d.file)
     }).collect()

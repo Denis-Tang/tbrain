@@ -30,18 +30,24 @@ pub(crate) fn rebuild(store: &ProjectStore, mut meta: IndexMeta) -> Result<Index
     let mut report = Report { mode: Mode::Write, decisions: vec![], differences: vec![], backups: vec![] };
     let decisions = scan(store, &mut meta, &mut report, true)?;
     // A rule changed by a line that cannot be read keeps its last readable version, marked.
-    project(&decisions, &mut meta, &mut report);
+    let known = IndexMeta { retired_rules: meta.retired_rules.clone(), ..Default::default() };
+    project(&decisions, known, &mut meta, &mut report);
     Ok(meta)
 }
 
-/// Every session file on disk, in or out of the index.
-pub(crate) fn session_files(store: &ProjectStore) -> Result<Vec<PathBuf>> {
-    fn visit(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-        for entry in fs::read_dir(dir)? {
+/// Every session file on disk, in or out of the index. `lenient` passes over folders that cannot
+/// be listed.
+pub(crate) fn session_files(store: &ProjectStore, lenient: bool) -> Result<Vec<PathBuf>> {
+    fn visit(dir: &Path, lenient: bool, out: &mut Vec<PathBuf>) -> Result<()> {
+        let entries = match fs::read_dir(dir) {
+            Err(_) if lenient => return Ok(()),
+            entries => entries?,
+        };
+        for entry in entries {
             let entry = entry?;
             let kind = entry.file_type()?;
             if kind.is_dir() && !entry.file_name().to_string_lossy().starts_with(['_', '.']) {
-                visit(&entry.path(), out)?;
+                visit(&entry.path(), lenient, out)?;
             } else if kind.is_file() && entry.path().extension().is_some_and(|ext| ext == "md") {
                 out.push(entry.path());
             }
@@ -51,7 +57,7 @@ pub(crate) fn session_files(store: &ProjectStore) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     let sessions = store.root.join("sessions");
     if sessions.try_exists()? {
-        visit(&sessions, &mut files)?;
+        visit(&sessions, lenient, &mut files)?;
     }
     Ok(files)
 }
@@ -73,7 +79,7 @@ fn scan(store: &ProjectStore, meta: &mut IndexMeta, report: &mut Report, lenient
     };
     let mut indexed: BTreeMap<String, String> =
         meta.sessions.iter().map(|s| (s.session_id.clone(), s.raw_rel_path.replace('\\', "/"))).collect();
-    for path in session_files(store)? {
+    for path in session_files(store, lenient)? {
         let file = path.strip_prefix(&store.root)?.to_string_lossy().replace('\\', "/");
         let session = match read_and_parse_session(&path) {
             Err(_) if lenient => {
@@ -102,6 +108,15 @@ fn scan(store: &ProjectStore, meta: &mut IndexMeta, report: &mut Report, lenient
         read_lines("decisions.md", &mut String::from_utf8_lossy(&raw).lines(), &mut damaged)?;
     }
     decisions.sort_by_key(|d| d.at);
+    // 2.7.1 numbered from R1 again after losing its index: two rules, one ID, one of them hidden.
+    let mut added: BTreeMap<&str, &str> = BTreeMap::new();
+    for d in &decisions {
+        let RuleAction::Add { rule } = &d.action else { continue };
+        if added.insert(&rule.id, &rule.source_ref).is_some_and(|first| first != rule.source_ref) {
+            let file = rule.source_ref.split('#').next().unwrap_or_default().to_string();
+            damaged.push(Damage { file, rules: vec![rule.id.clone()], whole_file: false });
+        }
+    }
     if meta.damaged != damaged {
         report.differences.push("索引记录的损坏文件不一致".into());
         meta.damaged = damaged;
@@ -116,9 +131,9 @@ fn rule_ids(line: &str) -> Vec<String> {
 }
 
 /// Replays `decisions` with the same function runtime writes use and corrects `meta`.
-/// Rules that no decision mentions are left as they are.
-fn project(decisions: &[Decision], meta: &mut IndexMeta, report: &mut Report) {
-    let mut rebuilt = IndexMeta::default();
+/// Rules that no decision mentions are left as they are. `rebuilt` starts with what is known
+/// besides the decisions: retirements the index still lists when their record is lost.
+fn project(decisions: &[Decision], mut rebuilt: IndexMeta, meta: &mut IndexMeta, report: &mut Report) {
     let mut touched = BTreeSet::<&str>::new();
     for d in decisions {
         let (action, id) = match &d.action {
@@ -175,7 +190,7 @@ pub fn reindex(store: &ProjectStore, mode: Mode) -> Result<Report> {
         IndexMeta::default()
     };
     let decisions = scan(store, &mut meta, &mut report, false)?;
-    project(&decisions, &mut meta, &mut report);
+    project(&decisions, IndexMeta::default(), &mut meta, &mut report);
     let missing = !store.index_path().try_exists()? || !store.index_meta_path().try_exists()?;
     let can_rebuild = !decisions.is_empty() || !meta.sessions.is_empty();
     if mode == Mode::Write && (!report.differences.is_empty() || missing && can_rebuild) {

@@ -847,6 +847,24 @@ fn missing_session_cannot_receive_a_reused_decision() {
 }
 
 #[test]
+fn a_session_file_moved_or_deleted_by_hand_does_not_lose_later_words() {
+    let fx = fixture();
+    fx.say("a", "第一句");
+    let old = fx.store.root.join(session_path(&fx, "a"));
+    let moved = fx.store.root.join("sessions/2020-01").join(old.file_name().unwrap());
+    fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    fs::rename(&old, &moved).unwrap();
+    fx.say("a", "第二句");
+    let words = |path: &PathBuf| -> Vec<String> {
+        read_and_parse_session(path).unwrap().blocks.into_iter().map(|b| b.content).collect()
+    };
+    assert_eq!(words(&moved), ["第一句", "第二句"]);
+    fs::remove_file(&moved).unwrap();
+    fx.say("a", "第三句");
+    assert_eq!(words(&fx.store.root.join(session_path(&fx, "a"))), ["第三句"]);
+}
+
+#[test]
 fn replay_preserves_a_repeated_legacy_rule_without_add() {
     let fx = fixture();
     fx.say("a", "离线运行");

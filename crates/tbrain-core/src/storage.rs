@@ -413,7 +413,9 @@ impl ProjectStore {
             return self.find_or_create_session(host, host_session_id, now, origin, &ActiveSessionsState::default());
         };
         let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
-        let rec = if let Some(rec) = state.by_host_key.get_mut(&host_key) {
+        // Moved or deleted by hand while the conversation goes on: look it up again.
+        let known = state.by_host_key.get_mut(&host_key).filter(|r| self.root.join(&r.session_rel_path).is_file());
+        let rec = if let Some(rec) = known {
             rec.last_activity_at = Utc::now().to_rfc3339();
             rec.clone()
         } else {
@@ -518,6 +520,32 @@ impl ProjectStore {
         timestamp: DateTime<Utc>,
         origin: Option<&Worktree>,
     ) -> Result<Option<MessageBlock>> {
+        self.append_block(host, host_session_id, role, content, timestamp, origin, false)
+    }
+
+    /// For a caller that has already ruled out a replay: the same words again were said again.
+    pub(crate) fn append_user_words(
+        &self,
+        host: &str,
+        host_session_id: &str,
+        content: &str,
+        timestamp: DateTime<Utc>,
+        origin: Option<&Worktree>,
+    ) -> Result<Option<MessageBlock>> {
+        self.append_block(host, host_session_id, "user", content, timestamp, origin, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_block(
+        &self,
+        host: &str,
+        host_session_id: &str,
+        role: &str,
+        content: &str,
+        timestamp: DateTime<Utc>,
+        origin: Option<&Worktree>,
+        keep_repeat: bool,
+    ) -> Result<Option<MessageBlock>> {
         let trimmed = content.trim();
         if trimmed.is_empty() {
             return Ok(None);
@@ -529,7 +557,7 @@ impl ProjectStore {
 
         // Idempotent dedup: skip if exact same role + content was just recorded.
         if let Some(last) = parsed.blocks.last() {
-            if last.role == role && last.content.trim() == trimmed {
+            if !keep_repeat && last.role == role && last.content.trim() == trimmed {
                 return Ok(None);
             }
         }

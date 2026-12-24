@@ -284,9 +284,10 @@ fn handle_project_hook(
     let origin = crate::gitinfo::worktree_of(Path::new(cwd));
     let here = origin.as_ref().map(|w| crate::gitinfo::display_path(&w.top));
     let record_user = |text: &str, at| -> Result<()> {
-        let saved = store.append_message_from(host, &host_session_id, "user", text, at, origin.as_ref())?;
-        if saved.is_none() && is_antigravity(host) {
-            append_antigravity_repeat(&store, &host_key, at)?;
+        if is_antigravity(host) {
+            store.append_user_words(host, &host_session_id, text, at, origin.as_ref())?;
+        } else {
+            store.append_message_from(host, &host_session_id, "user", text, at, origin.as_ref())?;
         }
         Ok(())
     };
@@ -788,30 +789,6 @@ fn antigravity_replay(store: &ProjectStore, host_key: &str, payload: &Value, pro
     // A real repeat may not be on disk yet. Stop will pick it up before storing the reply.
     Ok(unrecorded_antigravity_messages(&session, payload)
         .is_some_and(|missing| !missing.iter().any(|(text, _)| collapse_whitespace(text) == key)))
-}
-
-// The generic writer skips identical consecutive blocks. Antigravity has already checked
-// for replays (and must keep both inputs if there is no transcript). Reuse the escaped body.
-fn append_antigravity_repeat(store: &ProjectStore, host_key: &str, at: DateTime<Utc>) -> Result<()> {
-    let mut state = store.load_active_state()?;
-    let Some(rec) = state.by_host_key.get_mut(host_key) else { return Ok(()) };
-    let path = store.root.join(&rec.session_rel_path);
-    let mut raw = fs::read_to_string(&path)?;
-    let (_, spans) = crate::storage::transcript_layout(&raw);
-    let Some(last) = spans.last() else { return Ok(()) };
-    rec.last_round += 1;
-    let id = format!("U{}", rec.last_round);
-    let timestamp = at.to_rfc3339();
-    if !raw.ends_with("\n\n") && !raw.ends_with("\r\n\r\n") {
-        raw.push_str("\n\n");
-    }
-    let end = raw.len();
-    raw.push_str(&format!("### {id} [{timestamp}]\n"));
-    raw.extend_from_within(last.body..end);
-    crate::config::atomic_write(&path, raw.as_bytes())?;
-    rec.last_user_block_id = Some(id);
-    rec.last_user_timestamp = Some(timestamp);
-    store.save_active_state(&state)
 }
 
 /// None means no readable transcript, so PreInvocation must keep the prompt.

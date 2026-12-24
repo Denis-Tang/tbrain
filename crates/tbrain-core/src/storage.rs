@@ -1,11 +1,11 @@
-use crate::config::atomic_write;
+use crate::config::{atomic_write, write_session};
 use crate::gitinfo::{display_path, Worktree};
 use crate::origin::{is_host_notice, NOTICE};
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
@@ -270,14 +270,31 @@ impl ProjectStore {
     /// Called under the project lock: it may write the index.
     pub fn ensure_initialized(&self) -> Result<()> {
         fs::create_dir_all(self.root.join("sessions"))?;
+        // The hook calls this before it has stored the user's words.
+        let _ = self.refresh_index();
+        Ok(())
+    }
+
+    pub(crate) fn stale_path(&self) -> PathBuf {
+        self.root.join("state/index.stale")
+    }
+
+    pub(crate) fn mark_index_stale(&self) -> Result<()> {
+        #[cfg(test)]
+        crate::config::fault::check()?;
         fs::create_dir_all(self.root.join("state"))?;
-        // The index is derived from the sessions: put back what is lost or unreadable.
-        let (meta, complete) = self.index_meta_or_rebuilt()?;
-        if self.index_path().exists() && complete {
+        OpenOptions::new().create(true).append(true).open(self.stale_path())?;
+        Ok(())
+    }
+
+    fn refresh_index(&self) -> Result<()> {
+        let stale = self.stale_path().try_exists()?;
+        let (meta, complete) = self.index_meta_or_rebuilt(stale)?;
+        if self.index_path().is_file() && complete {
             return Ok(());
         }
         let path = self.index_meta_path();
-        if !complete && path.exists() {
+        if !complete && path.is_file() && (!stale || self.stored_index_meta()?.is_none()) {
             let name = format!("index_meta.json.bad-{}", Utc::now().format("%Y%m%dT%H%M%S%fZ"));
             fs::copy(&path, path.with_file_name(name))?;
         }
@@ -285,19 +302,23 @@ impl ProjectStore {
     }
 
     pub fn load_index_meta(&self) -> Result<IndexMeta> {
-        Ok(self.index_meta_or_rebuilt()?.0)
+        self.index_for_update().or_else(|_| crate::reindex::rebuild(self, IndexMeta::default()))
     }
 
-    /// The stored index when it is usable and lists every session file, else one completed from
-    /// the sessions; and whether the stored one was good.
-    fn index_meta_or_rebuilt(&self) -> Result<(IndexMeta, bool)> {
-        let stored = self.stored_index_meta()?;
-        // A folder that cannot be listed says nothing against a readable index.
-        let files = crate::reindex::session_files(self, true)?.len();
-        match stored {
-            Some(meta) if files <= meta.sessions.len() + meta.damaged.iter().filter(|d| d.whole_file).count() => Ok((meta, true)),
-            stored => Ok((crate::reindex::rebuild(self, stored.unwrap_or_default())?, false)),
+    // Writers must not overwrite legacy rules when the index cannot even be read.
+    pub(crate) fn index_for_update(&self) -> Result<IndexMeta> {
+        Ok(self.index_meta_or_rebuilt(self.stale_path().try_exists()?)?.0)
+    }
+
+    fn index_meta_or_rebuilt(&self, stale: bool) -> Result<(IndexMeta, bool)> {
+        let Some(meta) = self.stored_index_meta()? else {
+            return Ok((crate::reindex::rebuild(self, IndexMeta::default())?, false));
+        };
+        let listed = meta.sessions.len() + meta.damaged.iter().filter(|d| d.whole_file).count();
+        if !stale && crate::reindex::session_files(self, true)?.len() <= listed {
+            return Ok((meta, true));
         }
+        Ok((crate::reindex::rebuild(self, meta)?, false))
     }
 
     /// The index file as stored; `None` when it is missing or not an index. Every version has
@@ -320,7 +341,12 @@ impl ProjectStore {
         atomic_write(&self.index_meta_path(), meta_json.as_bytes())?;
         let md = render_index_markdown(&self.project_name, &meta);
         atomic_write(&self.index_path(), md.as_bytes())?;
-        Ok(())
+        #[cfg(test)]
+        crate::config::fault::check()?;
+        match fs::remove_file(self.stale_path()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
     }
 
     pub fn load_active_state(&self) -> Result<ActiveSessionsState> {
@@ -383,14 +409,40 @@ impl ProjectStore {
         origin: Option<&Worktree>,
     ) -> Result<ActiveSessionRecord> {
         self.ensure_initialized()?;
-        let mut state = self.load_active_state()?;
+        let Ok(mut state) = self.load_active_state() else {
+            return self.find_or_create_session(host, host_session_id, now, origin, &ActiveSessionsState::default());
+        };
         let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
-        if let Some(rec) = state.by_host_key.get_mut(&host_key) {
+        let rec = if let Some(rec) = state.by_host_key.get_mut(&host_key) {
             rec.last_activity_at = Utc::now().to_rfc3339();
-            let cloned = rec.clone();
-            state.latest_host_key = Some(host_key);
-            self.save_active_state(&state)?;
-            return Ok(cloned);
+            rec.clone()
+        } else {
+            let rec = self.find_or_create_session(host, host_session_id, now, origin, &state)?;
+            state.by_host_key.insert(host_key.clone(), rec.clone());
+            rec
+        };
+        state.latest_host_key = Some(host_key);
+        let _ = self.save_active_state(&state);
+        Ok(rec)
+    }
+
+    fn find_or_create_session(
+        &self,
+        host: &str,
+        host_session_id: &str,
+        now: DateTime<Utc>,
+        origin: Option<&Worktree>,
+        state: &ActiveSessionsState,
+    ) -> Result<ActiveSessionRecord> {
+        // A crash may have left the Markdown without a corresponding active record.
+        let registered: HashSet<_> = state.by_host_key.values().map(|r| self.root.join(&r.session_rel_path)).collect();
+        for path in crate::reindex::session_files(self, true)? {
+            if registered.contains(&path) { continue; }
+            let Ok(session) = read_and_parse_session(&path) else { continue };
+            if session.host.eq_ignore_ascii_case(host) && session.host_session_id == host_session_id {
+                let rel = path.strip_prefix(&self.root)?.to_string_lossy().replace('\\', "/");
+                return Ok(self.active_record(&session, rel));
+            }
         }
 
         let month = now.format("%Y-%m").to_string();
@@ -403,7 +455,7 @@ impl ProjectStore {
         }
 
         let parsed = ParsedSession {
-            session_id: session_id.clone(),
+            session_id,
             host: host.to_string(),
             host_session_id: host_session_id.to_string(),
             started_at: now.to_rfc3339(),
@@ -414,35 +466,35 @@ impl ProjectStore {
             blocks: Vec::new(),
             original: None,
         };
-        // Loaded first: with the new file on disk the index would look incomplete.
-        let mut meta = self.load_index_meta()?;
-        atomic_write(&abs_path, render_session_markdown(&parsed).as_bytes())?;
+        let meta = self.index_for_update();
+        let _ = self.mark_index_stale();
+        write_session(&abs_path, render_session_markdown(&parsed).as_bytes())?;
+        if let Ok(mut meta) = meta {
+            let mut entry = parsed.index_entry(rel_path.clone());
+            entry.recorded_at = Some(Utc::now().to_rfc3339());
+            meta.sessions.insert(0, entry);
+            let _ = self.write_index_and_meta(&meta);
+        }
+        Ok(self.active_record(&parsed, rel_path))
+    }
 
-        // Register in INDEX.md session list immediately so it is discoverable.
-        let mut entry = parsed.index_entry(rel_path.clone());
-        entry.recorded_at = Some(Utc::now().to_rfc3339());
-        meta.sessions.insert(0, entry);
-        self.write_index_and_meta(&meta)?;
-
-        let rec = ActiveSessionRecord {
+    fn active_record(&self, parsed: &ParsedSession, rel_path: String) -> ActiveSessionRecord {
+        let last = parsed.blocks.iter().rev().find(|b| b.block_id.starts_with('U'));
+        ActiveSessionRecord {
             project_id: self.project_id.clone(),
-            host: host.to_string(),
-            host_session_id: host_session_id.to_string(),
-            session_id,
+            host: parsed.host.clone(),
+            host_session_id: parsed.host_session_id.clone(),
+            session_id: parsed.session_id.clone(),
             session_rel_path: rel_path,
-            last_round: 0,
-            last_user_block_id: None,
-            last_user_timestamp: None,
+            last_round: last.map_or(0, |b| b.round),
+            last_user_block_id: last.map(|b| b.block_id.clone()),
+            last_user_timestamp: last.map(|b| b.timestamp.clone()),
             last_activity_at: Utc::now().to_rfc3339(),
             transcript_cursor: 0,
             seen_rules: None,
             startup_delivered: false,
             worktree: (!parsed.worktree.is_empty()).then(|| parsed.worktree.clone()),
-        };
-        state.by_host_key.insert(host_key.clone(), rec.clone());
-        state.latest_host_key = Some(host_key);
-        self.save_active_state(&state)?;
-        Ok(rec)
+        }
     }
 
     pub fn append_message(
@@ -482,6 +534,9 @@ impl ProjectStore {
             }
         }
 
+        if let Some(last) = parsed.blocks.iter().rev().find(|b| b.block_id.starts_with('U')) {
+            rec.last_round = rec.last_round.max(last.round);
+        }
         let (round, block_id) = if role == "user" {
             let next_round = rec.last_round + 1;
             (next_round, format!("U{}", next_round))
@@ -525,21 +580,22 @@ impl ProjectStore {
             raw.push('\n');
         }
         write_message_block(&mut raw, &block);
-        atomic_write(&abs_path, raw.as_bytes())?;
-        let mut meta = self.load_index_meta()?;
-        if let Some(entry) = meta
-            .sessions
-            .iter_mut()
-            .find(|s| s.session_id == rec.session_id)
-        {
-            if let Some(title) = new_title.filter(|_| is_default_session_title(&entry.title)) {
-                entry.title = title;
-                self.write_index_and_meta(&meta)?;
+        let meta = new_title.as_ref().and_then(|_| self.index_for_update().ok());
+        if new_title.is_some() {
+            let _ = self.mark_index_stale();
+        }
+        write_session(&abs_path, raw.as_bytes())?;
+        if let (Some(mut meta), Some(title)) = (meta, new_title) {
+            if let Some(entry) = meta.sessions.iter_mut().find(|s| s.session_id == rec.session_id) {
+                if is_default_session_title(&entry.title) {
+                    entry.title = title;
+                }
             }
+            let _ = self.write_index_and_meta(&meta);
         }
 
         // Update active state
-        let mut state = self.load_active_state()?;
+        let Ok(mut state) = self.load_active_state() else { return Ok(Some(block)) };
         let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
         if role == "user" {
             rec.last_round = round;
@@ -549,7 +605,7 @@ impl ProjectStore {
         rec.last_activity_at = Utc::now().to_rfc3339();
         state.by_host_key.insert(host_key.clone(), rec);
         state.latest_host_key = Some(host_key);
-        self.save_active_state(&state)?;
+        let _ = self.save_active_state(&state);
 
         Ok(Some(block))
     }
@@ -568,8 +624,7 @@ impl ProjectStore {
         } else {
             raw.insert_str(transcript, &format!("{records}{newline}{newline}"));
         }
-        atomic_write(&abs_path, raw.as_bytes())?;
-        Ok(())
+        write_session(&abs_path, raw.as_bytes())
     }
 
     /// The user message a rule cites as `sessions/….md#U3`.
@@ -1017,6 +1072,22 @@ fn parse_round_from_block_id(bid: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_sync_precedes_replace_but_index_skips_sync() {
+        use crate::config::fault;
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProjectStore::new(dir.path(), "demo", "Demo");
+        let rec = store.get_or_create_session("pi", "a", Utc::now()).unwrap();
+        let path = store.root.join(&rec.session_rel_path);
+        let before = fs::read(&path).unwrap();
+        fault::fail_after(Some(1));
+        assert!(store.append_session_records(&rec.session_rel_path, "- test").is_err());
+        assert_eq!(fs::read(path).unwrap(), before);
+        fault::fail_after(Some(1));
+        atomic_write(&store.index_path(), b"index").unwrap();
+        fault::fail_after(None);
+    }
 
     #[test]
     fn legacy_active_state_with_pushed_blocks_still_loads() {

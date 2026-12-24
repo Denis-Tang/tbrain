@@ -1,4 +1,4 @@
-use crate::config::{atomic_write, ProjectConfig, TbrainConfig};
+use crate::config::{ProjectConfig, TbrainConfig};
 use crate::ruleops::{evidence_excerpt, EXCERPT_CHARS};
 use crate::storage::{
     IndexMeta, LongTermRule, ProjectStore, Repeat, RetiredRule,
@@ -7,7 +7,6 @@ use crate::storage::{
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::fs;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryRules {
@@ -56,22 +55,9 @@ pub(crate) enum RuleAction {
 }
 
 impl Decision {
-    /// Appends the decision to `session`'s change section, or to `decisions.md`.
-    pub(crate) fn write(&self, store: &ProjectStore, session: Option<&str>) -> Result<()> {
+    pub(crate) fn write(&self, store: &ProjectStore, session: &str) -> Result<()> {
         let line = format!("- [DECISION] {}", serde_json::to_string(self)?);
-        if let Some(path) = session {
-            if store.root.join(path).try_exists()? {
-                return store.append_session_records(path, &line);
-            }
-        }
-        let path = store.root.join("decisions.md");
-        let mut raw = if path.try_exists()? {
-            fs::read_to_string(&path)?
-        } else {
-            "# 规则审批记录\n".into()
-        };
-        raw.push_str(&format!("\n{line}\n"));
-        atomic_write(&path, raw.as_bytes())
+        store.append_session_records(session, &line)
     }
 }
 

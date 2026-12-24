@@ -106,44 +106,71 @@ pub fn save_config_to(path: &Path, cfg: &TbrainConfig) -> Result<()> {
     atomic_write(path, json.as_bytes())
 }
 
+#[cfg(test)]
+pub(crate) mod fault {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LEFT: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    pub fn fail_after(n: Option<usize>) {
+        LEFT.set(n);
+    }
+
+    pub fn check() -> std::io::Result<()> {
+        if let Some(n) = LEFT.get() {
+            LEFT.set(Some(n.checked_sub(1).ok_or_else(|| std::io::Error::other("模拟写入中断"))?));
+        }
+        Ok(())
+    }
+}
+
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    write_atomic(path, data, false)
+}
+
+pub(crate) fn write_session(path: &Path, data: &[u8]) -> Result<()> {
+    write_atomic(path, data, true)
+}
+
+fn write_atomic(path: &Path, data: &[u8], sync: bool) -> Result<()> {
+    use std::io::Write;
+
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    let tmp_name = format!(
-        ".{}.{}.tmp",
-        path.file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("tbrain"),
-        uuid::Uuid::new_v4().simple()
-    );
-    let tmp_path = parent.join(tmp_name);
-    fs::write(&tmp_path, data)?;
+    let tmp = parent.join(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut file = fs::File::create_new(&tmp)?;
+    let write = || -> std::io::Result<()> {
+        file.write_all(data)?;
+        if sync {
+            #[cfg(test)]
+            fault::check()?;
+            file.sync_all()?;
+        }
+        drop(file);
 
-    // Retry rename briefly on Windows in case an editor/indexer holds a transient handle.
-    let mut last_err = None;
-    for attempt in 0..6 {
-        match fs::rename(&tmp_path, path) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                // On Windows, fs::rename may fail if target exists; fall back to replace.
-                if path.exists() {
-                    if let Ok(()) = fs::remove_file(path) {
-                        if fs::rename(&tmp_path, path).is_ok() {
-                            return Ok(());
-                        }
-                    }
-                }
-                last_err = Some(e);
-                std::thread::sleep(std::time::Duration::from_millis(25 * (attempt + 1)));
+        // Editors on Windows can briefly deny replacement. Never unlink the destination.
+        let replace = || {
+            #[cfg(test)]
+            fault::check()?;
+            fs::rename(&tmp, path)
+        };
+        for attempt in 1..=5 {
+            if replace().is_ok() {
+                return Ok(());
+            }
+            if !cfg!(test) {
+                std::thread::sleep(std::time::Duration::from_millis(25 * attempt));
             }
         }
+        replace()
+    };
+    if let Err(err) = write() {
+        let _ = fs::remove_file(tmp);
+        return Err(err).with_context(|| format!("原子写入文件失败 {}", path.display()));
     }
-    let _ = fs::remove_file(&tmp_path);
-    Err(anyhow::anyhow!(
-        "原子写入文件失败 {}: {:?}",
-        path.display(),
-        last_err
-    ))
+    Ok(())
 }
 
 pub fn normalize_path_key(raw: &str) -> String {
@@ -271,6 +298,18 @@ impl TbrainConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_replace_keeps_original_and_cleans_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("original");
+        fs::write(&path, "原话").unwrap();
+        fault::fail_after(Some(0));
+        assert!(atomic_write(&path, b"new").is_err());
+        fault::fail_after(None);
+        assert_eq!(fs::read_to_string(path).unwrap(), "原话");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn resolves_longest_matching_project_path() {

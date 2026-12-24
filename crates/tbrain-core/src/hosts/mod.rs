@@ -111,6 +111,10 @@ fn mark_stale_exe(mut st: HostStatus, exe_path: &Path) -> HostStatus {
     if !references_current {
         st.status = "stale".into();
         st.detail = format!("钩子仍指向旧位置的 tbrain.exe，需要重新接通到 {}", raw);
+    } else if st.host == "pi" && st.config_paths.iter().any(|p| fs::read_to_string(p).is_ok_and(|text| text != pi_extension_source(&raw))) {
+        // An upgrade replaces tbrain.exe but not the extension, which decides what Pi records.
+        st.status = "stale".into();
+        st.detail = "Pi 扩展是旧版本写的（或被改过），新功能不会生效，需要重新接通".into();
     }
     st
 }
@@ -264,7 +268,8 @@ const CLAUDE_HOOK_EVENTS: [(&str, &str); 3] = [
     ("Stop", "stop"),
 ];
 
-fn pi_extension_source(exe_str: &str) -> String {
+/// The extension Pi loads; tbrain-cli tests run it under Node.
+pub fn pi_extension_source(exe_str: &str) -> String {
     let escaped = exe_str.replace('\\', "\\\\").replace('"', "\\\"");
     format!(
         r#"// Tbrain V2 minimal Pi extension (auto-generated; safe to remove cleanly)
@@ -290,12 +295,18 @@ function callHook(event: string, payload: Record<string, unknown>): string {{
 // Pi has no prompt-submit hook and no ctx.injectSystemMessage: context is injected by returning
 // a message from before_agent_start, and replies are read from agent_end's messages.
 const startupNotes = new Map<string, string>();
+// The prompt that started the current run, already recorded when it started.
+const startedWith = new Map<string, string>();
 const sessionId = (ctx: any): string => ctx?.sessionManager?.getSessionId?.() ?? "";
 const cwdOf = (ctx: any): string => ctx?.cwd ?? process.cwd();
+// Pi Desktop marks the sessions it opens for subagents; their prompts are written by an agent.
+const isSubagent = (ctx: any): boolean =>
+  (ctx?.sessionManager?.getEntries?.() ?? []).some(
+    (e: any) => e?.type === "custom" && e?.customType === "pi-web:subagent",
+  );
+const base = (ctx: any) => ({{ cwd: cwdOf(ctx), session_id: sessionId(ctx) }});
 
-function assistantText(messages: any[]): string {{
-  const last = [...(messages ?? [])].reverse().find((m: any) => m?.role === "assistant");
-  const content = last?.content;
+function textOf(content: any): string {{
   if (typeof content === "string") return content;
   return (content ?? [])
     .filter((c: any) => c?.type === "text" && typeof c.text === "string")
@@ -303,10 +314,14 @@ function assistantText(messages: any[]): string {{
     .join("\n");
 }}
 
+function assistantText(messages: any[]): string {{
+  return textOf([...(messages ?? [])].reverse().find((m: any) => m?.role === "assistant")?.content);
+}}
+
 export default function (pi: any) {{
   pi.on("session_start", async (_ev: any, ctx: any) => {{
     const sid = sessionId(ctx);
-    const note = callHook("session_start", {{ cwd: cwdOf(ctx), session_id: sid }});
+    const note = callHook("session_start", {{ ...base(ctx), is_subagent: isSubagent(ctx) }});
     if (note) startupNotes.set(sid, note);
   }});
   pi.on("before_agent_start", async (ev: any, ctx: any) => {{
@@ -318,15 +333,29 @@ export default function (pi: any) {{
       parts.push(startup);
       startupNotes.delete(sid);
     }}
-    const recall = callHook("user_prompt", {{ cwd: cwdOf(ctx), session_id: sid, prompt: ev?.prompt ?? "" }});
-    if (recall) parts.push(recall);
+    if (!isSubagent(ctx)) {{
+      const prompt = ev?.prompt ?? "";
+      startedWith.set(sid, prompt.trim());
+      const recall = callHook("user_prompt", {{ ...base(ctx), prompt }});
+      if (recall) parts.push(recall);
+    }}
     if (parts.length === 0) return;
     return {{ message: {{ customType: "tbrain", content: parts.join("\n\n"), display: false }} }};
   }});
+  // Messages sent while the agent works never reach before_agent_start; this event covers all.
+  pi.on("message_end", async (ev: any, ctx: any) => {{
+    if (ev?.message?.role !== "user" || isSubagent(ctx)) return;
+    const prompt = textOf(ev.message.content);
+    const sid = sessionId(ctx);
+    const known = startedWith.get(sid);
+    startedWith.delete(sid);
+    if (!prompt.trim() || prompt.trim() === known) return;
+    callHook("user_message", {{ ...base(ctx), prompt }});
+  }});
   pi.on("agent_end", async (ev: any, ctx: any) => {{
     const reply = assistantText(ev?.messages);
-    if (!reply) return;
-    callHook("stop", {{ cwd: cwdOf(ctx), session_id: sessionId(ctx), assistant_reply: reply }});
+    if (!reply || isSubagent(ctx)) return;
+    callHook("stop", {{ ...base(ctx), assistant_reply: reply }});
   }});
 }}
 "#
@@ -887,5 +916,26 @@ mod tests {
         let arr = doc["hooks"]["SessionStart"].as_array().unwrap();
         assert_eq!(arr.len(), 1);
         assert!(arr[0].to_string().contains("orca"));
+    }
+
+    #[test]
+    fn a_pi_extension_from_an_older_version_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exe, ext) = (dir.path().join("tbrain.exe"), dir.path().join("tbrain-v2.ts"));
+        fs::write(&exe, "").unwrap();
+        let current = pi_extension_source(&exe.display().to_string());
+        for (text, status) in [(current.clone(), "connected"), (current.replace("message_end", "x"), "stale")] {
+            fs::write(&ext, text).unwrap();
+            let st = HostStatus {
+                host: "pi".into(),
+                display_name: "Pi".into(),
+                connected: true,
+                status: "connected".into(),
+                detail: String::new(),
+                reload_hint: String::new(),
+                config_paths: vec![ext.display().to_string()],
+            };
+            assert_eq!(mark_stale_exe(st, &exe).status, status);
+        }
     }
 }

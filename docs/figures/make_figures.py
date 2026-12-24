@@ -479,14 +479,14 @@ def fig_architecture() -> None:
     ax.text(1.0, 56.5, "Tbrain 本地记忆闭环架构", fontsize=14.5, fontweight="bold", color=INK, ha="left", va="top")
     ax.text(
         1.0, 53.0,
-        "默认零大模型依赖 · 纯 Rust 确定性引擎 · 对话原话块只存不改 · 规则带出处 · 子任务跳过归档",
+        "默认不调用任何大模型 · 原话只存不改 · 用户原话优先 · 规则带出处 · 子任务不写入",
         fontsize=9.3, color=NEUTRAL_DARK, ha="left", va="top",
     )
 
     # Three main subsystem bands
     draw_band(1.0, 5.2, 21.8, 44.6, "1. 接入层（Agent Hooks）", "#F8FAFC", "#94A3B8", "#334155")
     draw_band(27.0, 5.2, 41.4, 44.6, "2. 确定性 Rust 核心引擎", "#EFF6FF", BLUE_SOFT, BLUE_MAIN)
-    draw_band(72.6, 5.2, 26.4, 44.6, "3. 会话注入与工程验货", "#F0FDF4", GREEN_MAIN, "#166534")
+    draw_band(72.6, 5.2, 26.4, 44.6, "3. 送到 Agent 手里", "#F0FDF4", GREEN_MAIN, "#166534")
 
     # Band 1 cards
     draw_card(
@@ -497,28 +497,28 @@ def fig_architecture() -> None:
     )
     draw_card(
         2.6, 20.6, 18.6, 8.2,
-        "当前用户提问",
-        ["触发按需推送门控检索"],
+        "Agent 按需搜索",
+        ["tbrain search / read"],
         WHITE, BLUE_SOFT, title_col=BLUE_MAIN,
     )
     draw_card(
         2.6, 7.6, 18.6, 9.4,
-        "人工纠偏（打标反转）",
-        ["tbrain flag --kind conflict", "立即记录待合并变更"],
-        "#FFFBEB", AMBER_MAIN, title_col="#92400E", sub_col="#B45309",
+        "Agent 记录规则变化",
+        ["tbrain flag，必须引用用户原话", "新增 · 修订 · 撤销 · 又说了一遍"],
+        "#FFFBEB", AMBER_MAIN, title_col="#92400E", sub_col="#B45309", sub_fs=7.0,
     )
 
     # Band 2 cards
     draw_card(
         28.8, 33.4, 16.0, 10.6,
-        "Hook 路由与隔离门卫",
-        ["识别主会话 vs Worker 子进程"],
+        "Hook 判断是谁在说话",
+        ["用户 · 助手 · 宿主通知 · 子任务"],
         WHITE, BLUE_MAIN, title_col=BLUE_MAIN,
     )
     draw_card(
         28.8, 22.0, 16.0, 7.4,
-        "Worker 跳过归档",
-        ["零写入（可选只读规则提示）"],
+        "子任务不写入",
+        ["只读规则，不存会话"],
         "#FEF2F2", RED_MAIN, title_col=RED_MAIN, sub_col="#991B1B", title_fs=8.8, sub_fs=7.1,
     )
     draw_card(
@@ -529,41 +529,35 @@ def fig_architecture() -> None:
     )
     draw_card(
         50.6, 22.0, 16.0, 7.4,
-        "实体抽取 + BM25 检索",
-        ["写入抽实体 · 查询时 BM25 评分"],
+        "按消息检索",
+        ["用户原话先排 · 助手回复后排"],
         WHITE, BLUE_SOFT, title_col=BLUE_MAIN, title_fs=8.6, sub_fs=7.0,
     )
     draw_card(
         28.8, 7.6, 17.6, 9.4,
-        "待合并变更 · pending.json",
-        ["同步写入会话变更区与队列", "冲突按最新用户发言优先"],
-        WHITE, AMBER_MAIN, title_col="#92400E", sub_col="#78350F", title_fs=8.3, sub_fs=7.2,
+        "程序核对",
+        ["引用逐字在用户消息里", "硬约束只能凭新的话放宽"],
+        WHITE, AMBER_MAIN, title_col="#92400E", sub_col="#78350F", title_fs=8.6, sub_fs=7.2,
     )
     draw_card(
         48.8, 7.6, 17.8, 9.4,
-        "长期规则 · index_meta.json",
-        ["规则强制绑定原话出处", "如 #U6（原话）/ #A5+U6（批准）"],
-        WHITE, BLUE_MAIN, title_col=BLUE_MAIN, sub_col="#334155", title_fs=8.3, sub_fs=7.1,
+        "长期规则",
+        ["由会话里的决定记录算出", "索引坏了可从原话重建"],
+        WHITE, BLUE_MAIN, title_col=BLUE_MAIN, sub_col="#334155", title_fs=8.6, sub_fs=7.1,
     )
 
     # Band 3 cards
     draw_card(
-        74.4, 30.8, 22.8, 13.2,
-        "按需推送门控（Push Gate）",
-        ["证据足够 → 推 ≤3 条原话 + read 指针", "证据不足 → 保持静默，减少噪声"],
+        74.4, 28.4, 22.8, 12.6,
+        "搜索结果",
+        ["原文摘录 + 时间 + 是否现行规则", "写明还有多少条没显示"],
         WHITE, GREEN_MAIN, title_col="#166534", sub_col="#334155", sub_fs=7.7,
     )
     draw_card(
-        74.4, 17.4, 22.8, 9.6,
-        "新会话启动注入",
-        ["读取长期规则 + pending.json 变更", "提示 Agent 优先采纳较新用户发言"],
+        74.4, 10.0, 22.8, 12.6,
+        "新会话开头与上下文压缩后",
+        ["全部硬约束及其原话", "之后只在规则变化时提示"],
         WHITE, GREEN_MAIN, title_col="#166534", sub_fs=7.6,
-    )
-    draw_card(
-        74.4, 7.2, 22.8, 7.0,
-        "项目验货（.tbrain/contract.toml）",
-        ["跑必测命令 · 扫禁配模式 · 防门禁缩水"],
-        "#F0FDFA", "#0F766E", title_col="#115E59", sub_col="#134E4A", sub_fs=7.5,
     )
 
     # Connectors (strictly orthogonal, zero text crossings)
@@ -579,31 +573,29 @@ def fig_architecture() -> None:
     draw_arrow((45.05, 38.7), (50.35, 38.7), col=BLUE_MAIN, lw=1.8)
     draw_pill(47.7, 41.2, "主会话", BLUE_MAIN)
 
-    # sessions/ -> Entity + BM25
+    # sessions/ -> search
     draw_arrow((58.6, 33.15), (58.6, 29.65), col=BLUE_SOFT, lw=1.6)
 
-    # Current user prompt -> routed cleanly under Band 2 middle gap to BM25/Push Gate
+    # Agent query -> search, under the middle gap of band 2
     draw_elbow([(21.45, 24.7), (25.0, 24.7), (25.0, 19.3), (58.6, 19.3), (58.6, 21.75)], col=BLUE_SOFT, lw=1.5, ls="--")
-    draw_pill(25.0, 26.8, "提问", BLUE_SOFT)
+    draw_pill(25.0, 26.8, "查询", BLUE_SOFT)
 
-    # Entity + BM25 -> Push Gate
-    draw_elbow([(66.85, 25.7), (70.5, 25.7), (70.5, 37.4), (74.15, 37.4)], col=BLUE_MAIN, lw=1.8)
+    # search -> results
+    draw_elbow([(66.85, 25.7), (70.5, 25.7), (70.5, 34.7), (74.15, 34.7)], col=BLUE_MAIN, lw=1.8)
 
-    # tbrain flag -> pending.json
+    # flag -> checks -> rules -> startup note
     draw_arrow((21.45, 12.3), (28.55, 12.3), col=AMBER_MAIN, lw=1.8)
-    draw_pill(25.0, 14.8, "打标", AMBER_MAIN)
-
-    # pending.json + index_meta.json -> New session start injection
-    draw_elbow([(37.6, 17.25), (37.6, 18.4), (70.5, 18.4), (70.5, 21.6), (74.15, 21.6)], col=AMBER_MAIN, lw=1.5)
-    draw_elbow([(66.85, 12.3), (70.5, 12.3), (70.5, 21.6), (74.15, 21.6)], col=BLUE_MAIN, lw=1.7)
+    draw_pill(25.0, 14.8, "记录", AMBER_MAIN)
+    draw_arrow((46.65, 12.3), (48.55, 12.3), col=AMBER_MAIN, lw=1.6)
+    draw_elbow([(66.85, 12.3), (70.5, 12.3), (70.5, 16.3), (74.15, 16.3)], col=BLUE_MAIN, lw=1.7)
 
     # Bottom colored semantic legend
     fig.legend(
         handles=[
             Patch(facecolor=BLUE_MAIN, edgecolor=BLUE_MAIN, label="确定性 Rust 核心存储与检索"),
-            Patch(facecolor=GREEN_MAIN, edgecolor=GREEN_MAIN, label="会话注入与验货输出"),
-            Patch(facecolor=AMBER_MAIN, edgecolor=AMBER_MAIN, label="人工打标与待合并变更"),
-            Patch(facecolor=RED_MAIN, edgecolor=RED_MAIN, label="子任务跳过归档隔离"),
+            Patch(facecolor=GREEN_MAIN, edgecolor=GREEN_MAIN, label="给 Agent 的内容"),
+            Patch(facecolor=AMBER_MAIN, edgecolor=AMBER_MAIN, label="规则变化"),
+            Patch(facecolor=RED_MAIN, edgecolor=RED_MAIN, label="子任务不写入"),
         ],
         loc="lower center", bbox_to_anchor=(0.5, 0.015), ncol=4, fontsize=8.6,
         frameon=False, handlelength=1.2, columnspacing=1.6,
@@ -627,12 +619,12 @@ def fig_comparison_matrix() -> None:
         fontsize=9.3, color=NEUTRAL_DARK, ha="left", va="top",
     )
 
-    # Column geometry: [Feature label, Tbrain V2.4, Manual Rules, LLM Summary Plugins, Plain Search]
+    # Column geometry: [Feature label, Tbrain, Manual Rules, LLM Summary Plugins, Plain Search]
     col_x = [1.0, 26.5, 45.0, 63.0, 81.5]
     col_w = [24.8, 17.8, 17.3, 17.8, 17.5]
     headers = [
         ("对比维度", "#F1F5F9", "#334155"),
-        ("Tbrain V2.4", BLUE_MAIN, WHITE),
+        ("Tbrain", BLUE_MAIN, WHITE),
         ("手写规则文件\n(如 CLAUDE.md)", "#F1F5F9", "#334155"),
         ("典型云端 LLM\n摘要记忆插件", "#F1F5F9", "#334155"),
         ("朴素全文 / 向量\n检索方案", "#F1F5F9", "#334155"),
@@ -681,7 +673,7 @@ def fig_comparison_matrix() -> None:
         ),
         (
             "长期规则带出处\n规则可回溯至原话",
-            ("✓ 校验 #U / #A+U", "good"),
+            ("✓ 程序核对原话", "good"),
             ("△ 依赖人工维护", "warn"),
             ("✕ 多无强制出处校验", "bad"),
             ("— 无规则沉淀层", "none"),
@@ -694,18 +686,18 @@ def fig_comparison_matrix() -> None:
             ("✕ 多无进程级隔离", "bad"),
         ),
         (
-            "冲突最新优先\n打标记录、下轮优先提示",
-            ("✓ tbrain flag 队列", "good"),
+            "旧规则不冒充现行\n修订、撤销立即生效",
+            ("✓ 标明已取代", "good"),
             ("△ 需手动改文件", "warn"),
             ("✕ 旧摘要易回流", "bad"),
             ("✕ 新旧片段混排", "bad"),
         ),
         (
-            "项目检查防缩水\n配置数量与命中上限校验",
-            ("✓ contract.toml", "good"),
-            ("— 无内置检查", "none"),
-            ("— 无内置检查", "none"),
-            ("— 无内置检查", "none"),
+            "没给全会说明\n命中几条、显示几条",
+            ("✓ 写明并可翻页", "good"),
+            ("— 不涉及检索", "none"),
+            ("✕ 多无说明", "bad"),
+            ("△ 多只给前几条", "warn"),
         ),
     ]
 
@@ -749,7 +741,7 @@ def fig_comparison_matrix() -> None:
     # Bottom footnote
     ax.text(
         1.0, 2.2,
-        "注：对照常见简化方案的典型默认形态；实测（防污染 23/24 vs 无保护记忆 18/24、LoCoMo V2.4+Dreaming+P2 82.93%）见下文，不跨口径硬比论文跑分。",
+        "注：对照常见简化方案的典型默认形态；实测（V2.4 防污染 23/24 vs 无保护记忆 18/24、LoCoMo 82.93%，含当时的 Dreaming）见下文，不跨口径硬比论文跑分。",
         fontsize=8.1, color=NEUTRAL_DARK, ha="left", va="center",
     )
 

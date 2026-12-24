@@ -7,22 +7,15 @@ use std::fmt::Write as _;
 use std::io::{self, Read};
 use std::path::PathBuf;
 use tbrain_core::config::{config_path, load_config, save_config, TbrainConfig};
-use tbrain_core::contract::write_default_contract;
 use tbrain_core::hook::handle_hook;
 use tbrain_core::hosts::{connect_host, disconnect_host, status_all, ALL_HOSTS};
 use tbrain_core::role::role_and_caller;
-use tbrain_core::rules::{render_rules_text, resolve_effective_rules};
+use tbrain_core::rules::{render_rules_text, resolve_memory_rules};
 use tbrain_core::ruleops::{apply_rule_request, RuleOp, RuleRequest, RuleScope};
-use tbrain_core::search::{
-    list_facts, list_sessions, read_memory_batch, search_memory, FactsRequest, ListRequest,
-    ReadBatchItem, ReadRequest, SearchRequest,
-};
+use tbrain_core::read::{list_sessions, read_memory_batch, ListRequest, ReadBatchItem, ReadRequest};
+use tbrain_core::search::{render_text, search_memory, SearchRequest};
 use tbrain_core::storage::{ProjectStore, RuleLevel};
 use tbrain_core::usage::{message_kind, summarize, Usage};
-use tbrain_core::verify::{
-    approve_ratchet, install_git_pre_commit, remove_git_pre_commit, resolve_project_and_repo,
-    run_verify,
-};
 
 #[derive(Parser)]
 #[command(
@@ -37,6 +30,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// 旧命令，已移除：只为不挡住旧版 Git 钩子（verify || exit 1）里的提交
+    #[command(hide = true)]
+    Verify {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        _args: Vec<String>,
+    },
     /// 只读汇总最近 N 天的本地使用日志
     Usage {
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..))]
@@ -58,7 +57,7 @@ enum Commands {
         /// 本会话的宿主键，见 Tbrain 启动提示；找不到该会话时报错，不改用其他会话
         #[arg(long)]
         host_key: String,
-        #[arg(long, value_parser = ["add", "supersede", "retire"])]
+        #[arg(long, value_parser = ["add", "supersede", "retire", "repeat"])]
         op: String,
         /// 用户原话中表明这项要求的一段原文（逐字）
         #[arg(long)]
@@ -140,7 +139,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// 搜索会话原话、事实与长期规则（命中的原话会标出对应规则是否现行）
+    /// 搜索会话原话与长期规则（命中的原话会标出对应规则是否现行）
     Search {
         #[arg(long)]
         project: String,
@@ -150,28 +149,29 @@ enum Commands {
         mode: String,
         #[arg(long, default_value = "all", value_parser = ["all", "user", "assistant"])]
         role: String,
-        #[arg(long, default_value = "auto", value_parser = ["auto", "raw", "pruned"])]
-        view: String,
+        /// 旧参数，已无作用：只有一份原话。保留它是为了不让旧提示里的命令报错
+        #[arg(long, hide = true)]
+        view: Option<String>,
         #[arg(long)]
         since: Option<String>,
         #[arg(long)]
         until: Option<String>,
         #[arg(long, default_value_t = 12)]
         limit: usize,
-        #[arg(long, default_value = "relevance", value_parser = ["relevance", "session"])]
-        group_by: String,
+        /// 旧参数：session 等于 --max-windows 1
+        #[arg(long, hide = true, value_parser = ["relevance", "session"])]
+        group_by: Option<String>,
         #[arg(long, default_value_t = 1)]
         page: usize,
-        #[arg(long, default_value_t = 3)]
+        /// 一场会话在一页里最多放几条消息
+        #[arg(long, default_value_t = 20)]
         max_windows: usize,
         #[arg(long, default_value_t = 1200)]
         snippet_chars: usize,
-        #[arg(long)]
-        no_facts: bool,
         /// auto：查询里的时间说法（“上周”“two weeks ago”）让那段时间的会话排在前面；off：只按关键词
         #[arg(long, default_value = "auto", value_parser = ["auto", "off"])]
         time: String,
-        /// auto：关键词搜不到或结果很少时，用本地向量模型按意思补充（需 `tbrain vector install`）；off：只按关键词
+        /// auto：查询的词在记忆里搜不到时，才用本地向量模型按意思找几条（需 `tbrain vector install`）；off：只按关键词
         #[arg(long, default_value = "auto", value_parser = ["auto", "off"])]
         vector: String,
         #[arg(long)]
@@ -187,8 +187,9 @@ enum Commands {
         stdin_json: bool,
         #[arg(long, default_value = "all", value_parser = ["all", "user", "assistant"])]
         role: String,
-        #[arg(long, default_value = "auto", value_parser = ["auto", "raw", "pruned"])]
-        view: String,
+        /// 旧参数，已无作用：只有一份原话。保留它是为了不让旧提示里的命令报错
+        #[arg(long, hide = true)]
+        view: Option<String>,
         #[arg(long, default_value_t = 1)]
         start: usize,
         #[arg(long, default_value_t = 200)]
@@ -204,51 +205,12 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// 按时间线导出全部经 #U# 出处校验的用户原子事实与长期规则
-    Facts {
-        #[arg(long)]
-        project: String,
-        #[arg(long)]
-        since: Option<String>,
-        #[arg(long)]
-        until: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// 确定性查询当前已仲裁规则、硬门禁与 Git 改动命中的用户功能
+    /// 列出现行长期规则及其原话
     Rules {
         #[arg(long)]
         project: String,
         #[arg(long)]
-        cwd: Option<String>,
-        #[arg(long)]
         json: bool,
-    },
-    /// 运行确定性门禁、结构防长歪扫描与单向棘轮验货，生成验货证据单
-    Verify {
-        #[arg(long)]
-        project: String,
-        #[arg(long)]
-        cwd: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// 在项目仓库初始化 .tbrain/contract.toml 模板
-    InitContract {
-        #[arg(long)]
-        project: String,
-        #[arg(long)]
-        cwd: Option<String>,
-    },
-    /// 棘轮人工批准（仅在用户故意删减或放宽旧门禁时使用）
-    Ratchet {
-        #[command(subcommand)]
-        action: RatchetAction,
-    },
-    /// 可选：为指定项目仓库安装或清爽卸载 Git pre-commit 门禁钩子
-    Gate {
-        #[command(subcommand)]
-        action: GateAction,
     },
     /// 可选的本地向量兜底：install 下载模型，status 查看状态，warm 预先计算已有记忆的向量
     Vector {
@@ -278,32 +240,6 @@ enum VectorAction {
     Warm {
         #[arg(long)]
         project: Option<String>,
-    },
-}
-
-#[derive(Subcommand)]
-enum RatchetAction {
-    Approve {
-        #[arg(long)]
-        project: String,
-        #[arg(long)]
-        cwd: Option<String>,
-    },
-}
-
-#[derive(Subcommand)]
-enum GateAction {
-    Install {
-        #[arg(long)]
-        project: String,
-        #[arg(long)]
-        cwd: Option<String>,
-    },
-    Remove {
-        #[arg(long)]
-        project: String,
-        #[arg(long)]
-        cwd: Option<String>,
     },
 }
 
@@ -365,6 +301,7 @@ fn with_usage(
 fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Commands::Verify { .. } => eprintln!("`tbrain verify` 已移除；这个 Git 钩子可以删掉"),
         Commands::Usage { days, json } => {
             let summary = summarize(days)?;
             if json {
@@ -424,6 +361,7 @@ fn run() -> Result<()> {
                 op: match op.as_str() {
                     "add" => RuleOp::Add,
                     "supersede" => RuleOp::Supersede,
+                    "repeat" => RuleOp::Repeat,
                     _ => RuleOp::Retire,
                 },
                 quote,
@@ -454,9 +392,11 @@ fn run() -> Result<()> {
                     "add" => format!("已新增 {} v{}（{} · {scope}）：{}", r.id, r.version, r.level.label(), r.text),
                     "supersede" => format!("已修订 {} → v{}（{} · {scope}）：{}", r.id, r.version, r.level.label(), r.text),
                     "retire" => format!("已撤销 {} v{}：{}", r.id, r.version, r.text),
-                    _ => format!("已有相同规则 {} v{}，未重复记录：{}", r.id, r.version, r.text),
+                    "repeat" => format!("已记录：{} v{} {}{}", r.id, r.version, r.text, r.repeat_note()),
+                    _ => format!("这句话已经记录在 {} v{}，未重复记录：{}", r.id, r.version, r.text),
                 };
-                writeln!(output, "{line}\n依据 {}", r.source_ref)?;
+                let source = r.repeats.last().filter(|_| outcome.action == "repeat").map_or(&r.source_ref, |again| &again.source_ref);
+                writeln!(output, "{line}\n依据 {source}")?;
             }
             Ok(())
         })?,
@@ -524,6 +464,7 @@ fn run() -> Result<()> {
                     let proj = cfg.upsert_project(name, paths);
                     save_config(&cfg)?;
                     let store = ProjectStore::new(&cfg.memory_root, &proj.id, &proj.name);
+                    let _guard = store.lock()?;
                     store.ensure_initialized()?;
                     println!("{}", serde_json::to_string_pretty(&proj)?);
                 }
@@ -558,7 +499,6 @@ fn run() -> Result<()> {
                 .find(|p| p.id == project || p.name.eq_ignore_ascii_case(&project))
                 .ok_or_else(|| anyhow::anyhow!("未找到项目: {}", project))?;
             let store = ProjectStore::new(&cfg.memory_root, &proj.id, &proj.name);
-            store.ensure_initialized()?;
             let meta = store.load_index_meta()?;
             if json {
                 println!(
@@ -612,7 +552,7 @@ fn run() -> Result<()> {
             query,
             mode,
             role,
-            view,
+            view: _,
             since,
             until,
             limit,
@@ -620,7 +560,6 @@ fn run() -> Result<()> {
             page,
             max_windows,
             snippet_chars,
-            no_facts,
             time,
             vector,
             json,
@@ -631,14 +570,11 @@ fn run() -> Result<()> {
                     query,
                     mode,
                     role,
-                    view,
                     since,
                     until,
                     limit,
-                    max_windows,
+                    max_windows: if group_by.as_deref() == Some("session") { 1 } else { max_windows },
                     snippet_chars,
-                    include_facts: !no_facts,
-                    group_by,
                     page,
                     time,
                     clock: None,
@@ -651,50 +587,9 @@ fn run() -> Result<()> {
                 result.total_matching_sessions,
             );
             if json {
-                writeln!(output, "{}", serde_json::to_string_pretty(&result)?)?;
+                writeln!(output, "{}", serde_json::to_string(&result)?)?;
             } else {
-                writeln!(output, "{}", result.coverage_summary)?;
-                if let Some(v) = &result.vector {
-                    let what = if v.used { format!("按意思补充 {} 场", v.added_sessions) } else { "未使用".into() };
-                    writeln!(output, "[向量兜底 {}] {what}{}", v.reason, v.note.as_deref().map(|n| format!("：{n}")).unwrap_or_default())?;
-                }
-                for hit in result.hits {
-                    let tag = if hit.by_meaning { "  [按意思]" } else { "" };
-                    writeln!(output, "\n{}  {}  {}{tag}", hit.date, hit.title, hit.path)?;
-                    for window in hit.windows {
-                        writeln!(
-                            output,
-                            "{} {}  {}",
-                            window.speaker_tag, window.block_id, window.excerpt
-                        )?;
-                    }
-                }
-                for fact in result.matched_facts {
-                    let quote = fact
-                        .quote
-                        .as_deref()
-                        .map(|quote| format!(" | “{quote}”"))
-                        .unwrap_or_default();
-                    writeln!(
-                        output,
-                        "[{}] {} ({}{quote})",
-                        fact.basis, fact.text, fact.source_ref
-                    )?;
-                }
-                for rule in result.matched_rules {
-                    writeln!(output, "[长期规则] {} ({})", rule.text, rule.source_ref)?;
-                }
-                if !result.unexpanded_sessions.is_empty() {
-                    writeln!(output, "\n后续页会话")?;
-                    for session in result.unexpanded_sessions {
-                        let line: String =
-                            format!("{} {} {}", session.date, session.session_id, session.title)
-                                .chars()
-                                .take(60)
-                                .collect();
-                        writeln!(output, "{line}")?;
-                    }
-                }
+                write!(output, "{}", render_text(&result))?;
             }
             Ok(())
         })?,
@@ -703,7 +598,7 @@ fn run() -> Result<()> {
             target,
             stdin_json,
             role,
-            view,
+            view: _,
             start,
             limit,
             around_line,
@@ -722,7 +617,6 @@ fn run() -> Result<()> {
                     .map(|target| ReadRequest {
                         target,
                         role: role.clone(),
-                        view: view.clone(),
                         start,
                         limit,
                         around_line,
@@ -762,9 +656,8 @@ fn run() -> Result<()> {
                     };
                     writeln!(
                         output,
-                        "{} [{}] ({}–{}/{})",
+                        "{} ({}–{}/{})",
                         result.resolved_path,
-                        result.view_used,
                         result.start,
                         result.end,
                         result.total_lines
@@ -784,109 +677,19 @@ fn run() -> Result<()> {
             }
             Ok(())
         })?,
-        Commands::Facts {
-            project,
-            since,
-            until,
-            json,
-        } => with_usage("facts", &project, |cfg, usage, output| {
-            let result = list_facts(
-                &project_store(cfg, &project)?,
-                &FactsRequest { since, until },
-            )?;
-            usage.set_counts(result.facts.len(), result.total_facts);
+        Commands::Rules { project, json } => with_usage("rules", &project, |cfg, usage, output| {
+            let memory = resolve_memory_rules(cfg, &project)?;
+            usage.set_counts(memory.rules.len(), memory.rules.len());
             if json {
-                writeln!(output, "{}", serde_json::to_string_pretty(&result)?)?;
-            } else {
-                writeln!(
-                    output,
-                    "共 {} 条已校验事实（覆盖 {} 场会话），{} 条活跃长期规则",
-                    result.total_facts,
-                    result.total_sessions_with_facts,
-                    result.rules.len()
-                )?;
-                for f in result.facts {
-                    let d = f.event_date.as_deref().unwrap_or(&f.session_date);
-                    writeln!(
-                        output,
-                        "- [{} | rec:{}] {} ({})",
-                        d, f.session_date, f.text, f.source_ref
-                    )?;
-                }
-            }
-            Ok(())
-        })?,
-        Commands::Rules { project, cwd, json } => with_usage("rules", &project, |cfg, usage, output| {
-            let cwd_path = cwd.as_deref().map(std::path::Path::new);
-            let report = resolve_effective_rules(cfg, &project, cwd_path)?;
-            usage.set_counts(report.effective_rules.len(), report.effective_rules.len());
-            if json {
+                let report = serde_json::json!({
+                    "project_id": memory.project.id, "project_name": memory.project.name, "rules": memory.rules,
+                });
                 writeln!(output, "{}", serde_json::to_string_pretty(&report)?)?;
             } else {
-                output.push_str(&render_rules_text(&report));
+                output.push_str(&render_rules_text(cfg, &memory));
             }
             Ok(())
         })?,
-        Commands::Verify { project, cwd, json } => {
-            let mut passed = false;
-            with_usage("verify", &project, |cfg, usage, output| {
-                let cwd_path = cwd.as_deref().map(std::path::Path::new);
-                let artifact = run_verify(cfg, &project, cwd_path)?;
-                let total = artifact.checks.len() + artifact.fitness.len();
-                usage.set_counts(total, total);
-                passed = artifact.passed;
-                if !passed {
-                    usage.error_kind = Some("verification_failed");
-                }
-                if json {
-                    writeln!(output, "{}", serde_json::to_string_pretty(&artifact)?)?;
-                } else {
-                    writeln!(
-                        output,
-                        "{}",
-                        std::fs::read_to_string(&artifact.artifact_path)?
-                    )?;
-                }
-                Ok(())
-            })?;
-            if !passed {
-                std::process::exit(1);
-            }
-        }
-        Commands::InitContract { project, cwd } => {
-            let cfg = load_config()?;
-            let cwd_path = cwd.as_deref().map(std::path::Path::new);
-            let (proj, repo_dir) = resolve_project_and_repo(&cfg, &project, cwd_path)?;
-            let path = write_default_contract(&repo_dir, &proj.name)?;
-            println!("{}", serde_json::json!({ "ok": true, "path": path }));
-        }
-        Commands::Ratchet { action } => {
-            let cfg = load_config()?;
-            match action {
-                RatchetAction::Approve { project, cwd } => {
-                    let cwd_path = cwd.as_deref().map(std::path::Path::new);
-                    let next = approve_ratchet(&cfg, &project, cwd_path)?;
-                    println!("{}", serde_json::to_string_pretty(&next)?);
-                }
-            }
-        }
-        Commands::Gate { action } => {
-            let cfg = load_config()?;
-            match action {
-                GateAction::Install { project, cwd } => {
-                    let cwd_path = cwd.as_deref().map(std::path::Path::new);
-                    let (proj, repo_dir) = resolve_project_and_repo(&cfg, &project, cwd_path)?;
-                    let p = install_git_pre_commit(&repo_dir, &current_exe(), &proj.id)?;
-                    println!("{}", serde_json::json!({ "ok": true, "hook": p }));
-                }
-                GateAction::Remove { project, cwd } => {
-                    let cwd_path = cwd.as_deref().map(std::path::Path::new);
-                    let (_proj, repo_dir) = resolve_project_and_repo(&cfg, &project, cwd_path)?;
-                    let removed = remove_git_pre_commit(&repo_dir)?;
-                    println!("{}", serde_json::json!({ "ok": true, "removed": removed }));
-                }
-            }
-        }
         Commands::Vector { action } => {
             use tbrain_core::vector;
             match action {

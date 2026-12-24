@@ -1,4 +1,4 @@
-//! docs/VECTOR.md: the vector fallback joins only when keywords have little to go on.
+//! docs/VECTOR.md: the vector fallback answers only when the words of the query are not in the memory.
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use tbrain_core::search::{search_memory, SearchRequest, SearchResult};
@@ -88,10 +88,10 @@ fn a_chinese_query_over_english_memory_is_found_by_meaning() {
     let (calls, e) = embedder(false);
     let r = search(&store, "登录 超时", Some(e.clone()), "auto");
     let v = r.vector.as_ref().expect("fallback considered");
-    assert_eq!((v.reason.as_str(), v.used), ("cross_language", true));
+    assert_eq!((v.reason.as_str(), v.used), ("no_match", true));
     assert!(lines(&r)[0].contains("login page timed out"), "{:?}", lines(&r));
-    assert!(r.hits[0].by_meaning);
-    assert!(v.added_sessions >= 1);
+    assert!(r.hits[0].windows[0].by_meaning);
+    assert!((1..=5).contains(&v.added));
 
     // The second search reuses every message vector; only the query (never cached) is embedded.
     let before = calls.texts.load(Ordering::SeqCst);
@@ -101,32 +101,41 @@ fn a_chinese_query_over_english_memory_is_found_by_meaning() {
 }
 
 #[test]
-fn few_keyword_hits_are_topped_up_by_meaning() {
-    let (_tmp, store) = store_with("few", &[
-        ("a", "Deploy checklist for staging."),
-        ("b", "The release went out on Friday."),
-        ("c", "Lunch plans."),
-        ("d", "Login page notes."),
+fn any_word_found_leaves_vectors_out() {
+    // One message says "deploy". Another says "release", which means the same, but the words of the
+    // query were found, so the model is not asked and nothing else is mixed in.
+    let (_tmp, store) = store_with("found", &[
+        ("a", "Deploy checklist for staging."), ("b", "The release went out on Friday."), ("c", "Lunch plans."),
     ]);
-    let (_, e) = embedder(false);
-    // One session says "deploy"; the one that says "release" means the same and joins it.
+    let (calls, e) = embedder(false);
     let r = search(&store, "deploy", Some(e), "auto");
-    let v = r.vector.as_ref().unwrap();
-    assert_eq!((v.reason.as_str(), v.used), ("few_hits", true));
-    let l = lines(&r);
-    assert!(l[0].contains("Deploy checklist") && !r.hits[0].by_meaning, "{l:?}");
-    assert!(l[1].contains("release went out") && r.hits[1].by_meaning, "{l:?}");
+    assert!(r.vector.is_none());
+    assert_eq!(lines(&r), ["Deploy checklist for staging."]);
+    assert_eq!(calls.calls.load(Ordering::SeqCst), 0);
 }
 
 #[test]
-fn enough_keyword_hits_leave_vectors_out() {
-    let (_tmp, store) = store_with("plenty", &[
-        ("a", "login form"), ("b", "login timeout"), ("c", "login page"), ("d", "deploy"),
-    ]);
-    let (calls, e) = embedder(false);
-    let r = search(&store, "login", Some(e), "auto");
-    assert!(r.vector.is_none());
-    assert_eq!(calls.calls.load(Ordering::SeqCst), 0);
+fn no_word_found_falls_back_to_meaning() {
+    let (_tmp, store) = store_with("none", &[("a", "The release went out on Friday."), ("b", "Lunch plans.")]);
+    let (_, e) = embedder(false);
+    let r = search(&store, "deploy", Some(e), "auto");
+    let v = r.vector.as_ref().unwrap();
+    assert_eq!((v.reason.as_str(), v.used), ("no_match", true));
+    assert!(lines(&r)[0].contains("release went out") && r.hits[0].windows[0].by_meaning, "{:?}", lines(&r));
+    // Nothing found by meaning is counted as a match of the words.
+    assert_eq!((r.user_messages.matched, r.total_matching_sessions), (0, 0));
+}
+
+#[test]
+fn words_found_come_before_anything_found_by_meaning() {
+    // "proxy" is in the memory, the Chinese words are not.
+    let (_tmp, store) = english_memory("mix");
+    let (_, e) = embedder(false);
+    let r = search(&store, "部署 proxy", Some(e), "auto");
+    assert_eq!(r.vector.as_ref().unwrap().reason, "cross_language");
+    let l = lines(&r);
+    assert!(l[0].contains("proxy change") && !r.hits[0].windows[0].by_meaning, "{l:?}");
+    assert!(r.hits[1..].iter().any(|h| h.windows[0].by_meaning && h.windows[0].excerpt.contains("Release notes")), "{l:?}");
 }
 
 #[test]
@@ -158,8 +167,8 @@ fn off_and_strict_mode_never_use_vectors() {
 fn a_failing_model_leaves_the_keyword_result_alone() {
     let (_tmp, store) = english_memory("fail");
     let (_, e) = embedder(true);
-    let with = search(&store, "deploy kitten", Some(e), "auto");
-    let without = search(&store, "deploy kitten", None, "off");
+    let with = search(&store, "登录 proxy", Some(e), "auto");
+    let without = search(&store, "登录 proxy", None, "off");
     let v = with.vector.as_ref().unwrap();
     assert!(!v.used && v.note.as_deref().unwrap().contains("model crashed"));
     assert_eq!(lines(&with), lines(&without));
@@ -191,7 +200,33 @@ fn sessions_in_a_wide_time_window_are_ranked_by_meaning_and_open_on_the_match() 
     })
     .unwrap();
     let v = r.vector.as_ref().unwrap();
-    assert_eq!((v.reason.as_str(), v.used), ("cross_language", true));
-    assert!(r.hits[0].by_meaning, "{:?}", lines(&r));
+    assert_eq!((v.reason.as_str(), v.used), ("no_match", true));
+    assert!(r.hits[0].windows[0].by_meaning, "{:?}", lines(&r));
     assert!(r.hits[0].windows[0].excerpt.contains("login page timed out"), "{:?}", r.hits[0].windows[0].excerpt);
+}
+
+#[test]
+fn a_message_found_by_meaning_is_not_repeated_on_a_later_page() {
+    let (_tmp, store) = store_with("once", &[
+        ("a", "Miso miso miso eats."),
+        ("b", "The login page timed out, says Miso."),
+    ]);
+    let (_, e) = embedder(false);
+    let mut seen = Vec::new();
+    for page in 1..=3 {
+        let r = search_memory(&store, &SearchRequest {
+            query: "登录 超时 Miso".into(), limit: 1, max_windows: 1, page, embedder: Some(e.clone()), ..Default::default()
+        }).unwrap();
+        seen.extend(r.hits.iter().flat_map(|h| h.windows.iter().map(|w| (h.session_id.clone(), w.block_id.clone()))));
+    }
+    let distinct: std::collections::HashSet<_> = seen.iter().collect();
+    assert_eq!((seen.len(), distinct.len()), (2, 2), "{seen:?}");
+}
+
+#[test]
+fn a_single_chinese_character_does_not_trigger() {
+    let (_tmp, store) = english_memory("single");
+    let (calls, e) = embedder(false);
+    assert!(search(&store, "Miso 猫", Some(e), "auto").vector.is_none());
+    assert_eq!(calls.calls.load(Ordering::SeqCst), 0);
 }

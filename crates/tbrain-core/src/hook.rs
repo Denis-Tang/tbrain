@@ -1,8 +1,9 @@
 use crate::config::{normalize_path_key, ProjectConfig, TbrainConfig};
+use crate::origin::is_host_notice;
 use crate::role::{detect_role, role_and_caller, AgentRole};
 use crate::ruleops::{evidence_excerpt, EXCERPT_CHARS};
 use crate::storage::{
-    parse_flexible_timestamp, parse_source_ref_blocks, ActiveSessionRecord,
+    parse_flexible_timestamp, parse_source_ref, ActiveSessionRecord,
     IndexMeta, LongTermRule, ProjectStore, RuleLevel, SeenRule,
 };
 use crate::usage::Usage;
@@ -60,6 +61,53 @@ mod tests {
         assert!(!is_follow_up_invocation("user_prompt", &json!({ "invocationNum": 3 })));
     }
 
+    // S36
+    #[test]
+    fn messages_added_while_antigravity_works_are_stored_at_the_end_of_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = TbrainConfig::default();
+        cfg.role_policy.ignore_subprocesses = false;
+        cfg.memory_root = dir.path().join("memory");
+        let repo = dir.path().join("repo").display().to_string();
+        let project = cfg.upsert_project("Demo".into(), vec![repo.clone()]);
+        let store = ProjectStore::new(&cfg.memory_root, &project.id, &project.name);
+        let log = dir.path().join("transcript.jsonl");
+        let mut rows = Vec::new();
+        let mut say = |minute: u32, kind: &str, text: &str| {
+            let user = kind == "USER_INPUT";
+            let content = if user { format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>") } else { text.into() };
+            rows.push(json!({ "type": kind, "source": if user { "USER_EXPLICIT" } else { "MODEL" }, "content": content,
+                "created_at": format!("2026-12-01T08:{minute:02}:00Z") }).to_string());
+            let cut: Vec<String> = rows.iter().map(|row| row.replace("结尾", "<truncated>")).collect();
+            fs::write(&log, cut.join("\n")).unwrap();
+            fs::write(dir.path().join("transcript_full.jsonl"), rows.join("\n")).unwrap();
+        };
+        let hook = |event: &str, minute: u32, extra: Value| {
+            let mut payload = json!({ "cwd": repo, "session_id": "s", "timestamp": format!("2026-12-01T08:{minute:02}:01Z"),
+                "transcriptPath": log.display().to_string() });
+            payload.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            handle_hook(&cfg, "antigravity", event, &payload).unwrap();
+        };
+        let long = format!("{}结尾", "长".repeat(250));
+        say(0, "USER_INPUT", "登记之前说的");
+        say(1, "USER_INPUT", "换个配色");
+        hook("pre_invocation", 1, json!({ "invocationNum": 0, "lastUserInput": "换个配色" }));
+        say(2, "USER_INPUT", "忘记说了，只换蓝色");
+        say(3, "USER_INPUT", &long);
+        hook("pre_invocation", 3, json!({ "invocationNum": 4 }));
+        say(4, "PLANNER_RESPONSE", "好了");
+        hook("stop", 4, json!({}));
+        hook("stop", 5, json!({}));
+        say(6, "USER_INPUT", "换个配色");
+        hook("pre_invocation", 6, json!({ "invocationNum": 0, "lastUserInput": "换个配色" }));
+        say(7, "PLANNER_RESPONSE", "又换了");
+        hook("stop", 7, json!({}));
+        let path = store.root.join(&store.load_index_meta().unwrap().sessions[0].raw_rel_path);
+        let blocks: Vec<_> = crate::storage::read_and_parse_session(&path).unwrap().blocks.into_iter().map(|b| (b.block_id, b.content)).collect();
+        let expected = [("U1", "换个配色"), ("U2", "忘记说了，只换蓝色"), ("U3", &long), ("A3", "好了"), ("U4", "换个配色"), ("A4", "又换了")];
+        assert_eq!(blocks, expected.map(|(id, text)| (id.to_string(), text.to_string())));
+    }
+
     #[test]
     fn reads_last_antigravity_planner_reply_from_transcript() {
         let dir = tempfile::tempdir().unwrap();
@@ -109,8 +157,8 @@ pub fn handle_hook(cfg: &TbrainConfig, host: &str, event: &str, payload: &Value)
     if usage.enabled() {
         usage.project = project.map(|project| project.id.clone());
         usage.event = Some(match event {
-            "session_start" | "post_compact" | "user_prompt" | "pre_invocation" | "stop"
-            | "session_end" => event.into(),
+            "session_start" | "post_compact" | "user_prompt" | "user_message" | "pre_invocation"
+            | "stop" | "session_end" => event.into(),
             _ => "other".into(),
         });
         usage.out_chars = result.as_ref().map_or(3, |out| out.to_string().chars().count() + 1);
@@ -165,7 +213,7 @@ fn handle_project_hook(
         }
         "user_prompt" | "pre_invocation" => {
             let prompt = extract_prompt(payload);
-            if !prompt.is_empty() {
+            if !prompt.is_empty() && !is_host_notice(host, &prompt) {
                 let _ = store.append_message_from(host, &host_session_id, "user", &prompt, now, origin.as_ref())?;
             }
             let state = store.load_active_state()?;
@@ -190,7 +238,21 @@ fn handle_project_hook(
             };
             Ok((context, 0))
         }
+        // Words the user sends while the agent is working. The host cannot take any context
+        // back at this point, so nothing is injected and no rule is marked as seen.
+        "user_message" => {
+            let prompt = extract_prompt(payload);
+            if !prompt.is_empty() && !is_host_notice(host, &prompt) {
+                store.append_message_from(host, &host_session_id, "user", &prompt, now, origin.as_ref())?;
+            }
+            Ok((String::new(), 0))
+        }
         "stop" | "session_end" => {
+            if host.eq_ignore_ascii_case("antigravity") {
+                for (text, at) in unrecorded_antigravity_messages(&store, &host_session_id, payload)? {
+                    store.append_message_from(host, &host_session_id, "user", &text, at, origin.as_ref())?;
+                }
+            }
             // 1. Direct assistant reply from payload if provided
             let reply = extract_assistant_reply(payload);
             if !reply.is_empty() {
@@ -266,21 +328,13 @@ fn startup_note(
         "用户提出、修改或取消长期要求，或纠正你违反了要求时，用 flag 记录（依据是用户原话）：\n\
          新增 `{command} flag --project \"{id}\" --host-key \"{host_key}\" --op add --level constraint|principle|decision --scope project|worktree --title \"<短标题>\" --quote \"<原话片段>\"`\n\
          修改或撤销加 `--op supersede|retire --target R<n> --base-version <当前版本>`；只纠正记错的标题、级别或范围时用 `--reuse-evidence` 代替 `--quote`。\n\
-         用户只是重复强调或纠正已有规则时不要新增。用户的指令与上面的硬约束冲突时，先向用户确认是否修改或撤销该约束。"
+         用户因为你没做到而再次强调或纠正一条已有规则时不要新增，用 `--op repeat --target R<n> --quote \"<原话片段>\"` 记一次；布置任务时顺带提到规则不用记。用户的指令与上面的硬约束冲突时，先向用户确认是否修改或撤销该约束。"
     ));
 
-    let total_facts: usize = meta.sessions.iter().map(|s| s.key_facts.len()).sum();
-    if total_facts > 0 {
-        lines.push(format!("可搜 {total_facts} 条历史事实摘要，细节以原话为准。"));
-    }
-    // A new session may not have a U1 block yet.
-    let target = format!("\"{session_id}\"");
     lines.push(format!(
-        "搜索示例：`{command} search --project \"{id}\" --query \"<关键词>\" --json`，关键词用记忆原文的语言（原文是英文就用英文搜）。\n\
-         多跳问题拆成多个关键词分别搜索。若 `unexpanded_sessions` 或 `coverage_summary` 显示还有未展开会话，加 `--page 2` 翻页。命中的会话先整场读取，一次可读多场；只有会话很长时才用 `--around-block` 定位局部。\n\
-         问题带时间（“上周”“two weeks ago”）就把时间说法原样写进查询，那段时间的会话会排在前面；结果里的 `dates` 是消息中时间说法换算出的日期，`days_ago` 是距今天数，算日子以它们为准。\n\
-         原话示例：`{command} read --project \"{id}\" --target {target} --view raw --json`\n\
-         区分 [USER] 原话与 [ASSISTANT] 回复，助手估算不能作为用户事实。"
+        "查以前说过的话：`{command} search --project \"{id}\" --query \"<关键词>\"`。关键词用记忆原文的语言，几件事分开搜；问题带时间（“上周”“two weeks ago”）就原样写进查询。\n\
+         结果先列用户原话 [USER]，再列助手回复 [ASSISTANT]；助手的估算不能当作用户事实。第一行写明还有多少没显示，需要就加 `--page 2`。算日子以结果给出的日期和天数为准。\n\
+         要细看就先读整场，一次可读多场：`{command} read --project \"{id}\" --target \"<会话路径>\"`；会话很长时才加 `--around-block <消息编号>`。"
     ));
     if command.starts_with('"') {
         lines.push(POWERSHELL_COMMAND_HINT.into());
@@ -315,15 +369,18 @@ fn deliver_startup(
     Ok(context)
 }
 
-/// Constraints and principles that apply here, most recently changed first.
+/// Constraints and principles that apply here: those the user had to repeat most, then the most
+/// recently changed.
 fn visible_rules<'a>(meta: &'a IndexMeta, worktree: Option<&str>) -> Vec<&'a LongTermRule> {
     let here = worktree.map(normalize_path_key);
-    meta.rules
+    let mut rules: Vec<_> = meta.rules
         .iter()
         .rev()
         .filter(|r| r.level != RuleLevel::Decision)
         .filter(|r| r.worktree.as_deref().is_none_or(|w| Some(normalize_path_key(w)) == here))
-        .collect()
+        .collect();
+    rules.sort_by_key(|r| std::cmp::Reverse(r.repeats.len()));
+    rules
 }
 
 fn seen_rules(rules: &[&LongTermRule]) -> Vec<SeenRule> {
@@ -339,12 +396,10 @@ fn scope_label(rule: &LongTermRule) -> &'static str {
 
 fn read_command(project: &ProjectConfig, source_ref: &str) -> String {
     let command = current_injected_command();
-    match parse_source_ref_blocks(source_ref) {
-        Some((path, blocks)) => format!(
-            "`{command} read --project \"{}\" --target \"{path}\" --around-block {}`",
-            project.id,
-            blocks.last().map(String::as_str).unwrap_or("U1")
-        ),
+    match parse_source_ref(source_ref) {
+        Some((path, block)) => {
+            format!("`{command} read --project \"{}\" --target \"{path}\" --around-block {block}`", project.id)
+        }
         None => format!("出处 {source_ref}"),
     }
 }
@@ -353,12 +408,13 @@ fn read_command(project: &ProjectConfig, source_ref: &str) -> String {
 fn render_constraint(store: &ProjectStore, project: &ProjectConfig, rule: &LongTermRule, head: &str) -> String {
     let (excerpt, cut) = evidence_excerpt(store, rule, EXCERPT_CHARS);
     let tail = if cut { format!("（已截断，全文 {}）", read_command(project, &rule.source_ref)) } else { String::new() };
-    format!("- {head}{} v{} {}（{}）\n  原话：「{excerpt}」{tail}", rule.id, rule.version, rule.text, scope_label(rule))
+    format!("- {head}{} v{} {}（{}{}）\n  原话：「{excerpt}」{tail}", rule.id, rule.version, rule.text, scope_label(rule), rule.repeat_note())
 }
 
 /// The rules block of the startup note (docs/MEMORY_RULES.md §4).
 pub(crate) fn render_rules(store: &ProjectStore, project: &ProjectConfig, meta: &IndexMeta, worktree: Option<&str>) -> String {
     let visible = visible_rules(meta, worktree);
+    let often = visible.iter().any(|r| r.repeats.len() >= 2);
     let (constraints, principles): (Vec<_>, Vec<_>) =
         visible.into_iter().partition(|r| r.level == RuleLevel::Constraint);
     let mut out = String::from("【项目硬约束】必须遵守，以用户原话为准：");
@@ -378,8 +434,8 @@ pub(crate) fn render_rules(store: &ProjectStore, project: &ProjectConfig, meta: 
             out.push_str(&entry);
         } else {
             overflow.push(format!(
-                "- {} v{} {}（{}）原话 {}",
-                rule.id, rule.version, rule.text, scope_label(rule), read_command(project, &rule.source_ref)
+                "- {} v{} {}（{}{}）原话 {}",
+                rule.id, rule.version, rule.text, scope_label(rule), rule.repeat_note(), read_command(project, &rule.source_ref)
             ));
         }
     }
@@ -387,8 +443,12 @@ pub(crate) fn render_rules(store: &ProjectStore, project: &ProjectConfig, meta: 
         out.push_str(&format!("\n另有 {} 条硬约束因篇幅未展开原话，同样必须遵守：\n{}", overflow.len(), overflow.join("\n")));
     }
     if !principles.is_empty() {
-        let titles: Vec<_> = principles.iter().map(|r| format!("{} {}", r.id, r.text)).collect();
+        let titles: Vec<_> = principles.iter().map(|r| format!("{} {}{}", r.id, r.text, r.repeat_note())).collect();
         out.push_str(&format!("\n【长期原则】{}（原话用 `rules` 或 `read` 查看）", titles.join("；")));
+    }
+    out.push_str(&crate::rules::damage_note(meta));
+    if often {
+        out.push_str("\n标明“重复纠正”的规则光靠提醒没有管住：动手前先逐条核对；能自动检查的，向用户提议在项目里加测试或检查脚本。");
     }
     out
 }
@@ -556,6 +616,62 @@ fn extract_transcript_path(payload: &Value) -> Option<String> {
         }
     }
     None
+}
+
+/// Antigravity tells hooks of a user message only when it starts a turn. What the user added while
+/// the agent worked is in the transcript: the messages since the last stored reply that are not
+/// stored yet, in order.
+fn unrecorded_antigravity_messages(
+    store: &ProjectStore,
+    host_session_id: &str,
+    payload: &Value,
+) -> Result<Vec<(String, DateTime<Utc>)>> {
+    let state = store.load_active_state()?;
+    let Some(rec) = state.by_host_key.get(&format!("antigravity:{host_session_id}")) else {
+        return Ok(Vec::new());
+    };
+    let Some(path) = extract_transcript_path(payload).map(std::path::PathBuf::from) else {
+        return Ok(Vec::new());
+    };
+    // transcript.jsonl cuts long messages short; the full copy is next to it.
+    let full = path.with_file_name("transcript_full.jsonl");
+    let Ok(raw) = fs::read(&full).or_else(|_| fs::read(&path)) else {
+        return Ok(Vec::new());
+    };
+    let session = crate::storage::read_and_parse_session(&store.root.join(&rec.session_rel_path))?;
+    let replied = session.blocks.iter().rposition(|b| b.role == "assistant");
+    let since = replied
+        .and_then(|at| parse_flexible_timestamp(&session.blocks[at].timestamp))
+        // The first message is written down a moment after it was sent.
+        .or_else(|| parse_flexible_timestamp(&session.started_at).map(|t| t - chrono::Duration::seconds(5)));
+    let key = |text: &str| crate::storage::collapse_whitespace(text).chars().take(200).collect::<String>();
+    let mut stored: Vec<String> = session.blocks[replied.map_or(0, |at| at + 1)..]
+        .iter()
+        .filter(|b| b.role == "user")
+        .map(|b| key(&b.content))
+        .collect();
+    let mut missing = Vec::new();
+    for line in String::from_utf8_lossy(&raw).lines().filter(|l| l.contains("USER_INPUT")) {
+        let Ok(row) = serde_json::from_str::<Value>(line) else { continue };
+        let field = |name: &str| row.get(name).and_then(Value::as_str).unwrap_or_default();
+        if field("type") != "USER_INPUT" || field("source") != "USER_EXPLICIT" {
+            continue;
+        }
+        let Some(at) = parse_flexible_timestamp(field("created_at")).filter(|at| since.is_none_or(|since| *at > since)) else {
+            continue;
+        };
+        let text = field("content").split_once("<USER_REQUEST>")
+            .and_then(|(_, rest)| rest.rsplit_once("</USER_REQUEST>"))
+            .map_or("", |(text, _)| text.trim());
+        if text.is_empty() {
+            continue;
+        }
+        match stored.iter().position(|known| *known == key(text)) {
+            Some(known) => drop(stored.remove(known)),
+            None => missing.push((text.to_string(), at)),
+        }
+    }
+    Ok(missing)
 }
 
 fn read_latest_assistant_from_transcript(path: &Path) -> Option<String> {

@@ -153,7 +153,6 @@ document.querySelector(".main").addEventListener("scroll", closeMenu, { passive:
 const MENU_ICONS = {
   folder: '<svg viewBox="0 0 16 16"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.6l1.5 1.5h4.9A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5Z"/></svg>',
   memory: '<svg viewBox="0 0 16 16"><rect x="3" y="2" width="10" height="12" rx="1.5"/><path d="M5.5 5.5h5M5.5 8h5M5.5 10.5h3"/></svg>',
-  file: '<svg viewBox="0 0 16 16"><path d="M9 2H4.5A1.5 1.5 0 0 0 3 3.5v9A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V6Z"/><path d="M9 2v4h4"/></svg>',
   trash: '<svg viewBox="0 0 16 16"><path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.1a1.5 1.5 0 0 0 1.5 1.4h2.8a1.5 1.5 0 0 0 1.5-1.4l.6-8.1"/></svg>',
 };
 
@@ -187,23 +186,6 @@ function shortTime(raw) {
   return s;
 }
 
-function relativeTime(raw) {
-  if (!raw) return "";
-  const d = new Date(raw);
-  if (Number.isNaN(d.getTime())) return shortTime(raw);
-  const diff = (Date.now() - d.getTime()) / 1000;
-  if (diff < 60) return "刚刚";
-  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
-  if (diff < 86400 * 7) return `${Math.floor(diff / 86400)} 天前`;
-  return shortTime(raw);
-}
-
-function formatMs(ms) {
-  if (ms == null) return "";
-  return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} 秒`;
-}
-
 function hostName(id) {
   const h = overview?.hosts?.find((x) => x.host === id);
   if (h) return h.display_name.replace(/\s*\(.*\)$/, "");
@@ -211,28 +193,13 @@ function hostName(id) {
 }
 
 const ICONS = {
-  warn: '<svg viewBox="0 0 16 16"><path d="M8 5v3.5M8 11h.01"/><path d="M7.1 2.6 1.9 11.8A1 1 0 0 0 2.8 13.3h10.4a1 1 0 0 0 .9-1.5L8.9 2.6a1 1 0 0 0-1.8 0Z"/></svg>',
-  plus: '<svg viewBox="0 0 16 16"><path d="M8 3.5v9M3.5 8h9"/></svg>',
-  edit: '<svg viewBox="0 0 16 16"><path d="M10.5 2.5 13.5 5.5 6 13H3v-3Z"/></svg>',
-  minus: '<svg viewBox="0 0 16 16"><path d="M3.5 8h9"/></svg>',
-  shield: '<svg viewBox="0 0 16 16"><path d="M8 1.8 13 3.8v3.7c0 3-2.1 5.4-5 6.7-2.9-1.3-5-3.7-5-6.7V3.8Z"/></svg>',
-  bulb: '<svg viewBox="0 0 16 16"><path d="M6 12.5h4M6.5 14.5h3M8 1.8a4.2 4.2 0 0 0-2.4 7.6c.5.4.9 1 .9 1.6h3c0-.6.4-1.2.9-1.6A4.2 4.2 0 0 0 8 1.8Z"/></svg>',
-  check: '<svg viewBox="0 0 16 16"><path d="m3.5 8.5 3 3 6-7"/></svg>',
   chevronRight: '<svg viewBox="0 0 16 16"><path d="m6 4 4 4-4 4"/></svg>',
 };
 
-const CHECK_STATUS = {
-  passed: "通过",
-  failed: "失败",
-  env_error: "环境错误",
-  duration_exceeded: "超时",
-};
-
-const RATCHET_TEXT = {
-  upgraded: "门禁已加强",
-  steady: "门禁未变",
-  violated: "门禁被放宽",
-  no_contract: "未配置门禁",
+const RULE_LEVEL = {
+  constraint: "硬约束",
+  principle: "原则",
+  decision: "决定",
 };
 
 /* ───────────── Navigation & appearance ───────────── */
@@ -301,91 +268,6 @@ async function loadAllProjectViews() {
 
 /* ───────────── Projects ───────────── */
 
-/** Collect everything that needs the user's attention, most severe first. */
-function collectAttention(p, view) {
-  const items = [];
-  const v = view?.contract_present ? view.latest_verify : null;
-  const memDir = view?.memory_dir || "";
-
-  if (v?.gate_tamper_warning) {
-    items.push({
-      sev: "err",
-      icon: "shield",
-      kind: "门禁文件被改动",
-      title: (v.git?.touched_gate_files || []).join("、") || "检测到门禁相关文件变更",
-      sub: "请确认这些改动是你本人有意为之",
-    });
-  }
-  if (v?.ratchet_status === "violated") {
-    items.push({
-      sev: "err",
-      icon: "shield",
-      kind: "门禁被放宽",
-      title: (v.ratchet_violations || []).join("；") || "本次验货的门禁比上次更宽松",
-      sub: "如果是你有意删减或放宽检查，批准后会以当前状态为新基线",
-      actions: [{ label: "批准变更", attr: "data-approve", value: p.id, cls: "danger-ghost", confirm: "确认批准？" }],
-    });
-  }
-  for (const c of v?.checks || []) {
-    if (c.status !== "passed") {
-      items.push({
-        sev: "err",
-        icon: "warn",
-        kind: `检查${CHECK_STATUS[c.status] || c.status}`,
-        title: c.name,
-        sub: c.command ? `${c.command} · ${formatMs(c.duration_ms)}` : formatMs(c.duration_ms),
-      });
-    }
-  }
-  for (const f of v?.fitness || []) {
-    if (!f.passed) {
-      items.push({
-        sev: "",
-        icon: "warn",
-        kind: "结构超限",
-        title: `${f.name}：${f.occurrences} / 上限 ${f.limit}`,
-        sub: "代码结构约束未满足",
-      });
-    }
-  }
-  for (const s of (view?.contract_present && view.hardening_suggestions) || []) {
-    items.push({
-      sev: "info",
-      icon: "bulb",
-      kind: s.suggested_kind === "fitness" ? "建议加结构约束" : "建议升级为自动检查",
-      title: `${s.rule_id}：${s.symptom}`,
-      sub: "这条文字规则多次被违反，可以改成门禁自动拦截",
-    });
-  }
-  return items;
-}
-
-function attentionCount(items) {
-  return items.filter((item) => !item.superseded).length;
-}
-
-function renderAttention(items) {
-  if (items.length === 0) {
-    return `<div class="all-clear">${ICONS.check}<span>没有需要你处理的事项</span></div>`;
-  }
-  return `
-    <div class="attn-list">
-      ${items.map((it) => `
-        <div class="attn-row">
-          <span class="sev ${it.sev}">${ICONS[it.icon] || ICONS.warn}</span>
-          <div class="attn-main">
-            <div class="attn-title${it.superseded ? " muted-line" : ""}"><span class="attn-kind">${escapeHtml(it.kind)}</span>${escapeHtml(it.title)}</div>
-            ${it.sub ? `<div class="attn-sub">${escapeHtml(it.sub)}</div>` : ""}
-          </div>
-          ${(it.actions || []).length ? `
-            <div class="item-actions">
-              ${it.actions.map((a) => `<button type="button" class="btn ${a.cls} sm" ${a.attr}="${escapeHtml(a.value)}" ${a.confirm ? `data-confirm="${escapeHtml(a.confirm)}"` : ""}>${escapeHtml(a.label)}</button>`).join("")}
-            </div>` : ""}
-        </div>
-      `).join("")}
-    </div>`;
-}
-
 function sectionRows(key, rows) {
   const collapsed = rows.length > SECTION_LIMIT && !showAllSections.has(key);
   return {
@@ -397,29 +279,13 @@ function sectionRows(key, rows) {
   };
 }
 
-function verifyHeaderChip(v) {
-  if (!v || v.ratchet_status === "no_contract") return `<span class="chip plain">未验货</span>`;
-  const when = relativeTime(v.timestamp);
-  const tip = `${when ? when + " · " : ""}耗时 ${formatMs(v.total_duration_ms)}`;
-  return v.passed
-    ? `<span class="chip ok status-chip" title="${escapeHtml(tip)}">验货通过</span>`
-    : `<span class="chip err status-chip" title="${escapeHtml(tip)}">验货未通过</span>`;
-}
-
 function renderProjectSummary(projects) {
   const el = document.getElementById("projects-summary");
   if (!projects.length) {
     el.textContent = "";
     return;
   }
-  let attention = 0;
-  for (const p of projects) {
-    const view = projectViews.get(p.id);
-    if (view) attention += attentionCount(collectAttention(p, view));
-  }
-  el.textContent = viewsLoaded
-    ? `${projects.length} 个项目 · ${attention ? `${attention} 项待处理` : "全部正常"}`
-    : `${projects.length} 个项目`;
+  el.textContent = `${projects.length} 个项目`;
 }
 
 function renderProjects() {
@@ -441,17 +307,11 @@ function renderProjects() {
     const loadError = projectErrors.get(p.id);
     const loading = !view && !loadError;
     const isExpanded = expandedProjects.has(p.id);
-    const contractPresent = Boolean(view?.contract_present);
-    const v = contractPresent ? view.latest_verify : null;
     const rules = view?.rules || [];
     const sessions = view?.sessions || [];
     const memDir = view?.memory_dir || "";
-    const attention = view ? collectAttention(p, view) : [];
-    const count = attentionCount(attention);
 
-    const where = view?.git?.is_git
-      ? `${view.git.branch} · ${view.git.head_sha}`
-      : (p.paths?.[0] || memDir);
+    const where = p.paths?.[0] || memDir;
     const metaHtml = loading
       ? `<span class="skeleton"></span>`
       : loadError
@@ -461,9 +321,10 @@ function renderProjects() {
     // Rules
     const ruleRows = rules.map((r) => `
       <div class="item-row" title="${escapeHtml(r.source_ref)}">
-        <span class="row-lead ${r.level === "L3" ? "gate" : ""}">${r.level === "L3" ? "硬门禁" : r.level === "L1" ? "待合并" : "规则"}</span>
+        <span class="row-lead ${r.level === "constraint" ? "gate" : ""}">${escapeHtml(RULE_LEVEL[r.level] || r.level)}</span>
         <span class="row-text wrap">${escapeHtml(r.text)}</span>
-        <span class="host-tag">${escapeHtml(r.id)}</span>
+        ${r.repeats?.length ? `<span class="host-tag">纠正 ${r.repeats.length} 次</span>` : ""}
+        <span class="host-tag">${escapeHtml(`${r.id} v${r.version}`)}</span>
       </div>`);
     const rulesSec = sectionRows(`${p.id}:rules`, ruleRows);
 
@@ -475,27 +336,11 @@ function renderProjects() {
         <div class="swap-wrap">
           <span class="host-tag reveal-swap">${escapeHtml(hostName(s.host))}</span>
           <div class="reveal">
-            ${s.pruned_rel_path ? `<button type="button" class="btn quiet sm" data-open-path="${escapeHtml(joinPath(memDir, s.pruned_rel_path))}">精简版</button>` : ""}
             <button type="button" class="btn quiet sm" data-open-path="${escapeHtml(joinPath(memDir, s.raw_rel_path))}">原话</button>
           </div>
         </div>
       </div>`);
     const sessSec = sectionRows(`${p.id}:sessions`, sessionRows);
-
-    // Verify details
-    const verifyIntro = `<div class="verify-intro">验货会按仓库里的 <code>.tbrain/contract.toml</code> 运行你配置的测试/构建命令，扫描禁止的代码模式，并检查门禁有没有被悄悄删减。</div>`;
-    const verifyDetail = v
-      ? `${verifyIntro}
-        <div class="verify-meta">上次验货 ${escapeHtml(relativeTime(v.timestamp) || "—")} · 耗时 ${escapeHtml(formatMs(v.total_duration_ms))} · ${escapeHtml(RATCHET_TEXT[v.ratchet_status] || v.ratchet_status)}</div>
-        <div class="verify-strip">
-          <div class="verify-strip-left">
-            ${(v.checks || []).map((c) => `<span class="chip ${c.status === "passed" ? "ok" : "err"}" title="${escapeHtml(c.command || "")}">${escapeHtml(c.name)} · ${escapeHtml(CHECK_STATUS[c.status] || c.status)}</span>`).join("")}
-            ${(v.fitness || []).map((f) => `<span class="chip ${f.passed ? "ok" : "err"}">${escapeHtml(f.name)} ${f.occurrences}/${f.limit}</span>`).join("")}
-            ${!(v.checks || []).length && !(v.fitness || []).length ? `<span class="muted-line">未配置检查项</span>` : ""}
-          </div>
-          ${v.artifact_path ? `<button type="button" class="btn quiet sm" data-open-path="${escapeHtml(v.artifact_path)}">证据单</button>` : ""}
-        </div>`
-      : `${verifyIntro}<div class="muted-line">还没有验货记录，点右上角“验货”运行一次。</div>`;
 
     const discKey = `${p.id}:more`;
     const card = document.createElement("article");
@@ -509,14 +354,11 @@ function renderProjects() {
           <span class="project-info">
             <span class="project-name-line">
               <span class="name-text">${escapeHtml(p.name)}</span>
-              ${contractPresent ? verifyHeaderChip(v) : ""}
-              ${count ? `<span class="chip warn">${count} 项待处理</span>` : ""}
             </span>
             <span class="project-meta">${metaHtml}</span>
           </span>
         </button>
         <div class="project-actions">
-          ${contractPresent ? `<button type="button" class="btn secondary sm" data-verify title="按 .tbrain/contract.toml 运行测试、代码扫描和门禁检查">验货</button>` : ""}
           <button type="button" class="icon-btn" data-menu aria-label="更多操作" aria-haspopup="menu" aria-expanded="false" title="更多操作">
             <svg viewBox="0 0 16 16"><circle cx="3.5" cy="8" r="1.3"/><circle cx="8" cy="8" r="1.3"/><circle cx="12.5" cy="8" r="1.3"/></svg>
           </button>
@@ -530,18 +372,13 @@ function renderProjects() {
         <div class="details-inner">
           <div class="project-body">
             ${loading ? `<div class="muted-line">正在读取项目记忆…</div>` : loadError ? `<div class="tamper-strip">${escapeHtml(loadError)}</div>` : `
-            <div class="p-section">
-              <div class="p-section-head"><h3>需要处理 ${count ? `<span class="count warn">${count}</span>` : ""}</h3></div>
-              ${renderAttention(attention)}
-            </div>
-
             <div class="p-section ${rulesSec.cls}">
               <div class="p-section-head">
                 <h3>长期规则 <span class="count">${rules.length}</span></h3>
                 <button type="button" class="btn quiet sm" data-open-path="${escapeHtml(view?.index_path || "")}">打开 INDEX.md</button>
               </div>
               ${rules.length === 0
-                ? `<div class="muted-line">还没有长期规则。在对话里用 tbrain flag 标记的新规则会先出现在“需要处理”里。</div>`
+                ? `<div class="muted-line">还没有长期规则。</div>`
                 : `<div class="item-list">${rulesSec.html}</div>${rulesSec.more}`}
             </div>
 
@@ -554,15 +391,10 @@ function renderProjects() {
 
             ${p.paths?.length ? `<div class="disclosure ${openDisclosures.has(discKey) ? "is-open" : ""}">
               <button type="button" class="disclosure-toggle" data-disclosure="${escapeHtml(discKey)}">
-                ${ICONS.chevronRight}<span>${contractPresent ? "验货明细与工作目录" : "工作目录"}</span>
+                ${ICONS.chevronRight}<span>工作目录</span>
               </button>
               <div class="disclosure-body">
-                ${contractPresent ? `<div class="p-section">
-                  <div class="p-section-head"><h3>验货明细</h3></div>
-                  ${verifyDetail}
-                </div>` : ""}
                 <div class="p-section">
-                  <div class="p-section-head"><h3>工作目录</h3></div>
                   ${(p.paths || []).map((pt) => `
                     <div class="path-row">
                       <span title="${escapeHtml(pt)}">${escapeHtml(pt)}</span>
@@ -609,41 +441,11 @@ function renderProjects() {
       });
     });
 
-    card.querySelector("[data-verify]")?.addEventListener("click", async (e) => {
-      const btn = e.currentTarget;
-      await withBusy(btn, async () => {
-        const res = await invoke("run_project_verify", { projectId: p.id });
-        showToast(res.passed ? `${p.name} 验货通过（${formatMs(res.total_duration_ms)}）` : `${p.name} 验货未通过`, !res.passed);
-        expandedProjects.add(p.id);
-        await refreshAll();
-      });
-    });
-
-    const approveBtn = card.querySelector("[data-approve]");
-    approveBtn?.addEventListener("click", async () => {
-      const ok = await confirmDialog({
-        title: "批准放宽门禁？",
-        bodyHtml: `“${escapeHtml(p.name)}”本次验货的检查比上次少或更宽松。只有当这是你本人有意为之（比如删掉过时的测试）时才批准，批准后会以当前配置作为新的底线。`,
-        confirmLabel: "批准",
-      });
-      if (!ok) return;
-      await withBusy(approveBtn, async () => {
-        await invoke("approve_project_ratchet", { projectId: p.id });
-        showToast("已批准门禁变更");
-        await refreshAll();
-      });
-    });
-
     card.querySelector("[data-menu]")?.addEventListener("click", (e) => {
       const repo = p.paths?.[0] || "";
       openMenu(e.currentTarget, [
         { label: "打开记忆目录", icon: "memory", disabled: !memDir, onClick: () => openPath(memDir) },
         { label: "打开工作目录", icon: "folder", disabled: !repo, onClick: () => openPath(repo) },
-        ...(repo ? [{
-          label: contractPresent ? "编辑检查配置" : "创建检查配置",
-          icon: "file",
-          onClick: () => createOrOpenContract(p),
-        }] : []),
         "sep",
         { label: "移除项目…", icon: "trash", danger: true, onClick: () => removeProject(p, memDir) },
       ]);
@@ -661,17 +463,6 @@ async function openPath(target) {
   if (!target) return;
   try {
     await invoke("open_path", { path: target });
-  } catch (err) {
-    showToast(errText(err), true);
-  }
-}
-
-async function createOrOpenContract(p) {
-  try {
-    const path = await invoke("init_contract", { projectId: p.id });
-    await openPath(path);
-    showToast("已打开检查配置，按模板里的注释取消注释并填写即可");
-    await refreshAll();
   } catch (err) {
     showToast(errText(err), true);
   }

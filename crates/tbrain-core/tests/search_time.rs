@@ -73,7 +73,7 @@ fn windows_carry_dates_resolved_against_the_message() {
     let w = &r.hits[0].windows[0];
     let note = w.dates.iter().find(|d| d.text == "March 19th").expect("resolved date");
     assert_eq!((note.date.as_str(), note.days_ago), ("2023-03-19", Some(9)));
-    assert_eq!(r.chronology[0].days_ago, Some(2));
+    assert_eq!(r.hits[0].windows[0].days_ago, Some(2));
 }
 
 #[test]
@@ -88,7 +88,7 @@ fn local_dates_follow_the_zone() {
     .unwrap();
     let note = &r.hits[0].windows[0].dates[0];
     assert_eq!((note.date.as_str(), note.days_ago), ("2023-03-01", Some(2)));
-    assert_eq!(r.chronology[0].days_ago, Some(1));
+    assert_eq!(r.hits[0].windows[0].days_ago, Some(1));
 }
 
 #[test]
@@ -198,7 +198,7 @@ fn time_off_also_drops_resolved_dates() {
     let (_tmp, store) = store_with(&[("late", "2023-03-01T20:00:00Z", "My laptop died yesterday.")]);
     let r = search(&store, "laptop", "2023-03-03T01:00:00Z", "off", 8);
     assert!(r.hits[0].windows[0].dates.is_empty());
-    assert_eq!(r.chronology[0].days_ago, None);
+    assert_eq!(r.hits[0].windows[0].days_ago, None);
 }
 
 #[test]
@@ -207,21 +207,21 @@ fn many_time_words_stay_inside_the_budget() {
     let query = format!("milestone {}", "today ".repeat(300));
     let r = search(&store, &query, "2023-03-28T20:35:00Z", "auto", 8);
     assert!(r.time_window.as_ref().unwrap().mentions.len() <= 6);
-    assert!(serde_json::to_vec(&r).unwrap().len() <= tbrain_core::search::SEARCH_JSON_BUDGET + 600);
+    assert!(serde_json::to_vec(&r).unwrap().len() <= tbrain_core::search::SEARCH_JSON_BUDGET);
 }
 
 #[test]
 fn a_neighbouring_turn_is_not_dated_by_this_message() {
-    // U1 on March 1 says "yesterday"; the keyword is in a reply written on March 2. The reply's
-    // window may show U1 as context, but U1's "yesterday" is not resolved against March 2.
+    // U1 on March 1 says "yesterday"; the keyword is in a reply written on March 2. U1 is shown
+    // as the reply's context, but its "yesterday" is not resolved against March 2.
     let tmp = tempfile::tempdir().unwrap();
     let store = ProjectStore::new(tmp.path(), "t", "T");
     store.append_message("pi", "s", "user", "We deployed yesterday.", parse_flexible_timestamp("2023-03-01T09:00:00Z").unwrap()).unwrap();
     store.append_message("pi", "s", "assistant", "The rollback plan is ready.", parse_flexible_timestamp("2023-03-02T09:00:00Z").unwrap()).unwrap();
     let r = search(&store, "rollback", "2023-03-03T09:00:00Z", "auto", 8);
-    for w in &r.hits[0].windows {
-        assert!(w.dates.iter().all(|d| d.date != "2023-03-01"), "{:?}", w.dates);
-    }
+    let w = &r.hits[0].windows[0];
+    assert_eq!(w.context.as_ref().unwrap().text, "We deployed yesterday.");
+    assert!(w.dates.is_empty(), "{:?}", w.dates);
 }
 
 /// Latency on a large store: `cargo test --release -p tbrain-core --test search_time -- --ignored --nocapture`.
@@ -233,17 +233,23 @@ fn perf_large_store() {
     let words = ["deploy", "parser", "cache", "login", "invoice", "schema", "worker", "queue", "report", "budget"];
     let start = parse_flexible_timestamp("2025-01-01T09:00:00Z").unwrap();
     let t0 = std::time::Instant::now();
+    store.ensure_initialized().unwrap();
+    std::fs::create_dir_all(store.root.join("sessions/2025-01")).unwrap();
+    // Written as files and indexed once; appending 10000 messages one by one takes minutes.
     for s in 0..2000usize {
         let at = start + chrono::Duration::hours(4 * s as i64);
+        let mut raw = format!("# Session {s}\n\n- session_id: `s{s:04}`\n- host: `pi`\n- host_session_id: `s{s}`\n- started_at: `{}`\n\n## 会话原话\n\n", at.to_rfc3339());
         for m in 0..5usize {
             let w = words[(s * 7 + m) % words.len()];
             let text = format!(
                 "Session {s} note {m}: we changed the {w} module and reran the tests; {} I will check the {w} metrics again next week.",
                 if m % 3 == 0 { "yesterday the build failed twice, and on March 3rd" } else { "the review went fine and" }
             );
-            store.append_message("pi", &format!("s{s}"), "user", &text, at + chrono::Duration::minutes(m as i64)).unwrap();
+            raw.push_str(&format!("### U{} [{}]\n{text}\n\n", m + 1, (at + chrono::Duration::minutes(m as i64)).to_rfc3339()));
         }
+        std::fs::write(store.root.join(format!("sessions/2025-01/s{s:04}.md")), raw).unwrap();
     }
+    tbrain_core::reindex::reindex(&store, tbrain_core::reindex::Mode::Write).unwrap();
     eprintln!("built 2000 sessions / 10000 user messages in {:?}", t0.elapsed());
     for query in ["deploy metrics", "deploy metrics last week", "what did I do last week", "上周的 deploy"] {
         let mut runs: Vec<_> = (0..5)

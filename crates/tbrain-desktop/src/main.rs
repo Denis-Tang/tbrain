@@ -5,19 +5,12 @@ use std::path::PathBuf;
 use std::process::Command;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_updater::UpdaterExt;
-use tbrain_core::contract::{contract_path, write_default_contract, GitSnapshot};
 use tbrain_core::config::{load_config, save_config, ProjectConfig, TbrainConfig};
 use tbrain_core::hosts::{
     connect_host, disconnect_host, status_all, HostActionResult, HostStatus, ALL_HOSTS,
 };
-use tbrain_core::rules::{
-    effective_rules, resolve_governance, resolve_memory_rules, EffectiveRule, MemoryRules,
-};
-use tbrain_core::storage::{ProjectStore, SessionIndexEntry};
-use tbrain_core::verify::{
-    approve_ratchet, resolve_project_and_repo, run_verify, RatchetState,
-    VerificationArtifact,
-};
+use tbrain_core::rules::{resolve_memory_rules, MemoryRules};
+use tbrain_core::storage::{LongTermRule, ProjectStore, SessionIndexEntry};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct OverviewPayload {
@@ -32,11 +25,8 @@ struct ProjectMemoryView {
     project: ProjectConfig,
     memory_dir: String,
     index_path: String,
-    rules: Vec<EffectiveRule>,
+    rules: Vec<LongTermRule>,
     sessions: Vec<SessionIndexEntry>,
-    contract_present: bool,
-    git: GitSnapshot,
-    latest_verify: Option<VerificationArtifact>,
 }
 
 fn resolve_cli_exe() -> PathBuf {
@@ -116,30 +106,6 @@ async fn repair_hosts() -> Result<Vec<HostActionResult>, String> {
     .map_err(|e| e.to_string())?
 }
 
-/// Create `.tbrain/contract.toml` template in the project's repo (no-op if it exists).
-#[tauri::command]
-async fn init_contract(project_id: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let cfg = load_config().map_err(|e| e.to_string())?;
-        let (proj, repo_dir) =
-            resolve_project_and_repo(&cfg, &project_id, None).map_err(|e| e.to_string())?;
-        if !repo_dir.is_dir() {
-            return Err(format!(
-                "工作目录不存在：{}，请先在项目里改成真实的仓库路径",
-                repo_dir.display()
-            ));
-        }
-        if contract_path(&repo_dir).exists() {
-            return Ok(contract_path(&repo_dir).display().to_string());
-        }
-        write_default_contract(&repo_dir, &proj.name)
-            .map(|p| p.display().to_string())
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
 #[derive(Debug, Clone, Serialize)]
 struct UpdateInfo {
     current_version: String,
@@ -203,43 +169,13 @@ async fn get_project_memory(project_id: String) -> Result<ProjectMemoryView, Str
 fn build_project_view(cfg: &TbrainConfig, memory: MemoryRules) -> ProjectMemoryView {
     let proj = memory.project;
     let store = ProjectStore::new(&cfg.memory_root, &proj.id, &proj.name);
-    let gov = proj
-        .paths
-        .first()
-        .filter(|path| !path.is_empty() && contract_path(path.as_ref()).is_file())
-        .and_then(|_| resolve_governance(cfg, &proj.id, None).ok())
-        .filter(|gov| gov.contract.is_some())
-        .unwrap_or_default();
     ProjectMemoryView {
         project: proj,
         memory_dir: store.root.display().to_string(),
         index_path: store.index_path().display().to_string(),
-        rules: effective_rules(&memory.rules, gov.contract.as_ref()),
+        rules: memory.rules,
         sessions: memory.sessions,
-        contract_present: gov.contract.is_some(),
-        git: gov.git,
-        latest_verify: gov.latest_verify,
     }
-}
-
-#[tauri::command]
-async fn run_project_verify(project_id: String) -> Result<VerificationArtifact, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let cfg = load_config().map_err(|e| e.to_string())?;
-        run_verify(&cfg, &project_id, None).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn approve_project_ratchet(project_id: String) -> Result<RatchetState, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let cfg = load_config().map_err(|e| e.to_string())?;
-        approve_ratchet(&cfg, &project_id, None).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -248,7 +184,7 @@ async fn save_settings(new_config: TbrainConfig) -> Result<TbrainConfig, String>
         save_config(&new_config).map_err(|e| e.to_string())?;
         for proj in &new_config.projects {
             let store = ProjectStore::new(&new_config.memory_root, &proj.id, &proj.name);
-            let _ = store.ensure_initialized();
+            let _ = store.lock().and_then(|_guard| store.ensure_initialized());
         }
         Ok(new_config)
     })
@@ -263,7 +199,7 @@ async fn add_project(name: String, path: String) -> Result<TbrainConfig, String>
         let proj = cfg.upsert_project(name, vec![path]);
         save_config(&cfg).map_err(|e| e.to_string())?;
         let store = ProjectStore::new(&cfg.memory_root, &proj.id, &proj.name);
-        store.ensure_initialized().map_err(|e| e.to_string())?;
+        store.lock().and_then(|_guard| store.ensure_initialized()).map_err(|e| e.to_string())?;
         Ok(cfg)
     })
     .await
@@ -369,12 +305,9 @@ fn main() {
             toggle_host,
             disconnect_all_hosts,
             repair_hosts,
-            init_contract,
             check_update,
             install_update,
             get_project_memory,
-            run_project_verify,
-            approve_project_ratchet,
             save_settings,
             add_project,
             remove_project,
@@ -406,10 +339,8 @@ mod tests {
         })).unwrap();
         let view = serde_json::to_value(build_project_view(&cfg, memory)).unwrap();
         assert_eq!(view["memory_dir"], cfg.memory_root.join("demo").to_string_lossy().as_ref());
-        assert_eq!(view["contract_present"], false);
-        assert!(view["latest_verify"].is_null());
-        assert_eq!(view["rules"][0]["text"], "v2 · 硬约束 · 全项目 · 禁止外部 API");
-        assert!(view.get("candidate_rules").is_none() && view.get("pending").is_none());
+        assert_eq!(view["rules"][0]["text"], "禁止外部 API");
+        assert_eq!(view["rules"][0]["level"], "constraint");
     }
 
     #[test]

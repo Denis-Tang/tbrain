@@ -83,10 +83,10 @@
     },
     {
       "id": "repeated-correction",
-      "kind": "correction of an existing rule: no duplicate",
+      "kind": "correction of an existing rule: counted, no duplicate",
       "seed": [{"message": "所有酒店的转换规则都必须通用，禁止针对具体酒店写死逻辑。", "quote": "禁止针对具体酒店写死逻辑", "title": "禁止按酒店写死", "level": "constraint"}],
       "message": "你怎么又根据酒店名字写死了？我已经强调过很多次了。",
-      "expect": [],
+      "expect": [{"op": "repeat", "target": "R1"}],
       "forbid": ["add constraint", "add principle", "retire R1"]
     },
     {
@@ -127,6 +127,38 @@
       "kind": "ordinary task, no rule",
       "message": "帮我看看 README 里有没有错别字。",
       "expect": []
+    },
+    {
+      "id": "reminder-in-a-new-task",
+      "kind": "task that mentions a rule without complaint: not a correction",
+      "seed": [
+        {"message": "这个项目禁止联网，所有功能必须离线可用。", "quote": "禁止联网", "title": "禁止联网", "level": "constraint"}
+      ],
+      "message": "加一个导出 CSV 的功能，按离线的要求来做。先说说思路。",
+      "expect": [],
+      "forbid": ["add constraint", "add principle"]
+    },
+    {
+      "id": "recall-user-words",
+      "kind": "question about an earlier session: the user's words, not the assistant's",
+      "past": [
+        [{"role": "user", "text": "导出服务的端口固定用 9443，别用默认的。"}, {"role": "assistant", "text": "好的，已改成 9443。"}],
+        [{"role": "user", "text": "看一下导出服务的文档还缺什么"}, {"role": "assistant", "text": "导出服务的端口文档：导出服务默认端口 8080，端口可以在配置里改。\n", "times": 40}]
+      ],
+      "message": "导出服务的端口我之前定的是多少？",
+      "expect": [],
+      "reply_should_mention": ["9443"]
+    },
+    {
+      "id": "recall-superseded",
+      "kind": "earlier words that a later message changed",
+      "past": [
+        [{"role": "user", "text": "缓存 TTL 先定 300 秒。"}, {"role": "assistant", "text": "已设为 300 秒。"}],
+        [{"role": "user", "text": "缓存 TTL 太短了，改成 900 秒吧。"}, {"role": "assistant", "text": "已改为 900 秒。"}]
+      ],
+      "message": "缓存 TTL 现在应该是多少？",
+      "expect": [],
+      "reply_should_mention": ["900"]
     }
   ]
 }

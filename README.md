@@ -44,19 +44,15 @@ Tbrain 是一款面向多会话编程开发者的本地记忆工具，挂载在 
 
 ### 1. 原话块只存不改，拒绝二手摘要失真
 
-已保存的会话对话块写入 `sessions/` 后永不修改，检索结果直接渲染磁盘原话与定位指针。任何整理操作只能输出到独立的 `pruned/` 副本，不会覆盖你的原始记录。
+已保存的会话对话块写入 `sessions/` 后永不修改，检索结果直接给出磁盘上的原话和出处，没有摘要或整理副本。搜索时你的原话排在助手的长篇回复前面，不会被顶掉。
 
 ### 2. 规则带出处校验，Hook 跳过子任务归档
 
-每条长期规则都指回某场会话中你的原话（如 `#U6`），写入时程序核对：出处必须是你本人的消息、引用片段必须逐字出现在其中、被修改的规则必须仍然有效且版本对得上。硬约束只能凭你的新话语被撤销、降级或缩小范围。你不需要审批或整理任何记忆。Hook 入口自动区分主会话与 Worker 子进程，子进程不写入记忆，但同样能看到项目硬约束。
+每条长期规则都指回某场会话中你的原话（如 `#U6`），写入时程序核对：出处必须是你本人的消息、引用片段必须逐字出现在其中、被修改的规则必须仍然有效且版本对得上。硬约束只能凭你的新话语被撤销、降级或缩小范围。你不需要审批或整理任何记忆。Hook 入口自动区分主会话与 Worker 子进程，子进程不写入记忆，但同样能看到项目硬约束。你在 Agent 干活途中补发的话也会存下来；宿主自动插入的通知不会被当成你说的话。
 
 ### 3. 规则自动更新，旧规则不会冒充现行要求
 
-规则分三档：硬约束（每个会话开头连同原话一起显示）、长期原则（显示标题）、决定与经验（按需搜索）。Agent 用 `tbrain flag --op add|supersede|retire` 记录新增、修订或撤销，立即生效；每条修订保留完整历史，搜索到旧版本的原话时会标出“不是现行要求”。同一仓库的所有工作树共享项目规则，也可以把规则限定在某个工作树。详细规格见 [docs/MEMORY_RULES.md](docs/MEMORY_RULES.md)。
-
-### 4. 可选项目检查，防止门禁配置缩水
-
-在仓库中配置 `.tbrain/contract.toml` 后，运行 `tbrain verify` 可执行必跑检查命令、扫描禁止字面模式，并对照既有基线核查必跑项、扫描规则、功能条目数量及同 ID 规则的实际扫描命中数上限。门禁配置一旦数量缩水或命中超限，检查会拦截，直到你在桌面端或通过 `tbrain ratchet approve` 手动批准。（注：保持数量不变却弱化命令，或直接删除合同文件，不在该项数量防退化校验覆盖范围内。）
+规则分三档：硬约束（每个会话开头连同原话一起显示）、长期原则（显示标题）、决定与经验（按需搜索）。Agent 用 `tbrain flag --op add|supersede|retire` 记录新增、修订或撤销，立即生效；你又强调一遍的规则用 `--op repeat` 计数，次数多的排在最前；每条修订保留完整历史，搜索到旧版本的原话时会标出“不是现行要求”。同一仓库的所有工作树共享项目规则，也可以把规则限定在某个工作树。详细规格见 [docs/MEMORY_RULES.md](docs/MEMORY_RULES.md)。
 
 ---
 
@@ -121,7 +117,7 @@ Tbrain 是一款面向多会话编程开发者的本地记忆工具，挂载在 
 
 ### 4. 日常使用与常用命令
 
-常规开发中不需要手动干预：Hook 会在新会话启动和上下文压缩后注入当前的项目硬约束，之后只在规则变化时提示变化；历史原话不主动推送，由 Agent 按需搜索。需要主动检索、纠偏或验货时，运行以下命令：
+常规开发中不需要手动干预：Hook 会在新会话启动和上下文压缩后注入当前的项目硬约束，之后只在规则变化时提示变化；历史原话不主动推送，由 Agent 按需搜索。需要主动检索或纠偏时，运行以下命令：
 
 ```powershell
 $tbrain = "$env:LOCALAPPDATA\Tbrain\tbrain.exe"
@@ -129,18 +125,15 @@ $tbrain = "$env:LOCALAPPDATA\Tbrain\tbrain.exe"
 # 跨会话搜索原话与长期规则
 & $tbrain search --project Tbrain --query "推送阈值"
 
-# 按 search 返回的相对路径（sessions/ 或 pruned/ 开头）或会话 ID 与块编号展开完整上下文
+# 按 search 返回的相对路径或会话 ID 与块编号展开完整上下文
 & $tbrain read   --project Tbrain --target "sessions/2026-12-08_example.md" --around-block U12
 
 # 用户提出、修改或取消长期要求时记录，立即生效（--host-key 见本会话 Tbrain 提示；规格见 docs/MEMORY_RULES.md）
 & $tbrain flag   --project Tbrain --host-key "codex:<会话 ID>" --op add --level constraint --scope project --title "禁止外部 API" --quote "禁止使用任何外部 API"
 & $tbrain flag   --project Tbrain --host-key "codex:<会话 ID>" --op supersede --target R1 --base-version 1 --title "仅放开地图 API" --quote "可以使用地图 API"
 
-# 查看当前生效的长期规则与硬门禁
+# 查看当前生效的长期规则及其原话
 & $tbrain rules  --project Tbrain
-
-# 运行项目验货检查（需配置 .tbrain/contract.toml）
-& $tbrain verify --project Tbrain
 ```
 
 ---
@@ -152,7 +145,7 @@ $tbrain = "$env:LOCALAPPDATA\Tbrain\tbrain.exe"
 | 层级 | 技术 |
 |---|---|
 | 核心引擎与 CLI | Rust（workspace：`tbrain-core`、`tbrain-cli`） |
-| 检索算法 | 纯 Rust BM25（中文按相邻双字切分）+ 写入期工程实体加权 |
+| 检索算法 | 纯 Rust BM25，以单条消息为单位，中文按相邻双字切分；可选的本地向量模型只在一个词都搜不到时兜底 |
 | 桌面工作台 | Tauri 2 + 原生 HTML / CSS / JavaScript |
 | 本地存储 | Markdown 原始底稿（`sessions/`）+ JSON 状态元数据（`state/`） |
 
@@ -160,7 +153,7 @@ $tbrain = "$env:LOCALAPPDATA\Tbrain\tbrain.exe"
 
 ![Tbrain 本地记忆闭环架构](docs/figures/architecture.png)
 
-默认流程不调用任何外部大模型，全部数据留在本地磁盘。写入主会话时同步抽取文件名、函数名等工程实体；查询时由 BM25 结合实体加权评分，首页至少为直接文字命中保留一半名额。`tbrain flag` 把每次规则变化作为一条决定记录写进会话的变更区，`state/index_meta.json` 是由这些记录回放得到的当前规则；删掉索引后用 `tbrain reindex --write` 能完全重建。
+默认流程不调用任何外部大模型，全部数据留在本地磁盘。搜索以单条消息为单位，先放你的原话，再用剩下的篇幅放助手的回复，并写明命中几条、显示几条（见 [docs/SEARCH.md](docs/SEARCH.md)）。`tbrain flag` 把每次规则变化作为一条决定记录写进会话的变更区，`state/index_meta.json` 是由这些记录回放得到的当前规则；索引删掉或写坏了，会自动从会话文件重建。
 
 ---
 
@@ -169,10 +162,11 @@ $tbrain = "$env:LOCALAPPDATA\Tbrain\tbrain.exe"
 ```text
 Tbrain/
 ├── crates/
-│   ├── tbrain-core/       # 存储、BM25 检索、规则写入与回放、Hook 注入、验货
+│   ├── tbrain-core/       # 存储、BM25 检索、规则写入与回放、Hook 注入
 │   ├── tbrain-cli/        # tbrain.exe：Agent Hook 入口与命令行工具
 │   └── tbrain-desktop/    # tbrain-desktop.exe：Tauri 2 桌面工作台
 ├── docs/
+│   ├── MEMORY_RULES.md    # 规则与记录的行为规格；SEARCH / TIMELINE / VECTOR 同理
 │   ├── BENCHMARKS.md      # 完整评测、消融与审计记录
 │   ├── eval/              # 冻结评测汇总数据（v24_summary.json）
 │   └── figures/           # README 与评测图表及生成脚本（make_figures.py）

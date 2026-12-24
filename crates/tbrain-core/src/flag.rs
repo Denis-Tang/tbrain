@@ -1,6 +1,6 @@
 //! Locating the evidence for `tbrain flag`: the flagging session and one of its user blocks.
-use crate::storage::{ActiveSessionRecord, MessageBlock, ProjectStore};
-use anyhow::{anyhow, Result};
+use crate::storage::{collapse_whitespace, read_and_parse_session, ActiveSessionRecord, MessageBlock, ProjectStore};
+use anyhow::{anyhow, bail, Result};
 
 /// Finds the session recorded for `host_key`.
 /// Never substitutes another session: a wrong source is worse than no record.
@@ -15,22 +15,36 @@ pub(crate) fn resolve_session(store: &ProjectStore, host_key: &str) -> Result<Ac
     })
 }
 
-/// One user block of `rec`'s session, the latest by default.
-pub(crate) fn session_user_block(
+/// The user message of `rec`'s session that holds `quote`, the latest one when several do.
+/// The program finds it, so the agent never has to know a block number. `block` pins one.
+pub(crate) fn quoted_user_block(
     store: &ProjectStore,
     rec: &ActiveSessionRecord,
-    block_id: Option<&str>,
+    quote: &str,
+    block: Option<&str>,
 ) -> Result<MessageBlock> {
-    let block_id = match block_id {
-        Some(id) => id.trim().to_string(),
-        None => rec
-            .last_user_block_id
-            .clone()
-            .ok_or_else(|| anyhow!("会话 {}:{} 还没有用户消息", rec.host, rec.host_session_id))?,
-    };
-    let source = format!("{}#{block_id}", rec.session_rel_path.replace('\\', "/"));
-    let (_, mut blocks) = store
-        .validated_source_blocks(&source, true)
-        .map_err(|err| anyhow!(err))?;
-    blocks.pop().ok_or_else(|| anyhow!("来源块不存在: {source}"))
+    let relative = rec.session_rel_path.replace('\\', "/");
+    if let Some(id) = block.map(str::trim) {
+        store.cited_user_block(&format!("{relative}#{id}"))?;
+    }
+    let session = read_and_parse_session(&store.resolve_memory_file(&relative)?)?;
+    let said: Vec<_> = session.blocks.into_iter().filter(|b| b.role == "user").collect();
+    let (count, last) = (said.len(), said.last().map(|b| b.block_id.clone()));
+    let holding: Vec<_> = said.into_iter()
+        .filter(|b| collapse_whitespace(&b.content).contains(quote))
+        .collect();
+    let found: Vec<_> = holding.iter().map(|b| b.block_id.clone()).collect();
+    let pinned = |b: &MessageBlock| block.is_none_or(|id| b.block_id == id.trim());
+    if let Some(hit) = holding.into_iter().rev().find(pinned) {
+        return Ok(hit);
+    }
+    match (last, block) {
+        (None, _) => bail!("本会话还没有记录到用户消息"),
+        (_, Some(id)) if !found.is_empty() => {
+            bail!("--quote 不在用户消息 {} 里，它在 {}；去掉 --block 会自动定位", id.trim(), found.join("、"))
+        }
+        (Some(last), _) => bail!(
+            "--quote 不在本会话的 {count} 条用户消息里（最后一条是 {last}）。请逐字摘取连续的一段原话，不要改写或拼接两处"
+        ),
+    }
 }

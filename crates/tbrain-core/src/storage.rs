@@ -1,10 +1,11 @@
 use crate::config::atomic_write;
 use crate::gitinfo::{display_path, Worktree};
+use crate::origin::{is_host_notice, NOTICE};
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
@@ -37,8 +38,6 @@ pub struct LongTermRule {
     pub text: String,
     pub source_ref: String,
     pub updated_at: String,
-    #[serde(default = "default_source_basis")]
-    pub basis: String,
     #[serde(default)]
     pub quote: Option<String>,
     #[serde(default = "first_version")]
@@ -51,10 +50,30 @@ pub struct LongTermRule {
     /// Time of the user message at `source_ref`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_at: Option<String>,
+    /// Later user messages that had to say it again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repeats: Vec<Repeat>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Repeat {
+    pub source_ref: String,
+    pub quote: String,
+    pub evidence_at: String,
 }
 
 fn first_version() -> u32 {
     1
+}
+
+impl LongTermRule {
+    /// " · 用户已重复纠正 N 次", or nothing.
+    pub fn repeat_note(&self) -> String {
+        match self.repeats.len() {
+            0 => String::new(),
+            n => format!(" · 用户已重复纠正 {n} 次"),
+        }
+    }
 }
 
 impl Default for LongTermRule {
@@ -64,12 +83,12 @@ impl Default for LongTermRule {
             text: String::new(),
             source_ref: String::new(),
             updated_at: String::new(),
-            basis: default_source_basis(),
             quote: None,
             version: first_version(),
             level: RuleLevel::default(),
             worktree: None,
             evidence_at: None,
+            repeats: Vec::new(),
         }
     }
 }
@@ -102,84 +121,17 @@ impl Default for RetiredRule {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionFact {
-    pub text: String,
-    pub source_ref: String,
-    #[serde(default)]
-    pub event_date: Option<String>,
-    #[serde(default = "default_source_basis")]
-    pub basis: String,
-    #[serde(default)]
-    pub quote: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub topics: Vec<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct TopicsRegistry {
-    #[serde(default)]
-    pub canonical: BTreeMap<String, Vec<String>>,
-}
-
-impl TopicsRegistry {
-    fn group(&self, term: &str) -> Option<(&String, &Vec<String>)> {
-        let term = normalize_topic(term);
-        self.canonical
-            .get_key_value(&term)
-            .or_else(|| {
-                self.canonical
-                    .iter()
-                    .find(|(key, _)| normalize_topic(key) == term)
-            })
-            .or_else(|| {
-                self.canonical
-                    .iter()
-                    .find(|(_, aliases)| aliases.iter().any(|alias| normalize_topic(alias) == term))
-            })
-    }
-
-    pub fn expand_term(&self, term: &str, max_extra: usize) -> Vec<String> {
-        let Some((canonical, aliases)) = self.group(term) else {
-            return Vec::new();
-        };
-        let mut seen = HashSet::from([normalize_topic(term)]);
-        std::iter::once(canonical)
-            .chain(aliases)
-            .map(|label| normalize_topic(label))
-            .filter(|label| !label.is_empty() && seen.insert(label.clone()))
-            .take(max_extra)
-            .collect()
-    }
-}
-
-pub(crate) fn normalize_topic(label: &str) -> String {
-    label
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionIndexEntry {
     pub session_id: String,
     pub date: String,
     pub title: String,
     pub raw_rel_path: String,
-    #[serde(default)]
-    pub pruned_rel_path: Option<String>,
     pub host: String,
     #[serde(default)]
     pub event_at: Option<String>,
     #[serde(default)]
     pub recorded_at: Option<String>,
-    #[serde(default)]
-    pub dreamed_at: Option<String>,
-    #[serde(default)]
-    pub key_facts: Vec<SessionFact>,
-    #[serde(default)]
-    pub entities: Vec<String>,
 }
 
 impl SessionIndexEntry {
@@ -188,25 +140,6 @@ impl SessionIndexEntry {
             .as_deref()
             .and_then(parse_flexible_timestamp)
             .or_else(|| parse_flexible_timestamp(&self.date))
-    }
-
-    pub(crate) fn merge_entities(&mut self, incoming: impl IntoIterator<Item = String>) -> bool {
-        let old_len = self.entities.len();
-        let mut seen = HashSet::new();
-        self.entities
-            .retain(|entity| seen.insert(entity.to_lowercase()));
-        self.entities.truncate(64);
-        let mut changed = self.entities.len() != old_len;
-        for entity in incoming {
-            if self.entities.len() == 64 {
-                break;
-            }
-            if !entity.is_empty() && seen.insert(entity.to_lowercase()) {
-                self.entities.push(entity);
-                changed = true;
-            }
-        }
-        changed
     }
 }
 
@@ -254,7 +187,7 @@ pub struct ActiveSessionsState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageBlock {
     pub block_id: String,
-    pub role: String, // "user" | "assistant"
+    pub role: String, // "user" | "assistant" | "notice" (origin.rs)
     pub round: u32,
     pub timestamp: String,
     pub content: String,
@@ -280,23 +213,17 @@ pub struct ParsedSession {
 
 impl ParsedSession {
     pub(crate) fn index_entry(&self, raw_rel_path: String) -> SessionIndexEntry {
-        let mut entry = SessionIndexEntry {
+        SessionIndexEntry {
             session_id: self.session_id.clone(),
             date: parse_flexible_timestamp(&self.started_at)
                 .map(|at| at.date_naive().to_string())
                 .unwrap_or_default(),
             title: self.title.clone(),
             raw_rel_path,
-            pruned_rel_path: None,
             host: self.host.clone(),
             event_at: Some(self.started_at.clone()),
             recorded_at: None,
-            dreamed_at: None,
-            key_facts: Vec::new(),
-            entities: Vec::new(),
-        };
-        entry.merge_entities(self.blocks.iter().flat_map(|b| message_entities(&b.content)));
-        entry
+        }
     }
 }
 
@@ -327,100 +254,6 @@ impl ProjectStore {
         self.root.join("state").join("index_meta.json")
     }
 
-    pub fn topics_path(&self) -> PathBuf {
-        self.root.join("state").join("topics.toml")
-    }
-
-    pub fn load_topics_registry(&self) -> TopicsRegistry {
-        self.read_topics_registry().unwrap_or_default()
-    }
-
-    fn read_topics_registry(&self) -> Result<TopicsRegistry> {
-        match fs::read_to_string(self.topics_path()) {
-            Ok(raw) => Ok(toml::from_str(&raw)?),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(TopicsRegistry::default()),
-            Err(err) => Err(err.into()),
-        }
-    }
-
-    pub fn save_topics_registry(&self, reg: &TopicsRegistry) -> Result<()> {
-        atomic_write(&self.topics_path(), toml::to_string_pretty(reg)?.as_bytes())
-    }
-
-    /// Add aliases under the caller's project lock, returning the number of new aliases.
-    pub fn merge_topic_aliases(&self, updates: &[(String, Vec<String>)]) -> Result<usize> {
-        if updates.is_empty() {
-            return Ok(0);
-        }
-        let mut reg = self.read_topics_registry()?;
-        let mut added = 0;
-        for (canonical, aliases) in updates {
-            let canonical = normalize_topic(canonical);
-            if canonical.is_empty() {
-                continue;
-            }
-            let key = reg
-                .canonical
-                .keys()
-                .find(|key| normalize_topic(key) == canonical)
-                .cloned()
-                .unwrap_or_else(|| canonical.clone());
-            let mut seen: HashSet<_> = reg
-                .canonical
-                .get(&key)
-                .into_iter()
-                .flatten()
-                .map(|alias| normalize_topic(alias))
-                .collect();
-            seen.insert(canonical);
-            let new: Vec<_> = aliases
-                .iter()
-                .map(|alias| normalize_topic(alias))
-                .filter(|alias| !alias.is_empty() && seen.insert(alias.clone()))
-                .collect();
-            if !new.is_empty() {
-                added += new.len();
-                reg.canonical.entry(key).or_default().extend(new);
-            }
-        }
-        if added > 0 {
-            self.save_topics_registry(&reg)?;
-        }
-        Ok(added)
-    }
-
-    pub fn top_canonical_topics(&self, limit: usize) -> Vec<(String, usize)> {
-        let reg = self.load_topics_registry();
-        let mut sessions_by_topic: BTreeMap<_, HashSet<_>> = reg
-            .canonical
-            .keys()
-            .map(|key| normalize_topic(key))
-            .filter(|key| !key.is_empty())
-            .map(|key| (key, HashSet::new()))
-            .collect();
-        for entry in self.load_index_meta().unwrap_or_default().sessions {
-            for label in entry.key_facts.iter().flat_map(|fact| &fact.topics) {
-                let label = normalize_topic(label);
-                if !label.is_empty() {
-                    let canonical = reg
-                        .group(&label)
-                        .map_or(label, |(key, _)| normalize_topic(key));
-                    sessions_by_topic
-                        .entry(canonical)
-                        .or_default()
-                        .insert(entry.session_id.clone());
-                }
-            }
-        }
-        let mut topics: Vec<_> = sessions_by_topic
-            .into_iter()
-            .map(|(label, sessions)| (label, sessions.len()))
-            .collect();
-        topics.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        topics.truncate(limit);
-        topics
-    }
-
     pub fn lock(&self) -> Result<File> {
         fs::create_dir_all(&self.root)?;
         let lock_path = self.root.join(".tbrain.lock");
@@ -434,25 +267,49 @@ impl ProjectStore {
         Ok(file)
     }
 
+    /// Called under the project lock: it may write the index.
     pub fn ensure_initialized(&self) -> Result<()> {
         fs::create_dir_all(self.root.join("sessions"))?;
-        fs::create_dir_all(self.root.join("pruned"))?;
         fs::create_dir_all(self.root.join("state"))?;
-        if !self.index_path().exists() {
-            // Only INDEX.md lost: re-render it rather than resetting the rules behind it.
-            let meta = self.load_index_meta()?;
-            self.write_index_and_meta(&meta)?;
+        // The index is derived from the sessions: put back what is lost or unreadable.
+        let (meta, complete) = self.index_meta_or_rebuilt()?;
+        if self.index_path().exists() && complete {
+            return Ok(());
         }
-        Ok(())
+        let path = self.index_meta_path();
+        if !complete && path.exists() {
+            let name = format!("index_meta.json.bad-{}", Utc::now().format("%Y%m%dT%H%M%S%fZ"));
+            fs::copy(&path, path.with_file_name(name))?;
+        }
+        self.write_index_and_meta(&meta)
     }
 
     pub fn load_index_meta(&self) -> Result<IndexMeta> {
-        let p = self.index_meta_path();
-        if !p.exists() {
-            return Ok(IndexMeta::default());
+        Ok(self.index_meta_or_rebuilt()?.0)
+    }
+
+    /// The stored index when it is usable and lists every session file, else one completed from
+    /// the sessions; and whether the stored one was good.
+    fn index_meta_or_rebuilt(&self) -> Result<(IndexMeta, bool)> {
+        let stored = self.stored_index_meta()?;
+        // A folder that cannot be listed says nothing against a readable index.
+        let files = crate::reindex::session_files(self, true)?.len();
+        match stored {
+            Some(meta) if files <= meta.sessions.len() + meta.damaged.iter().filter(|d| d.whole_file).count() => Ok((meta, true)),
+            stored => Ok((crate::reindex::rebuild(self, stored.unwrap_or_default())?, false)),
         }
-        let raw = fs::read_to_string(&p)?;
-        Ok(serde_json::from_str(&raw).unwrap_or_default())
+    }
+
+    /// The index file as stored; `None` when it is missing or not an index. Every version has
+    /// written these two lists, so `{}` is damage, not an empty project.
+    fn stored_index_meta(&self) -> Result<Option<IndexMeta>> {
+        match fs::read(self.index_meta_path()) {
+            Ok(raw) => Ok(serde_json::from_slice::<serde_json::Value>(&raw).ok()
+                .filter(|v| ["rules", "sessions"].iter().all(|key| v[key].is_array()))
+                .and_then(|v| serde_json::from_value(v).ok())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
     }
 
     pub fn write_index_and_meta(&self, meta: &IndexMeta) -> Result<()> {
@@ -557,10 +414,11 @@ impl ProjectStore {
             blocks: Vec::new(),
             original: None,
         };
+        // Loaded first: with the new file on disk the index would look incomplete.
+        let mut meta = self.load_index_meta()?;
         atomic_write(&abs_path, render_session_markdown(&parsed).as_bytes())?;
 
         // Register in INDEX.md session list immediately so it is discoverable.
-        let mut meta = self.load_index_meta()?;
         let mut entry = parsed.index_entry(rel_path.clone());
         entry.recorded_at = Some(Utc::now().to_rfc3339());
         meta.sessions.insert(0, entry);
@@ -674,16 +532,8 @@ impl ProjectStore {
             .iter_mut()
             .find(|s| s.session_id == rec.session_id)
         {
-            let mut index_changed =
-                entry.dreamed_at.take().is_some() | entry.pruned_rel_path.take().is_some();
-            index_changed |= entry.merge_entities(message_entities(content));
-            if let Some(title) = new_title {
-                if is_default_session_title(&entry.title) {
-                    entry.title = title;
-                    index_changed = true;
-                }
-            }
-            if index_changed {
+            if let Some(title) = new_title.filter(|_| is_default_session_title(&entry.title)) {
+                entry.title = title;
                 self.write_index_and_meta(&meta)?;
             }
         }
@@ -722,46 +572,16 @@ impl ProjectStore {
         Ok(())
     }
 
-    pub fn validate_source_ref(
-        &self,
-        source_ref: &str,
-        require_user_block: bool,
-    ) -> std::result::Result<(String, String), String> {
-        let (path, blocks) = self.validated_source_blocks(source_ref, require_user_block)?;
-        let ids: Vec<_> = blocks.iter().map(|block| block.block_id.as_str()).collect();
-        Ok((path, ids.join("+")))
-    }
-
-    pub(crate) fn validated_source_blocks(
-        &self,
-        source_ref: &str,
-        require_user_block: bool,
-    ) -> std::result::Result<(String, Vec<MessageBlock>), String> {
-        let (path, ids) = parse_source_ref_blocks(source_ref)
-            .ok_or_else(|| format!("无效的会话来源: {source_ref}"))?;
-        let absolute = self
-            .resolve_memory_file(&path)
-            .map_err(|err| err.to_string())?;
-        let parsed = read_and_parse_session(&absolute).map_err(|err| err.to_string())?;
-        let positions = ids
-            .iter()
-            .map(|id| {
-                parsed.blocks.iter().position(|block| block.block_id == *id)
-                    .ok_or_else(|| format!("来源块不存在: {source_ref}"))
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        match positions.as_slice() {
-            [first, second] if parsed.blocks[*first].role == "assistant"
-                && parsed.blocks[*second].role == "user"
-                && first < second
-                && parsed.blocks[first + 1..*second].iter().all(|block| block.role != "user") => {}
-            [_, _] => return Err(format!("复合来源必须引用助手提议及其后的第一条用户消息: {source_ref}")),
-            [i] if require_user_block && parsed.blocks[*i].role != "user" => {
-                return Err(format!("来源必须是用户块: {source_ref}"));
-            }
-            _ => {}
+    /// The user message a rule cites as `sessions/….md#U3`.
+    pub fn cited_user_block(&self, source_ref: &str) -> Result<MessageBlock> {
+        let (path, id) = parse_source_ref(source_ref).ok_or_else(|| anyhow!("无效的会话来源: {source_ref}"))?;
+        let session = read_and_parse_session(&self.resolve_memory_file(&path)?)?;
+        let block = session.blocks.into_iter().find(|b| b.block_id == id)
+            .ok_or_else(|| anyhow!("来源块不存在: {source_ref}"))?;
+        if block.role != "user" {
+            return Err(anyhow!("来源必须是用户块: {source_ref}"));
         }
-        Ok((path, positions.into_iter().map(|i| parsed.blocks[i].clone()).collect()))
+        Ok(block)
     }
 
     pub(crate) fn resolve_memory_file(&self, relative: &str) -> Result<PathBuf> {
@@ -770,7 +590,7 @@ impl ProjectStore {
         }
         let root = self.root.canonicalize()?;
         let base = match relative.split_once('/') {
-            Some((kind @ ("sessions" | "pruned"), _)) => root.join(kind),
+            Some(("sessions", _)) => root.join("sessions"),
             None if relative == "INDEX.md" => root,
             _ => return Err(anyhow!("无效的记忆路径: {relative}")),
         };
@@ -794,6 +614,27 @@ pub struct IndexMeta {
     pub sessions: Vec<SessionIndexEntry>,
     #[serde(default)]
     pub retired_rules: Vec<RetiredRule>,
+    /// What a rebuild could not read. Rules it may have changed are not certain to be current.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub damaged: Vec<Damage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Damage {
+    /// Relative to the project's memory directory.
+    pub file: String,
+    /// Rules named in the unreadable decision, as far as can be told.
+    #[serde(default)]
+    pub rules: Vec<String>,
+    /// The whole file is unusable, not one decision line in it.
+    #[serde(default)]
+    pub whole_file: bool,
+}
+
+impl IndexMeta {
+    pub fn is_doubtful(&self, rule_id: &str) -> bool {
+        self.damaged.iter().any(|d| d.rules.iter().any(|id| id == rule_id))
+    }
 }
 
 pub fn render_index_markdown(project_name: &str, meta: &IndexMeta) -> String {
@@ -806,8 +647,8 @@ pub fn render_index_markdown(project_name: &str, meta: &IndexMeta) -> String {
         for r in &meta.rules {
             let scope = r.worktree.as_deref().map_or("全项目".to_string(), |w| format!("仅工作树 {w}"));
             out.push_str(&format!(
-                "- **{} v{}** [{} · {scope}] {} `[来源: {} | 更新: {}]`\n",
-                r.id, r.version, r.level.label(), r.text, r.source_ref, r.updated_at
+                "- **{} v{}** [{} · {scope}{}] {} `[来源: {} | 更新: {}]`\n",
+                r.id, r.version, r.level.label(), r.repeat_note(), r.text, r.source_ref, r.updated_at
             ));
         }
         out.push('\n');
@@ -818,17 +659,7 @@ pub fn render_index_markdown(project_name: &str, meta: &IndexMeta) -> String {
         out.push_str("（暂无会话记录）\n");
     } else {
         for s in &meta.sessions {
-            out.push_str(&format!("- {} | [{}] {}", s.date, s.host, s.title));
-            if !s.key_facts.is_empty() {
-                out.push_str(&format!(" | {} 条事实", s.key_facts.len()));
-            }
-            match &s.pruned_rel_path {
-                Some(pruned) => out.push_str(&format!(
-                    " | [精简版]({}) | [原话]({})\n",
-                    pruned, s.raw_rel_path
-                )),
-                None => out.push_str(&format!(" | [原话]({})\n", s.raw_rel_path)),
-            }
+            out.push_str(&format!("- {} | [{}] {} | [原话]({})\n", s.date, s.host, s.title, s.raw_rel_path));
         }
     }
     if !meta.retired_rules.is_empty() {
@@ -965,6 +796,35 @@ fn parse_session(raw: &str) -> ParsedSession {
         }
     }
 
+    let blocks = layout
+        .into_iter()
+        .map(|span| {
+            let body = &raw[span.body..span.end];
+            // Writers add two line endings after each block. Preserve all body whitespace.
+            let content = body
+                .strip_suffix("\n\n")
+                .or_else(|| body.strip_suffix("\r\n\r\n"))
+                .unwrap_or(body);
+            let content = unescape_body(content);
+            // Versions up to 2.7.1 stored host notices as user messages. The file keeps
+            // them; they are told apart on every read.
+            let role = if !span.id.starts_with('U') {
+                "assistant"
+            } else if is_host_notice(&host, &content) {
+                NOTICE
+            } else {
+                "user"
+            };
+            MessageBlock {
+                round: parse_round_from_block_id(&span.id),
+                block_id: span.id,
+                timestamp: span.timestamp,
+                role: role.to_string(),
+                content,
+            }
+        })
+        .collect();
+
     ParsedSession {
         session_id,
         host,
@@ -974,29 +834,7 @@ fn parse_session(raw: &str) -> ParsedSession {
         branch,
         title,
         change_lines,
-        blocks: layout
-            .into_iter()
-            .map(|span| {
-                let role = if span.id.starts_with('U') {
-                    "user"
-                } else {
-                    "assistant"
-                };
-                let body = &raw[span.body..span.end];
-                // Writers add two line endings after each block. Preserve all body whitespace.
-                let content = body
-                    .strip_suffix("\n\n")
-                    .or_else(|| body.strip_suffix("\r\n\r\n"))
-                    .unwrap_or(body);
-                MessageBlock {
-                    round: parse_round_from_block_id(&span.id),
-                    block_id: span.id,
-                    timestamp: span.timestamp,
-                    role: role.to_string(),
-                    content: unescape_body(content),
-                }
-            })
-            .collect(),
+        blocks,
         original: Some(raw.to_string()),
     }
 }
@@ -1012,7 +850,6 @@ pub(crate) struct BlockSpan {
 
 pub(crate) fn transcript_layout(raw: &str) -> (Option<usize>, Vec<BlockSpan>) {
     let mut transcript = None;
-    let mut pruned = false;
     let mut blocks: Vec<BlockSpan> = Vec::new();
     let mut offset = 0;
     for (index, chunk) in raw.split_inclusive('\n').enumerate() {
@@ -1020,13 +857,8 @@ pub(crate) fn transcript_layout(raw: &str) -> (Option<usize>, Vec<BlockSpan>) {
         offset += chunk.len();
         let line = chunk.trim_end_matches(['\r', '\n']);
         if transcript.is_none() {
-            match line.trim() {
-                "## 会话原话" => transcript = Some(start),
-                "## 会话原话（只删不改精简版）" => {
-                    transcript = Some(start);
-                    pruned = true;
-                }
-                _ => {}
+            if line.trim() == "## 会话原话" {
+                transcript = Some(start);
             }
         } else if let Some((id, timestamp)) = line.strip_prefix("### ").and_then(parse_block_header)
         {
@@ -1041,23 +873,6 @@ pub(crate) fn transcript_layout(raw: &str) -> (Option<usize>, Vec<BlockSpan>) {
                 end: raw.len(),
                 line: index + 1,
             });
-        } else if pruned
-            && line.starts_with("> [已省略：")
-            && line.ends_with(']')
-            && (raw[..start].ends_with("\n\n") || raw[..start].ends_with("\r\n\r\n"))
-            && raw[offset..]
-                .trim_start_matches(['\r', '\n'])
-                .lines()
-                .next()
-                .is_none_or(|next| {
-                    next.strip_prefix("### ")
-                        .and_then(parse_block_header)
-                        .is_some()
-                })
-        {
-            if let Some(previous) = blocks.last_mut() {
-                previous.end = previous.end.min(start);
-            }
         }
     }
     (transcript, blocks)
@@ -1088,405 +903,24 @@ fn parse_block_header(rest: &str) -> Option<(String, String)> {
 
 fn is_block_id(id: &str) -> bool {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if let Some(user) = id.strip_prefix('U') {
-        digits(user)
-    } else if let Some(assistant) = id.strip_prefix('A') {
-        assistant
-            .split_once('-')
-            .map_or_else(|| digits(assistant), |(a, b)| digits(a) && digits(b))
-    } else {
-        false
-    }
+    // `A3-2`: second reply of round 3. `U3-2`: a user message put back after round 3 began.
+    id.strip_prefix(['U', 'A'])
+        .is_some_and(|n| n.split_once('-').map_or_else(|| digits(n), |(a, b)| digits(a) && digits(b)))
 }
 
-pub fn parse_source_ref_blocks(source_ref: &str) -> Option<(String, Vec<String>)> {
+/// Splits `sessions/….md#U3` into path and block id. Versions before 2.7 could also cite a
+/// proposal together with the user's confirmation (`#A2+U3`); the confirmation is the evidence.
+pub fn parse_source_ref(source_ref: &str) -> Option<(String, String)> {
     let normalized = source_ref.trim().replace('\\', "/");
     let (path, fragment) = normalized.split_once('#')?;
-    if !path.starts_with("sessions/") || !path.ends_with(".md") || !is_safe_relative_path(path) {
-        return None;
-    }
-    let ids: Vec<_> = fragment.split('+').collect();
-    let valid = match ids.as_slice() {
-        [id] => is_block_id(id),
-        [assistant, user] => {
-            assistant.starts_with('A') && user.starts_with('U')
-                && is_block_id(assistant) && is_block_id(user)
-        }
-        _ => false,
-    };
-    valid.then(|| (path.to_string(), ids.into_iter().map(str::to_string).collect()))
-}
-
-fn default_source_basis() -> String {
-    "user_stated".into()
-}
-
-pub fn source_ref_basis(source_ref: &str) -> &'static str {
-    match parse_source_ref_blocks(source_ref) {
-        Some((_, ids)) if ids.len() == 2 => "user_ratified",
-        Some((_, ids)) if ids[0].starts_with('U') => "user_stated",
-        Some(_) => "assistant_only",
-        None => "",
-    }
+    let id = fragment.rsplit('+').next()?;
+    (path.starts_with("sessions/") && path.ends_with(".md") && is_safe_relative_path(path)
+        && fragment.split('+').all(is_block_id))
+        .then(|| (path.to_string(), id.to_string()))
 }
 
 pub(crate) fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn message_entities(content: &str) -> Vec<String> {
-    let scan = if content.len() > 16_000 && content.chars().nth(16_000).is_some() {
-        let end = content
-            .char_indices()
-            .nth(8_000)
-            .map_or(content.len(), |(i, _)| i);
-        &content[..end]
-    } else {
-        content
-    };
-    extract_engineering_entities(scan)
-}
-
-pub fn extract_engineering_entities(text: &str) -> Vec<String> {
-    let mut seen = HashSet::new();
-    engineering_entity_occurrences(text)
-        .filter_map(|(_, entity)| seen.insert(entity.to_lowercase()).then_some(entity))
-        .take(24)
-        .collect()
-}
-
-/// Uncapped occurrences for finding the original evidence in historical blocks.
-pub(crate) fn engineering_entity_occurrences(
-    text: &str,
-) -> impl Iterator<Item = (usize, String)> + '_ {
-    let word_char =
-        |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\' | '~');
-    let mut chars = text.char_indices().peekable();
-    let mut words = std::iter::from_fn(move || {
-        let (start, first) = chars.find(|&(_, c)| word_char(c))?;
-        let mut end = start + first.len_utf8();
-        let tail = text[start..].as_bytes();
-        let explicit_path = text[start..].starts_with(['/', '\\'])
-            || text[start..].starts_with("./")
-            || text[start..].starts_with("../")
-            || text[start..].starts_with("~/")
-            || (first.is_ascii_alphabetic()
-                && tail.get(1) == Some(&b':')
-                && tail.get(2).is_some_and(|&b| matches!(b, b'/' | b'\\')));
-        if explicit_path {
-            let quote = text[..start]
-                .chars()
-                .next_back()
-                .filter(|&c| matches!(c, '"' | '\'' | '`'));
-            if let Some(path) = quote
-                .and_then(|q| text[start..].split_once(q).map(|(path, _)| path))
-                .filter(|path| !path.contains(['\r', '\n']) && engineering_file(path))
-            {
-                let end = start + path.len();
-                while chars.peek().is_some_and(|&(i, _)| i < end) {
-                    chars.next();
-                }
-                return Some((start, end, path));
-            }
-        }
-        while let Some(&(i, c)) = chars.peek() {
-            let prefix = &text[start..i];
-            let colon = c == ':'
-                && ((explicit_path && prefix.len() == 1 && first.is_ascii_alphabetic())
-                    || ((prefix.eq_ignore_ascii_case("http")
-                        || prefix.eq_ignore_ascii_case("https"))
-                        && text[i..].starts_with("://")));
-            let path_letter =
-                explicit_path && !c.is_ascii() && c.is_alphanumeric() && !engineering_file(prefix);
-            if !word_char(c) && !colon && !path_letter {
-                break;
-            }
-            end = i + c.len_utf8();
-            chars.next();
-        }
-        Some((start, end, text[start..end].trim_end_matches('.')))
-    })
-    .peekable();
-
-    std::iter::from_fn(move || {
-        while let Some((start, end, word)) = words.next() {
-            let lower = word.to_ascii_lowercase();
-            let next = words.peek().copied().filter(|&(next_start, _, _)| {
-                text[end..next_start]
-                    .chars()
-                    .all(|c| c.is_whitespace() || c == ':')
-                    && !text[end..next_start].contains('\n')
-            });
-            let candidate = if let Some((_, _, cmd)) = next.filter(|&(_, _, cmd)| {
-                matches!(
-                    lower.as_str(),
-                    "tbrain" | "cargo" | "git" | "npm" | "pytest"
-                ) && cmd.len() <= 64
-                    && cmd.starts_with(|c: char| c.is_ascii_alphabetic())
-                    && cmd
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            }) {
-                Some((start, format!("{word} {cmd}")))
-            } else if let Some((pos, _, code)) = next.filter(|&(_, _, code)| {
-                matches!(lower.as_str(), "http" | "error" | "code")
-                    && code.len() == 3
-                    && code.bytes().all(|b| b.is_ascii_digit())
-            }) {
-                Some(if lower == "http" {
-                    (start, format!("{word} {code}"))
-                } else {
-                    (pos, code.to_string())
-                })
-            } else if let Some((_, url)) = word.split_once("://") {
-                let host = url.split('/').next().unwrap_or("");
-                engineering_hostname(host)
-                    .then(|| (start + word.len() - url.len(), host.to_string()))
-            } else if engineering_file(word) {
-                Some((start, word.replace('\\', "/")))
-            } else if engineering_hostname(word) || engineering_number(word) {
-                Some((start, word.to_string()))
-            } else {
-                let id = word.trim_start_matches('-');
-                engineering_identifier(id).then(|| (start + word.len() - id.len(), id.to_string()))
-            };
-            if let Some((pos, entity)) =
-                candidate.filter(|(_, entity)| !generic_engineering_entity(entity))
-            {
-                return Some((pos, entity));
-            }
-        }
-        None
-    })
-}
-
-fn engineering_file(word: &str) -> bool {
-    word.rsplit_once('.').is_some_and(|(name, ext)| {
-        !name.is_empty()
-            && ext.len() <= 4
-            && matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "rs" | "py"
-                    | "ts"
-                    | "tsx"
-                    | "js"
-                    | "mjs"
-                    | "jsx"
-                    | "json"
-                    | "toml"
-                    | "yml"
-                    | "yaml"
-                    | "md"
-                    | "sql"
-                    | "css"
-                    | "html"
-                    | "exe"
-                    | "ps1"
-                    | "sh"
-                    | "cmd"
-            )
-    })
-}
-
-fn engineering_hostname(word: &str) -> bool {
-    word.rsplit_once('.').is_some_and(|(_, tld)| {
-        (2..=24).contains(&tld.len())
-            && tld.bytes().all(|b| b.is_ascii_alphabetic())
-            && word.split('.').all(|label| {
-                !label.is_empty()
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            })
-    })
-}
-
-fn engineering_number(word: &str) -> bool {
-    let digits = word.bytes().take_while(u8::is_ascii_digit).count();
-    if digits == 0 {
-        return false;
-    }
-    let unit = &word[digits..];
-    if unit.is_empty() {
-        return (4..=5).contains(&digits)
-            && word
-                .parse::<u16>()
-                .is_ok_and(|n| n >= 1000 && !(1900..=2099).contains(&n));
-    }
-    let unit = if let Some(fraction) = unit.strip_prefix('.') {
-        let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 {
-            return false;
-        }
-        &fraction[digits..]
-    } else {
-        unit
-    };
-    matches!(
-        unit.to_ascii_lowercase().as_str(),
-        "k" | "m"
-            | "g"
-            | "ns"
-            | "us"
-            | "ms"
-            | "s"
-            | "min"
-            | "h"
-            | "d"
-            | "b"
-            | "kb"
-            | "mb"
-            | "gb"
-            | "tb"
-            | "kib"
-            | "mib"
-            | "gib"
-            | "hz"
-            | "khz"
-            | "mhz"
-            | "ghz"
-            | "px"
-            | "fps"
-    )
-}
-
-fn engineering_identifier(word: &str) -> bool {
-    let bytes = word.as_bytes();
-    if !(4..=64).contains(&bytes.len()) || !bytes.iter().any(u8::is_ascii_alphabetic) {
-        return false;
-    }
-    if bytes[0].eq_ignore_ascii_case(&b'E')
-        && (4..=7).contains(&bytes.len())
-        && bytes[1..].iter().all(u8::is_ascii_digit)
-    {
-        return true;
-    }
-    if word.contains(['_', '-']) {
-        return word
-            .split(['_', '-'])
-            .filter(|part| !part.is_empty())
-            .count()
-            >= 2
-            && bytes
-                .iter()
-                .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
-    }
-    bytes.iter().all(u8::is_ascii_alphanumeric)
-        && (bytes.windows(2).any(|w| {
-            (w[0].is_ascii_lowercase() || w[0].is_ascii_digit()) && w[1].is_ascii_uppercase()
-        }) || bytes.windows(3).any(|w| {
-            w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase() && w[2].is_ascii_lowercase()
-        }))
-}
-
-fn generic_engineering_entity(entity: &str) -> bool {
-    matches!(
-        entity.to_ascii_lowercase().as_str(),
-        "true"
-            | "false"
-            | "null"
-            | "none"
-            | "json"
-            | "utf-8"
-            | "localhost"
-            | "http"
-            | "https"
-            | "main.rs"
-            | "lib.rs"
-            | "readme.md"
-            | "skill.md"
-            | "cargo.toml"
-            | "package.json"
-            | "config.json"
-            | "settings.json"
-            | "hooks.json"
-            | "index.html"
-            | "app.js"
-            | "style.css"
-            | "git status"
-            | "git diff"
-            | "git log"
-            | "cargo test"
-            | "cargo build"
-    )
-}
-
-fn numeric_tokens(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | '%' | 'µ' | 'μ' | '°'))
-        .map(|part| part.trim_end_matches('.'))
-        .filter(|part| {
-            let number = part.strip_prefix(['v', 'V']).unwrap_or(part);
-            number.strip_prefix('.').unwrap_or(number).as_bytes().first().is_some_and(u8::is_ascii_digit)
-                && (number.len() > 1 || part.len() > number.len())
-        })
-}
-
-pub fn verify_extractive_anchor(
-    source_text: &str,
-    claim_text: &str,
-    quote: Option<&str>,
-) -> std::result::Result<(), String> {
-    verify_extractive_anchor_with_year(source_text, claim_text, quote, None)
-}
-
-pub(crate) fn verify_extractive_anchor_with_year(
-    source_text: &str,
-    claim_text: &str,
-    quote: Option<&str>,
-    anchored_year: Option<&str>,
-) -> std::result::Result<(), String> {
-    let quote = collapse_whitespace(quote.unwrap_or_default());
-    if quote.is_empty() || quote.chars().count() > 120 {
-        return Err("quote 必须包含 1–120 个字符".into());
-    }
-    if !collapse_whitespace(source_text).to_ascii_lowercase().contains(&quote.to_ascii_lowercase()) {
-        return Err("quote 必须逐字出现在来源块中".into());
-    }
-    let numbers: BTreeSet<_> = numeric_tokens(source_text).map(str::to_ascii_lowercase).collect();
-    for token in numeric_tokens(claim_text) {
-        if Some(token) != anchored_year && !numbers.contains(&token.to_ascii_lowercase()) {
-            return Err(format!("来源块缺少数字: {token}"));
-        }
-    }
-    Ok(())
-}
-
-pub fn is_pasted_content(text: &str) -> bool {
-    let mut fence = None;
-    let mut fenced_chars = 0;
-    let mut log_lines = 0;
-    let mut has_external_marker = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(marker) = fence {
-            if trimmed.starts_with(marker) {
-                fence = None;
-            } else {
-                fenced_chars += line.chars().count() + 1;
-            }
-        } else if let Some(marker) = ["```", "~~~"].into_iter().find(|m| trimmed.starts_with(m)) {
-            fence = Some(marker);
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        let timestamped = parse_log_timestamp(trimmed);
-        if timestamped || ["at ", "file \"", "traceback ", "caused by:", "error ", "error:",
-            "warn ", "warn:", "info ", "debug ", "trace ", "exception ", "[error]",
-            "[warn]", "[info]", "[debug]", "[trace]"]
-            .iter().any(|prefix| lower.starts_with(prefix))
-        {
-            log_lines += 1;
-        }
-        has_external_marker |= trimmed.starts_with('>') || lower.contains("https://") || lower.contains("http://");
-    }
-    fenced_chars >= 400 || log_lines >= 6 || (has_external_marker && text.chars().count() >= 1200)
-}
-
-fn parse_log_timestamp(line: &str) -> bool {
-    let bytes = line.trim_start_matches('[').as_bytes();
-    matches!(bytes, [a, b, b':', c, d, ..] if [a, b, c, d].into_iter().all(u8::is_ascii_digit))
-        || matches!(bytes, [a, b, c, d, b'-', ..] if [a, b, c, d].into_iter().all(u8::is_ascii_digit))
 }
 
 pub(crate) fn is_safe_relative_path(path: &str) -> bool {
@@ -1583,166 +1017,6 @@ fn parse_round_from_block_id(bid: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
-
-    #[test]
-    fn topics_registry_preserves_aliases_and_counts_distinct_sessions() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = ProjectStore::new(tmp.path(), "topics", "Topics");
-        assert_eq!(store.load_topics_registry(), TopicsRegistry::default());
-        let reg = TopicsRegistry {
-            canonical: BTreeMap::from([
-                ("Hobbies".into(), vec!["Crafts".into()]),
-                ("travel".into(), vec![]),
-            ]),
-        };
-        store.save_topics_registry(&reg).unwrap();
-        assert_eq!(store.topics_path(), store.root.join("state/topics.toml"));
-        assert_eq!(store.load_topics_registry(), reg);
-        let guard = store.lock().unwrap();
-        let updates = [(
-            " HOBBIES ".into(),
-            vec![
-                " crafts ".into(),
-                " Interests ".into(),
-                "INTERESTS".into(),
-                " Hobbies ".into(),
-                " ".into(),
-            ],
-        )];
-        assert_eq!(store.merge_topic_aliases(&updates).unwrap(), 1);
-        assert_eq!(store.merge_topic_aliases(&updates).unwrap(), 0);
-        drop(guard);
-        let merged = store.load_topics_registry();
-        assert_eq!(merged.canonical["Hobbies"], ["Crafts", "interests"]);
-        assert_eq!(merged.expand_term("HoBbies", 4), ["crafts", "interests"]);
-        assert_eq!(merged.expand_term(" INTERESTS ", 4), ["hobbies", "crafts"]);
-        assert_eq!(merged.expand_term("CRAFTS", 1), ["hobbies"]);
-        assert!(merged.expand_term("other", 4).is_empty());
-        assert!(merged.expand_term("crafts", 0).is_empty());
-
-        let at = parse_flexible_timestamp("2026-01-01").unwrap();
-        for id in ["first", "second"] {
-            store.append_message("codex", id, "user", id, at).unwrap();
-        }
-        let mut meta = store.load_index_meta().unwrap();
-        let legacy: SessionFact = serde_json::from_value(serde_json::json!({
-            "text": "Legacy fact", "source_ref": "sessions/example.md#U1"
-        }))
-        .unwrap();
-        assert!(legacy.topics.is_empty());
-        assert!(serde_json::to_value(&legacy)
-            .unwrap()
-            .get("topics")
-            .is_none());
-        let mut fact = legacy;
-        fact.topics = vec!["Crafts".into(), "hobbies".into(), "new topic".into()];
-        meta.sessions[0].key_facts = vec![fact.clone(), fact.clone()];
-        fact.topics = vec!["INTERESTS".into()];
-        meta.sessions[1].key_facts.push(fact);
-        store.write_index_and_meta(&meta).unwrap();
-        assert_eq!(
-            store.top_canonical_topics(3),
-            vec![
-                ("hobbies".to_string(), 2),
-                ("new topic".to_string(), 1),
-                ("travel".to_string(), 0),
-            ]
-        );
-        assert_eq!(store.top_canonical_topics(1), vec![("hobbies".to_string(), 2)]);
-
-        fs::write(store.topics_path(), "[broken").unwrap();
-        assert_eq!(store.load_topics_registry(), TopicsRegistry::default());
-    }
-    #[test]
-    fn extracts_engineering_entities_in_first_seen_order() {
-        let text = r#"检查 D:\工作区\src\QueueStore.RS、D:/工作区/src/queuestore.rs、
-            src\retry_policy.toml、wire_queue WireQueue retry-window ERR_QUEUE_FULL E0609。
-            HTTP 429, error:502, code 418; tbrain read, cargo check, GIT switch, npm ci, pytest collect.
-            https://api.example.com/v2 mirror.example.net 8080 5432 16k 220ms 24h 1.5s.
-            WIRE_QUEUE true false NULL None JSON utf-8 localhost http https
-            main.rs lib.rs README.md Cargo.toml package.json config.json settings.json hooks.json
-            index.html app.js style.css git status git diff git log cargo test cargo build.
-            ordinary words 502 2026 2026-12-07."#;
-        assert_eq!(
-            extract_engineering_entities(text),
-            [
-                "D:/工作区/src/QueueStore.RS",
-                "src/retry_policy.toml",
-                "wire_queue",
-                "WireQueue",
-                "retry-window",
-                "ERR_QUEUE_FULL",
-                "E0609",
-                "HTTP 429",
-                "502",
-                "418",
-                "tbrain read",
-                "cargo check",
-                "GIT switch",
-                "npm ci",
-                "pytest collect",
-                "api.example.com",
-                "mirror.example.net",
-                "8080",
-                "5432",
-                "16k",
-                "220ms",
-                "24h",
-                "1.5s",
-            ],
-        );
-        let many = (0..30)
-            .map(|i| format!("probe_item_{i}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let entities = extract_engineering_entities(&many);
-        assert_eq!(entities.len(), 24);
-        assert_eq!(entities.last().map(String::as_str), Some("probe_item_23"));
-    }
-
-    #[test]
-    fn append_indexes_both_roles_preserves_dreaming_and_limits_entities() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = ProjectStore::new(tmp.path(), "demo", "Demo");
-        let at = Utc.with_ymd_and_hms(2026, 12, 6, 10, 0, 0).unwrap();
-        store
-            .append_message("codex", "append", "user", "Use QueueStore", at)
-            .unwrap();
-        let mut meta = store.load_index_meta().unwrap();
-        meta.sessions[0].entities.push("Dream Entity".into());
-        store.write_index_and_meta(&meta).unwrap();
-        let large = format!(
-            "queueStore assistant_probe {} omitted_probe",
-            "测".repeat(16_000)
-        );
-        store
-            .append_message("codex", "append", "assistant", &large, at)
-            .unwrap();
-        let entry = store.load_index_meta().unwrap().sessions.remove(0);
-        assert_eq!(
-            entry.entities,
-            ["QueueStore", "Dream Entity", "assistant_probe"]
-        );
-        let raw = read_and_parse_session(&store.root.join(&entry.raw_rel_path)).unwrap();
-        assert_eq!(raw.blocks[1].content, large);
-        for batch in 0..4 {
-            let text = (0..24)
-                .map(|i| format!("probe_item_{batch}_{i}"))
-                .collect::<Vec<_>>()
-                .join(" ");
-            store
-                .append_message("codex", "append", "assistant", &text, at)
-                .unwrap();
-        }
-        let entities = store.load_index_meta().unwrap().sessions.remove(0).entities;
-        assert_eq!(entities.len(), 64);
-        assert_eq!(
-            &entities[..3],
-            &["QueueStore", "Dream Entity", "assistant_probe"]
-        );
-        assert_eq!(entities.last().map(String::as_str), Some("probe_item_2_12"));
-    }
 
     #[test]
     fn legacy_active_state_with_pushed_blocks_still_loads() {
@@ -1756,54 +1030,13 @@ mod tests {
     }
 
     #[test]
-    fn ratified_source_requires_the_next_user() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = ProjectStore::new(tmp.path(), "demo", "Demo");
-        let at = Utc.with_ymd_and_hms(2026, 12, 6, 10, 0, 0).unwrap();
-        for turn in 1..=6 {
-            store.append_message("codex", "ratified", "user", &format!("User turn {turn}"), at).unwrap();
-            store.append_message("codex", "ratified", "assistant", &format!("Proposal {turn}"), at).unwrap();
-            if turn == 5 {
-                store.append_message("codex", "ratified", "assistant", "Additional context", at).unwrap();
-            }
+    fn source_refs_name_one_block_even_in_the_old_two_block_form() {
+        let at = |id: &str| Some(("sessions/a.md".to_string(), id.to_string()));
+        assert_eq!(parse_source_ref("sessions/a.md#U6"), at("U6"));
+        assert_eq!(parse_source_ref("sessions\\a.md#A5+U6"), at("U6"));
+        for bad in ["sessions/a.md", "sessions/a.md#", "sessions/a.md#U6+", "a.md#U6", "sessions/../a.md#U6", "sessions/a.md#x"] {
+            assert_eq!(parse_source_ref(bad), None, "{bad}");
         }
-        let baseline = store.load_index_meta().unwrap();
-        let entry = &baseline.sessions[0];
-        let path = &entry.raw_rel_path;
-        let source_ref = format!("{path}#A5+U6");
-        assert_eq!(parse_source_ref_blocks(&source_ref), Some((path.clone(), vec!["A5".into(), "U6".into()])));
-        assert_eq!(source_ref_basis(&source_ref), "user_ratified");
-        assert_eq!(source_ref_basis(&format!("{path}#U6")), "user_stated");
-        assert_eq!(store.validate_source_ref(&source_ref, true).unwrap(), (path.clone(), "A5+U6".into()));
-        for fragment in ["A5", "A1+U5", "A5+U5", "A99+U6", "A5+U99", "U6+A5", "A5+U6+U5"] {
-            assert!(store.validate_source_ref(&format!("{path}#{fragment}"), true).is_err(), "{fragment}");
-        }
-    }
-
-    #[test]
-    fn extractive_anchor_checks_whitespace_case_length_and_whole_numeric_tokens() {
-        let source = "Use\n  PORT 8080 and v2.3 with 3.14, .5, 24ms and 16000.";
-        assert!(verify_extractive_anchor(source, "Use port 8080 with v2.3, 3.14, .5, 24ms and 16000", Some("use  port 8080")).is_ok());
-        for claim in ["port 808", "port 80", "port 8090", "v2.4", "3.15", ".6", "24s", "1600"] {
-            assert!(verify_extractive_anchor(source, claim, Some("PORT 8080")).is_err(), "{claim}");
-        }
-        for quote in [None, Some("   "), Some("Port 8090"), Some("Use PORT 8080 with")] {
-            assert!(verify_extractive_anchor(source, "port 8080", quote).is_err(), "{quote:?}");
-        }
-        let long = "中".repeat(121);
-        assert!(verify_extractive_anchor(&long, "", Some(&long)).is_err());
-        assert!(verify_extractive_anchor(&long, "", Some(&"中".repeat(120))).is_ok());
-    }
-
-    #[test]
-    fn pasted_material_uses_code_log_and_long_external_text_thresholds() {
-        assert!(is_pasted_content(&format!("Example\n```rust\n{}\n```", "字".repeat(400))));
-        assert!(is_pasted_content(&"    at example::frame\n".repeat(6)));
-        assert!(is_pasted_content(&format!("https://example.org\n{}", "payload".repeat(200))));
-        assert!(is_pasted_content(&format!("> {}", "quoted text ".repeat(110))));
-        assert!(!is_pasted_content("Use this short snippet:\n```\nprintln!(\"ok\");\n```"));
-        assert!(!is_pasted_content(&"ordinary prose ".repeat(100)));
-        assert!(!is_pasted_content(&"ERROR short example\n".repeat(5)));
     }
 
 }

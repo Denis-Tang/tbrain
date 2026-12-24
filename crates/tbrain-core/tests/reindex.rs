@@ -13,26 +13,10 @@ fn recovers_sessions_without_decisions_from_markdown_alone() {
     store
         .append_message("codex", "chat", "user", "检查 QueueStore 和 src/lib.rs", at)
         .unwrap();
-    let long = format!(
-        "queueStore assistant_probe {} omitted_probe",
-        "测".repeat(16_000)
-    );
-    store
-        .append_message("codex", "chat", "assistant", &long, later)
-        .unwrap();
-    for batch in 0..3 {
-        let text = (0..30)
-            .map(|i| format!("probe_item_{batch}_{i}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        store
-            .append_message("codex", "chat", "assistant", &text, later)
-            .unwrap();
-    }
+    store.append_message("codex", "chat", "assistant", "已检查", later).unwrap();
 
     let mut before = store.load_index_meta().unwrap().sessions;
     assert_eq!(before.len(), 2);
-    assert_eq!(before[1].entities.len(), 64);
     let index = fs::read(store.index_path()).unwrap();
     fs::remove_file(store.index_path()).unwrap();
     fs::remove_file(store.index_meta_path()).unwrap();
@@ -79,7 +63,7 @@ fn fills_only_missing_ids_backs_up_once_and_leaves_existing_entries_intact() {
     let mut meta = store.load_index_meta().unwrap();
     let missing = meta.sessions.pop().unwrap();
     meta.sessions[0].title = "人工标题".into();
-    meta.sessions[0].entities.push("ExtraEntity".into());
+    meta.sessions[0].host = "人工修改".into();
     fs::remove_file(store.root.join(&meta.sessions[1].raw_rel_path)).unwrap();
     store.write_index_and_meta(&meta).unwrap();
     let paths = [store.index_path(), store.index_meta_path()];

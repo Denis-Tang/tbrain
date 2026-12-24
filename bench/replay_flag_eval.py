@@ -22,7 +22,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SCENARIOS = HERE / "flag_scenarios.json"
 HOST = "codex"
-ACTION_OP = {"add": "add", "replace": "supersede", "revoke": "retire"}
+ACTION_OP = {"add": "add", "replace": "supersede", "revoke": "retire", "repeat": "repeat"}
 # npm installs codex as a .cmd shim, which subprocess only finds by its full name on Windows.
 CODEX = shutil.which("codex") or "codex"
 GIT = shutil.which("git") or "git"
@@ -94,6 +94,12 @@ class Case:
                   "projects": [{"id": "app", "name": "App", "paths": [str(self.repo)]}],
                   "role_policy": {"ignore_subprocesses": False}}
         (self.home / "config.json").write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+        for i, turns in enumerate(self.spec.get("past", [])):  # earlier sessions, nothing flagged
+            for turn in turns:
+                if turn["role"] == "user":
+                    self.hook("user_prompt", f"past{i}", prompt=turn["text"] * turn.get("times", 1))
+                else:
+                    self.hook("stop", f"past{i}", last_assistant_message=turn["text"] * turn.get("times", 1))
         for i, seed in enumerate(self.spec.get("seed", [])):
             session = f"seed{i}"
             self.hook("user_prompt", session, prompt=seed["message"])
@@ -124,6 +130,7 @@ class Case:
                "--disable", "unbounded_connection_retries", "-c", "notify=[]",
                "-c", 'windows.sandbox="unelevated"', "-c", "mcp_servers.node_repl.enabled=false",
                "-c", "mcp_servers.deepseek_harness.enabled=false",
+               "-c", "mcp_servers.gemini_task.enabled=false", "-c", "mcp_servers.honor.enabled=false",
                "-c", "memories.generate_memories=false", "-c", "memories.use_memories=false",
                "-o", str(self.dir / "reply.md"), "-"]
         start = time.time()
@@ -143,9 +150,9 @@ class Case:
             if line.startswith("- [DECISION] "):
                 d = json.loads(line[len("- [DECISION] "):])
                 rule = d.get("rule") or d.get("retired") or {}
-                out.append({"op": ACTION_OP.get(d["action"], d["action"]), "target": rule.get("id"),
+                out.append({"op": ACTION_OP.get(d["action"], d["action"]), "target": rule.get("id") or d.get("id"),
                             "level": rule.get("level"), "worktree": rule.get("worktree"),
-                            "title": rule.get("text"), "quote": rule.get("quote") or "",
+                            "title": rule.get("text"), "quote": rule.get("quote") or (d.get("repeat") or {}).get("quote") or "",
                             "reused": d.get("reused_evidence", False)})
             elif line.startswith("- [CONFLICT] "):
                 out.append({"op": "conflict", **json.loads(line[len("- [CONFLICT] "):])})

@@ -1,12 +1,12 @@
 //! Recover missing sessions and replay rule decisions from Markdown.
 use crate::rules::{apply_decision, Decision, RuleAction};
-use crate::storage::{read_and_parse_session, IndexMeta, ProjectStore};
+use crate::storage::{read_and_parse_session, Damage, IndexMeta, ProjectStore};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -23,68 +23,124 @@ pub struct Report {
     pub backups: Vec<String>,
 }
 
-/// Collect decisions in replay order and recover missing sessions in the same pass.
-fn scan(store: &ProjectStore, meta: &mut IndexMeta, report: &mut Report) -> Result<Vec<Decision>> {
-    fn visit(dir: &Path, on_file: &mut impl FnMut(&Path) -> Result<()>) -> Result<()> {
-        for entry in fs::read_dir(dir)? {
+/// `meta`, all that is left of the stored index, completed from the sessions. Never fails because
+/// of one damaged file: the user's next message must still be stored and the other rules shown.
+/// What could not be read is listed in `damaged`.
+pub(crate) fn rebuild(store: &ProjectStore, mut meta: IndexMeta) -> Result<IndexMeta> {
+    let mut report = Report { mode: Mode::Write, decisions: vec![], differences: vec![], backups: vec![] };
+    let decisions = scan(store, &mut meta, &mut report, true)?;
+    // A rule changed by a line that cannot be read keeps its last readable version, marked.
+    let known = IndexMeta { retired_rules: meta.retired_rules.clone(), ..Default::default() };
+    project(&decisions, known, &mut meta, &mut report);
+    Ok(meta)
+}
+
+/// Every session file on disk, in or out of the index. `lenient` passes over folders that cannot
+/// be listed.
+pub(crate) fn session_files(store: &ProjectStore, lenient: bool) -> Result<Vec<PathBuf>> {
+    fn visit(dir: &Path, lenient: bool, out: &mut Vec<PathBuf>) -> Result<()> {
+        let entries = match fs::read_dir(dir) {
+            Err(_) if lenient => return Ok(()),
+            entries => entries?,
+        };
+        for entry in entries {
             let entry = entry?;
-            let path = entry.path();
             let kind = entry.file_type()?;
             if kind.is_dir() && !entry.file_name().to_string_lossy().starts_with(['_', '.']) {
-                visit(&path, on_file)?;
-            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "md") {
-                on_file(&path)?;
+                visit(&entry.path(), lenient, out)?;
+            } else if kind.is_file() && entry.path().extension().is_some_and(|ext| ext == "md") {
+                out.push(entry.path());
             }
         }
         Ok(())
     }
-    fn push(line: &str, out: &mut Vec<Decision>) -> Result<()> {
-        if let Some(json) = line.strip_prefix("- [DECISION] ") {
-            out.push(serde_json::from_str(json)?);
-        }
-        Ok(())
-    }
-    let mut decisions = Vec::new();
+    let mut files = Vec::new();
     let sessions = store.root.join("sessions");
     if sessions.try_exists()? {
-        let mut indexed: BTreeSet<_> = meta.sessions.iter().map(|s| s.session_id.clone()).collect();
-        visit(&sessions, &mut |path| {
-            let session = read_and_parse_session(path)?;
-            for line in &session.change_lines {
-                push(line, &mut decisions).with_context(|| path.display().to_string())?;
+        visit(&sessions, lenient, &mut files)?;
+    }
+    Ok(files)
+}
+
+/// Collect decisions in replay order and recover missing sessions in the same pass. `lenient`
+/// lists what cannot be read in `meta.damaged` instead of failing.
+fn scan(store: &ProjectStore, meta: &mut IndexMeta, report: &mut Report, lenient: bool) -> Result<Vec<Decision>> {
+    let mut damaged = Vec::new();
+    let mut decisions: Vec<Decision> = Vec::new();
+    let mut read_lines = |file: &str, lines: &mut dyn Iterator<Item = &str>, damaged: &mut Vec<Damage>| -> Result<()> {
+        for json in lines.filter_map(|line| line.strip_prefix("- [DECISION] ")) {
+            match serde_json::from_str(json) {
+                Ok(decision) => decisions.push(decision),
+                Err(_) if lenient => damaged.push(Damage { file: file.into(), rules: rule_ids(json), whole_file: false }),
+                Err(err) => return Err(err).with_context(|| file.to_string()),
             }
-            if session.session_id.is_empty() || !indexed.insert(session.session_id.clone()) {
-                return Ok(());
+        }
+        Ok(())
+    };
+    let mut indexed: BTreeMap<String, String> =
+        meta.sessions.iter().map(|s| (s.session_id.clone(), s.raw_rel_path.replace('\\', "/"))).collect();
+    for path in session_files(store, lenient)? {
+        let file = path.strip_prefix(&store.root)?.to_string_lossy().replace('\\', "/");
+        let session = match read_and_parse_session(&path) {
+            Err(_) if lenient => {
+                damaged.push(Damage { file, rules: Vec::new(), whole_file: true });
+                continue;
             }
+            session => session.with_context(|| file.clone())?,
+        };
+        read_lines(&file, &mut session.change_lines.iter().map(String::as_str), &mut damaged)?;
+        // Without an ID of its own a session cannot be listed: a copy, or a header edited away.
+        let known = indexed.get(&session.session_id);
+        if session.session_id.is_empty() || known.is_some_and(|other| *other != file && store.root.join(other).is_file()) {
+            damaged.push(Damage { file, rules: Vec::new(), whole_file: true });
+        } else if known.is_none() {
+            indexed.insert(session.session_id.clone(), file.clone());
             report.differences.push(format!("索引缺少会话 {}", session.session_id));
             if report.mode == Mode::Write {
-                let relative = path.strip_prefix(&store.root)?.to_string_lossy().replace('\\', "/");
-                meta.sessions.push(session.index_entry(relative));
+                meta.sessions.push(session.index_entry(file));
             }
-            Ok(())
-        })?;
-        report.differences.sort();
-    }
-    let extra = store.root.join("decisions.md");
-    if extra.try_exists()? {
-        for line in fs::read_to_string(&extra)?.lines() {
-            push(line, &mut decisions).context("decisions.md")?;
         }
     }
+    report.differences.sort();
+    let extra = store.root.join("decisions.md");
+    if extra.try_exists()? {
+        let raw = fs::read(&extra)?;
+        read_lines("decisions.md", &mut String::from_utf8_lossy(&raw).lines(), &mut damaged)?;
+    }
     decisions.sort_by_key(|d| d.at);
+    // 2.7.1 numbered from R1 again after losing its index: two rules, one ID, one of them hidden.
+    let mut added: BTreeMap<&str, &str> = BTreeMap::new();
+    for d in &decisions {
+        let RuleAction::Add { rule } = &d.action else { continue };
+        if added.insert(&rule.id, &rule.source_ref).is_some_and(|first| first != rule.source_ref) {
+            let file = rule.source_ref.split('#').next().unwrap_or_default().to_string();
+            damaged.push(Damage { file, rules: vec![rule.id.clone()], whole_file: false });
+        }
+    }
+    if meta.damaged != damaged {
+        report.differences.push("索引记录的损坏文件不一致".into());
+        meta.damaged = damaged;
+    }
     Ok(decisions)
 }
 
+/// Rule IDs quoted in a decision line that no longer parses.
+fn rule_ids(line: &str) -> Vec<String> {
+    let id = |part: &&str| part.strip_prefix('R').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    line.split('"').filter(id).map(str::to_string).collect::<BTreeSet<_>>().into_iter().collect()
+}
+
 /// Replays `decisions` with the same function runtime writes use and corrects `meta`.
-/// Rules that no decision mentions are left as they are.
-fn project(decisions: &[Decision], meta: &mut IndexMeta, report: &mut Report) {
-    let mut rebuilt = IndexMeta::default();
+/// Rules that no decision mentions are left as they are. `rebuilt` starts with what is known
+/// besides the decisions: retirements the index still lists when their record is lost.
+fn project(decisions: &[Decision], mut rebuilt: IndexMeta, meta: &mut IndexMeta, report: &mut Report) {
     let mut touched = BTreeSet::<&str>::new();
     for d in decisions {
         let (action, id) = match &d.action {
             RuleAction::Add { rule } => ("add", rule.id.as_str()),
             RuleAction::Replace { rule, .. } => ("replace", rule.id.as_str()),
             RuleAction::Revoke { retired } => ("revoke", retired.id.as_str()),
+            RuleAction::Repeat { id, .. } => ("repeat", id.as_str()),
         };
         touched.insert(id);
         apply_decision(&mut rebuilt, d);
@@ -127,14 +183,14 @@ fn backup(store: &ProjectStore, relative: &str, report: &mut Report) -> Result<(
 pub fn reindex(store: &ProjectStore, mode: Mode) -> Result<Report> {
     let _guard = if mode == Mode::Write { Some(store.lock()?) } else { None };
     let mut report = Report { mode, decisions: vec![], differences: vec![], backups: vec![] };
-    // Normal readers tolerate an unreadable index; never silently treat it as empty here.
+    // An unreadable index is replaced on the next write; here it is reported.
     let mut meta: IndexMeta = if store.index_meta_path().try_exists()? {
         serde_json::from_slice(&fs::read(store.index_meta_path())?).context("index_meta.json")?
     } else {
         IndexMeta::default()
     };
-    let decisions = scan(store, &mut meta, &mut report)?;
-    project(&decisions, &mut meta, &mut report);
+    let decisions = scan(store, &mut meta, &mut report, false)?;
+    project(&decisions, IndexMeta::default(), &mut meta, &mut report);
     let missing = !store.index_path().try_exists()? || !store.index_meta_path().try_exists()?;
     let can_rebuild = !decisions.is_empty() || !meta.sessions.is_empty();
     if mode == Mode::Write && (!report.differences.is_empty() || missing && can_rebuild) {

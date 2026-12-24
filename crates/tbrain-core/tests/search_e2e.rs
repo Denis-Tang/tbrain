@@ -2,13 +2,11 @@ use std::fs;
 use std::path::Path;
 use tbrain_core::config::{ProjectConfig, RolePolicy, TbrainConfig};
 use tbrain_core::hook::{extract_event_timestamp, handle_hook};
-use tbrain_core::search::{
-    list_sessions, read_memory, read_memory_batch, search_memory, ListRequest, ReadRequest,
-    ReadBatchItem, SearchRequest, SEARCH_JSON_BUDGET,
-};
+use tbrain_core::read::{list_sessions, read_memory, read_memory_batch, ListRequest, ReadBatchItem, ReadRequest};
+use tbrain_core::search::{search_memory, SearchRequest, SEARCH_JSON_BUDGET};
 use tbrain_core::storage::{
     derive_auto_title, is_default_session_title, parse_flexible_timestamp, parse_session_markdown,
-    render_session_markdown, IndexMeta, LongTermRule, ProjectStore, SessionFact, SessionIndexEntry,
+    render_session_markdown, IndexMeta, LongTermRule, ProjectStore, SessionIndexEntry,
 };
 
 fn recall_fixture(root: &Path) -> (TbrainConfig, ProjectStore) {
@@ -92,42 +90,6 @@ fn pre_invocation_skips_startup_already_delivered_by_session_start() {
 }
 
 #[test]
-fn indexed_entities_do_not_displace_strong_verbatim_hits() {
-    let tmp = tempfile::tempdir().unwrap();
-    let store = ProjectStore::new(tmp.path(), "test", "Test");
-    let at = parse_flexible_timestamp("2026-12-05").unwrap();
-    store
-        .append_message("pi", "verbatim", "user", "Keep the cobalt window open.", at)
-        .unwrap();
-    store
-        .append_message("pi", "metadata", "user", "Initial notes", at)
-        .unwrap();
-    let state = store.load_active_state().unwrap();
-    let expected = &state.by_host_key["pi:verbatim"].session_id;
-    let mut meta = store.load_index_meta().unwrap();
-    let metadata = meta
-        .sessions
-        .iter_mut()
-        .find(|entry| &entry.session_id != expected)
-        .unwrap();
-    metadata.entities = (0..64).map(|i| format!("cobalt_window_{i}")).collect();
-    store.write_index_and_meta(&meta).unwrap();
-    let result = search_memory(
-        &store,
-        &SearchRequest {
-            query: "cobalt window".into(),
-            mode: "all".into(),
-            limit: 1,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(result.total_matching_sessions, 2);
-    assert_eq!(&result.hits[0].session_id, expected);
-    assert_eq!(result.hits[0].windows[0].block_id, "U1");
-}
-
-#[test]
 fn legacy_index_fields_default() {
     let tmp = tempfile::tempdir().unwrap();
     let store = ProjectStore::new(tmp.path(), "test", "Test");
@@ -142,15 +104,15 @@ fn legacy_index_fields_default() {
         "sessions": [{
             "session_id":entry.session_id, "date":entry.date, "title":entry.title,
             "raw_rel_path":entry.raw_rel_path, "host":entry.host,
+            // Fields of versions before 2.8, no longer used.
+            "entities":["QueueStore"],
+            "pruned_rel_path":"pruned/x.md", "dreamed_at":"2024-03-01",
             "key_facts":[{"text":"Existing fact","source_ref":"legacy"}]
         }]
     }))
     .unwrap();
     assert!(legacy.retired_rules.is_empty());
-    assert_eq!(legacy.rules[0].basis, "user_stated");
     assert_eq!(legacy.rules[0].quote, None);
-    assert_eq!(legacy.sessions[0].key_facts[0].basis, "user_stated");
-    assert_eq!(legacy.sessions[0].key_facts[0].quote, None);
     assert!(legacy.sessions[0].event_at.is_none());
     store.write_index_and_meta(&legacy).unwrap();
     let listed = list_sessions(
@@ -165,8 +127,8 @@ fn legacy_index_fields_default() {
 }
 
 #[test]
-fn markdown_boundaries_and_pruned_markers_round_trip_losslessly() {
-    let headings = "  leading spaces  \r\n### Steps\r\n  keep this\r\n### Note [1]\r\n### A2 [2024-99-99]\r\n### U7-2 [2024-05-29]\r\n### U9 [2024-05-29] trailing\r\n## 变更区\r\n## 会话原话\r\n  trailing spaces  ";
+fn markdown_boundaries_round_trip_losslessly() {
+    let headings = "  leading spaces  \r\n### Steps\r\n  keep this\r\n### Note [1]\r\n### A2 [2024-99-99]\r\n### U7-2-1 [2024-05-29]\r\n### U9 [2024-05-29] trailing\r\n## 变更区\r\n## 会话原话\r\n  trailing spaces  ";
     let raw = format!("# Meeting\r\n\r\n## 会话原话\r\n\r\n### U1 [2024-05-29]\r\n{headings}\r\n\r\n### A1-2 [2024-05-29 19:47]\r\nDone");
     let parsed = parse_session_markdown(&raw).unwrap();
     assert_eq!(parsed.blocks.len(), 2);
@@ -174,19 +136,6 @@ fn markdown_boundaries_and_pruned_markers_round_trip_losslessly() {
     assert_eq!(parsed.blocks[1].block_id, "A1-2");
     assert_eq!(render_session_markdown(&parsed).as_bytes(), raw.as_bytes());
 
-    let pruned = raw
-        .replace(
-            "## 会话原话\r\n\r\n### U1",
-            "## 会话原话（只删不改精简版）\r\n\r\n### U1",
-        )
-        .replace(
-            "### A1-2",
-            "> [已省略：A1（共 1 段），接续自 U1]\r\n\r\n### A1-2",
-        );
-    let parsed = parse_session_markdown(&pruned).unwrap();
-    assert_eq!(parsed.blocks.len(), 2);
-    assert_eq!(parsed.blocks[0].content, headings);
-    assert_eq!(render_session_markdown(&parsed), pruned);
 }
 
 #[test]
@@ -220,8 +169,12 @@ fn appending_a_transcript_example_to_a_legacy_session_preserves_the_speaker() {
     let result = search("all");
     let hit = &result.hits[0].windows[0];
     assert_eq!(hit.block_id, "A1");
-    assert_eq!(hit.speaker_tag, "[ASSISTANT]");
-    assert_eq!(raw.lines().nth(hit.anchor_line - 1), Some("marigold"));
+    assert_eq!((hit.role.as_str(), hit.excerpt.as_str()), ("assistant", example));
+    let short = SearchRequest { query: "marigold".into(), snippet_chars: 40, ..Default::default() };
+    let hit = search_memory(&store, &short).unwrap().hits.remove(0).windows.remove(0);
+    assert!(hit.truncated && hit.excerpt.contains("marigold"));
+    let first = hit.excerpt.lines().next().unwrap();
+    assert!(raw.lines().nth(hit.line - 1).unwrap().ends_with(first), "{} {first}", hit.line);
     let mut request = ReadRequest { target, around_block: Some("U2".into()), ..Default::default() };
     assert!(read_memory(&store, &request).is_err());
     request.around_block = Some("A1".into());
@@ -374,23 +327,16 @@ fn source_refs_are_validated() {
         format!("{path}#A1"),
     ] {
         assert!(
-            store.validate_source_ref(&invalid, true).is_err(),
+            store.cited_user_block(&invalid).is_err(),
             "{invalid}"
         );
     }
-    assert_eq!(
-        store
-            .validate_source_ref(&format!("{}#U1", path.replace('/', "\\")), true)
-            .unwrap(),
-        (path.clone(), "U1".into())
-    );
-    assert!(store
-        .validate_source_ref(&format!("{path}#A1"), false)
-        .is_ok());
+    let cited = store.cited_user_block(&format!("{}#U1", path.replace('/', "\\"))).unwrap();
+    assert_eq!(cited.content, "Preserve this source.");
 }
 
 #[test]
-fn search_combines_lexical_normalization_bm25_roles_and_fact_evidence() {
+fn search_normalises_words_and_keeps_speakers_apart() {
     let tmp = tempfile::tempdir().unwrap();
     let store = ProjectStore::new(tmp.path(), "test", "Test");
     let at = parse_flexible_timestamp("2024-07-03").unwrap();
@@ -419,21 +365,11 @@ fn search_combines_lexical_normalization_bm25_roles_and_fact_evidence() {
     let sid = entry.session_id.clone();
     let path = entry.raw_rel_path.clone();
     let reference = format!("{path}#U2");
-    entry.key_facts.push(SessionFact {
-        text: "Reading group meets in Oslo".into(),
-        source_ref: reference.clone(),
-        event_date: Some("2024-07-03".into()),
-        basis: "user_stated".into(),
-        quote: None,
-        topics: Vec::new(),
-    });
-    entry.entities.push("North Wing".into());
     meta.rules.push(LongTermRule {
         id: "R1".into(),
         text: "Catalogue library sessions".into(),
         source_ref: reference,
         updated_at: at.to_rfc3339(),
-        basis: "user_stated".into(),
         quote: None,
         ..Default::default()
     });
@@ -452,84 +388,27 @@ fn search_combines_lexical_normalization_bm25_roles_and_fact_evidence() {
         .unwrap()
     };
     let exact = search(
-        "favorite color neighbor gray run travel plan 32 图书馆 Oslo",
+        "favorite color neighbor gray run travel plan 32 图书馆",
         "all",
         "all",
     );
-    assert_eq!(exact.total_matching_sessions, 1);
+    // The same words from the assistant in the other session rank after the user's own.
+    assert_eq!(exact.total_matching_sessions, 2);
     assert_eq!(exact.hits[0].session_id, sid);
-    assert_eq!(exact.hits[0].windows[0].speaker_tag, "[USER]");
-    assert_eq!(exact.hits[0].matched_facts.len(), 1);
-    assert_eq!(exact.matched_facts.len(), 1);
-    assert!(exact.hits[0].windows[0].excerpt.contains("图书馆"));
+    assert_eq!(exact.hits[0].windows[0].role, "user");
     assert!(exact.hits[0].windows[0].excerpt.chars().count() <= 60);
-    assert_eq!(search("图书馆", "all", "all").hits[0].session_id, sid);
+    let library = search("图书馆", "all", "all");
+    assert_eq!(library.hits[0].session_id, sid);
+    assert!(library.hits[0].windows[0].excerpt.contains("图书馆"));
     assert_eq!(
-        search("图书馆", "all", "assistant").hits[0].windows[0].speaker_tag,
-        "[ASSISTANT]"
+        search("图书馆", "all", "assistant").hits[0].windows[0].role,
+        "assistant"
     );
     assert_eq!(search("500", "any", "user").total_matching_sessions, 0);
-    assert_eq!(
-        search("Oslo", "any", "assistant").total_matching_sessions,
-        0
-    );
-    assert_eq!(search("catalog", "any", "all").matched_rules.len(), 1);
-    assert_eq!(search("North Wing", "all", "user").hits[0].session_id, sid);
+    let by_title = search("catalog", "any", "all");
+    assert_eq!((by_title.hits.len(), by_title.hits[0].windows[0].block_id.as_str()), (1, "U2"));
+    assert_eq!(by_title.hits[0].windows[0].rule.as_deref(), Some("规则 R1 v1 现行：Catalogue library sessions"));
     assert!(search("the", "any", "all").total_matching_sessions > 0);
-    assert_eq!(
-        search_memory(
-            &store,
-            &SearchRequest {
-                query: "Oslo".into(),
-                include_facts: false,
-                ..Default::default()
-            }
-        )
-        .unwrap()
-        .total_matching_sessions,
-        0
-    );
-
-    // list_sessions must not leak full key_facts payloads into context; only facts_count is returned.
-    let listed = list_sessions(&store, &ListRequest::default()).unwrap();
-    let noted = listed
-        .sessions
-        .iter()
-        .find(|s| s.session_id == sid)
-        .unwrap();
-    assert_eq!(noted.facts_count, 1);
-    assert!(noted.key_facts.is_empty());
-
-    // search --limit must bound top-level matched_facts strictly to truncated hits.
-    let mut meta2 = store.load_index_meta().unwrap();
-    let other_entry = meta2
-        .sessions
-        .iter_mut()
-        .find(|s| s.session_id != sid)
-        .unwrap();
-    let other_path = other_entry.raw_rel_path.clone();
-    other_entry.key_facts.push(SessionFact {
-        text: "Oslo archive backup".into(),
-        source_ref: format!("{other_path}#U1"),
-        event_date: None,
-        basis: "user_stated".into(),
-        quote: None,
-        topics: Vec::new(),
-    });
-    store.write_index_and_meta(&meta2).unwrap();
-    let limited = search_memory(
-        &store,
-        &SearchRequest {
-            query: "Oslo".into(),
-            limit: 1,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(limited.total_matching_sessions, 2);
-    assert_eq!(limited.hits.len(), 1);
-    assert!(limited.truncated_hits);
-    assert_eq!(limited.matched_facts.len(), 1);
 }
 
 #[test]
@@ -608,7 +487,7 @@ fn read_reports_each_truncation_and_resumes_unicode_inside_a_line() {
 }
 
 #[test]
-fn v23_anchor_first_read_context_windows_partial_fallback_and_latest_update() {
+fn reads_partial_matches_latest_updates_and_dense_pages() {
     let tmp = tempfile::tempdir().unwrap();
     let store = ProjectStore::new(tmp.path(), "v23", "V23");
 
@@ -649,7 +528,7 @@ fn v23_anchor_first_read_context_windows_partial_fallback_and_latest_update() {
     );
     assert!(rd.returned_chars <= 400);
 
-    // 2. Adjacent context excerpt + anchor_line + mode=all partial fallback
+    // 2. No session has every word: the closest are offered apart
     let t1 = parse_flexible_timestamp("2026-02-01T09:00:00Z").unwrap();
     store
         .append_message("codex", "ctx", "user", "Question about Aurora gateway?", t1)
@@ -660,23 +539,6 @@ fn v23_anchor_first_read_context_windows_partial_fallback_and_latest_update() {
     store
         .append_message("codex", "ctx", "user", "Confirmed by ops lead.", t1)
         .unwrap();
-    let res = search_memory(
-        &store,
-        &SearchRequest {
-            query: "9443".into(),
-            snippet_chars: 600,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(res.hits.len(), 1);
-    let win = &res.hits[0].windows[0];
-    assert!(win.anchor_line > 0);
-    assert!(win.excerpt.contains("9443"));
-    assert!(win.excerpt.contains("Aurora gateway"));
-    assert!(win.excerpt.contains("Confirmed by ops lead"));
-    assert!(win.excerpt.chars().count() <= 600);
-
     let fallback = search_memory(
         &store,
         &SearchRequest {
@@ -690,9 +552,8 @@ fn v23_anchor_first_read_context_windows_partial_fallback_and_latest_update() {
     assert_eq!(fallback.total_matching_sessions, 0);
     assert_eq!(fallback.match_mode, "partial_fallback");
     assert!(!fallback.partial_hits.is_empty());
-    assert!(!fallback.chronology.is_empty());
 
-    // 3. Same-topic latest brief update survives verbose older sessions & appears first in chronology
+    // 3. Same-topic latest brief update survives verbose older sessions
     let t_old1 = parse_flexible_timestamp("2026-01-05T09:00:00Z").unwrap();
     let t_old2 = parse_flexible_timestamp("2026-01-15T09:00:00Z").unwrap();
     let t_new = parse_flexible_timestamp("2026-03-20T09:00:00Z").unwrap();
@@ -739,11 +600,9 @@ fn v23_anchor_first_read_context_windows_partial_fallback_and_latest_update() {
             .any(|h| h.windows.iter().any(|w| w.excerpt.contains("Thursdays 06:00"))),
         "latest brief update must survive into top-limit hits"
     );
-    assert!(rev.chronology[0].date.starts_with("2026-03-20"));
-    assert_eq!(rev.chronology.len(), rev.hits.len());
 
-    // 4. Dense 10-session multi-hop search stays compact (< 14_000 JSON chars), never starves
-    //    hits, and promotes an uncovered rare query term from outside top-K.
+    // 4. A dense search stays inside the budget, opens every session it can and reaches the
+    //    rare word outside the best matches.
     let tmp_dense = tempfile::tempdir().unwrap();
     let dstore = ProjectStore::new(tmp_dense.path(), "dense", "Dense");
     let base_ts = parse_flexible_timestamp("2026-01-01T10:00:00Z").unwrap();
@@ -788,91 +647,11 @@ fn v23_anchor_first_read_context_windows_partial_fallback_and_latest_update() {
     )
     .unwrap();
     let compact_json = serde_json::to_string(&dense_res).unwrap();
-    // Allow for the difference between estimated and serialized hit/envelope metadata.
-    const METADATA_ESTIMATE_MARGIN: usize = 800;
-    assert!(
-        compact_json.len() <= SEARCH_JSON_BUDGET + METADATA_ESTIMATE_MARGIN,
-        "compact search JSON exceeded the engine budget plus metadata margin: {} bytes",
-        compact_json.len()
-    );
+    assert!(compact_json.len() <= SEARCH_JSON_BUDGET, "{} bytes", compact_json.len());
     assert_eq!(dense_res.hits.len(), 8);
     assert!(dense_res.hits.iter().all(|h| !h.windows.is_empty()));
-    assert_eq!(dense_res.chronology.len(), dense_res.hits.len());
-    assert!(
-        dense_res.truncated_hits && dense_res.total_matching_sessions > dense_res.hits.len(),
-        "dense overflow should still be surfaced via truncated_hits and total_matching_sessions"
-    );
-    // Primary windows in dense multi-turn sessions must receive adjacent turn context.
-    let multi_turn_hit = dense_res
-        .hits
-        .iter()
-        .find(|h| h.windows[0].excerpt.contains("ceramics"))
-        .expect("expected a multi-turn ceramics session in top hits");
-    assert!(
-        multi_turn_hit.windows[0].excerpt.contains("[prev ")
-            || multi_turn_hit.windows[0].excerpt.contains("[next "),
-        "multi-turn primary window should include adjacent context before secondary windows consume budget, got: {}",
-        multi_turn_hit.windows[0].excerpt
-    );
-}
-
-#[test]
-fn p0_search_renders_ratified_assistant_proposal_beyond_220_chars() {
-    let tmp = tempfile::tempdir().unwrap();
-    let store = ProjectStore::new(tmp.path(), "rat", "Ratified");
-    store.ensure_initialized().unwrap();
-    let at = chrono::DateTime::parse_from_rfc3339("2026-11-12T09:00:00Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc);
-    store
-        .append_message("codex", "s1", "user", "设计队列方案", at)
-        .unwrap();
-    let proposal = format!(
-        "{} TAIL_MARKER_QUORUM_42_COMMITTED",
-        "前置分析与备选对比说明。".repeat(32)
-    );
-    assert!(proposal.chars().count() > 350);
-    store
-        .append_message("codex", "s1", "assistant", &proposal, at + chrono::Duration::seconds(5))
-        .unwrap();
-    store
-        .append_message("codex", "s1", "user", "好，确认采用 quorum_decision_tag", at + chrono::Duration::seconds(10))
-        .unwrap();
-
-    let mut meta = store.load_index_meta().unwrap();
-    let expected_sid = meta.sessions[0].session_id.clone();
-    let path = meta.sessions[0].raw_rel_path.replace('\\', "/");
-    meta.sessions[0].key_facts.push(SessionFact {
-        text: "采用队列方案 TAIL_MARKER_QUORUM_42_COMMITTED".into(),
-        source_ref: format!("{path}#A1+U2"),
-        event_date: None,
-        basis: "user_ratified".into(),
-        quote: Some("TAIL_MARKER_QUORUM_42_COMMITTED".into()),
-        topics: Vec::new(),
-    });
-    store.write_index_and_meta(&meta).unwrap();
-
-    let res = search_memory(
-        &store,
-        &SearchRequest {
-            query: "quorum_decision_tag".into(),
-            limit: 5,
-            snippet_chars: 1200,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(res.hits.len(), 1);
-    let excerpt = &res.hits[0].windows[0].excerpt;
-    assert!(
-        excerpt.contains("TAIL_MARKER_QUORUM_42_COMMITTED"),
-        "ratified predecessor #A1 must expand beyond 220-char neighbor cap, got: {excerpt}"
-    );
-    assert!(
-        res.matched_facts.iter().any(|f| f.basis == "user_ratified" && f.source_ref.ends_with("#A1+U2")),
-        "linked composite fact must surface with user_ratified basis"
-    );
-    assert_eq!(res.hits[0].session_id, expected_sid);
+    assert!(dense_res.has_more && dense_res.total_matching_sessions > dense_res.hits.len());
+    assert!(compact_json.contains("bursary approval arrived"));
 }
 
 fn write_corpus_session(store: &ProjectStore, index: usize, transcript: &str) -> SessionIndexEntry {
@@ -889,235 +668,14 @@ fn write_corpus_session(store: &ProjectStore, index: usize, transcript: &str) ->
         date: date.into(),
         title,
         raw_rel_path,
-        pruned_rel_path: None,
         host: "codex".into(),
         event_at: None,
         recorded_at: None,
-        dreamed_at: None,
-        key_facts: Vec::new(),
-        entities: Vec::new(),
     }
 }
 
 #[test]
-fn topic_alias_nominates_an_immutable_source_block_before_pagination() {
-    let tmp = tempfile::tempdir().unwrap();
-    let store = ProjectStore::new(tmp.path(), "pointers", "Pointers");
-    store.ensure_initialized().unwrap();
-    let mut meta = IndexMeta::default();
-    for i in 1..=12 {
-        let text = if i == 12 {
-            "I joined a weekend ceramics wheel class"
-        } else if i <= 3 {
-            "I am keeping track of my interests."
-        } else {
-            "I sent the package."
-        };
-        meta.sessions.push(write_corpus_session(
-            &store,
-            i,
-            &format!("### U1 [2026-01-01]\n{text}\n"),
-        ));
-    }
-    let entry = &mut meta.sessions[11];
-    let expected_id = entry.session_id.clone();
-    let fact = SessionFact {
-        text: "FAKE_SPOOFED_ASSERTION_999".into(),
-        source_ref: format!("{}#U1", entry.raw_rel_path),
-        event_date: Some("2025-03-09".into()),
-        basis: "user_stated".into(),
-        quote: None,
-        topics: vec!["hobbies".into()],
-    };
-    entry.key_facts.push(fact.clone());
-    let mut missing = fact.clone();
-    missing.source_ref = format!("{}#U99", meta.sessions[4].raw_rel_path);
-    meta.sessions[4].key_facts.push(missing);
-    meta.sessions[5].key_facts.push(fact);
-    store.write_index_and_meta(&meta).unwrap();
-    let guard = store.lock().unwrap();
-    store
-        .merge_topic_aliases(&[("hobbies".into(), vec!["interests".into()])])
-        .unwrap();
-    drop(guard);
-
-    let request = SearchRequest {
-        query: "interests".into(),
-        limit: 4,
-        ..Default::default()
-    };
-    let result = search_memory(&store, &request).unwrap();
-    assert_eq!(result.total_sessions_scanned, 12);
-    assert_eq!(result.total_matching_sessions, 4);
-    let hit = result
-        .hits
-        .iter()
-        .find(|hit| hit.session_id == expected_id)
-        .unwrap();
-    assert_eq!(hit.windows.len(), 1);
-    assert_eq!(hit.windows[0].block_id, "U1");
-    assert!(hit.windows[0].excerpt.contains("ceramics wheel class"));
-    assert!(!hit.windows[0]
-        .excerpt
-        .contains("FAKE_SPOOFED_ASSERTION_999"));
-    assert_eq!(hit.matched_facts[0].text, "FAKE_SPOOFED_ASSERTION_999");
-
-    let union = search_memory(
-        &store,
-        &SearchRequest {
-            query: "interests ceramics 2025-03-09".into(),
-            mode: "all".into(),
-            ..request.clone()
-        },
-    )
-    .unwrap();
-    assert_eq!(union.total_matching_sessions, 1);
-    assert_eq!(union.hits[0].session_id, expected_id);
-    assert_eq!(
-        union.hits[0].windows.len(),
-        1,
-        "fact and raw U1 candidates must deduplicate"
-    );
-    assert_eq!(
-        search_memory(
-            &store,
-            &SearchRequest {
-                role: "assistant".into(),
-                ..request.clone()
-            }
-        )
-        .unwrap()
-        .total_matching_sessions,
-        0
-    );
-    assert_eq!(
-        search_memory(
-            &store,
-            &SearchRequest {
-                include_facts: false,
-                ..request
-            }
-        )
-        .unwrap()
-        .total_matching_sessions,
-        3
-    );
-}
-
-#[test]
-fn composite_fact_nominates_confirmation_and_expands_proposal() {
-    let tmp = tempfile::tempdir().unwrap();
-    let store = ProjectStore::new(tmp.path(), "composite", "Composite");
-    store.ensure_initialized().unwrap();
-    let proposal = format!("{} proposal-tail", "Consider shorter weekends. ".repeat(19));
-    let mut entry = write_corpus_session(&store, 1, &format!(
-        "### U1 [2026-01-01]\nPlease propose an option.\n\n### A1 [2026-01-01]\n{proposal}\n\n### U2 [2026-01-01]\nI accept this option.\n"
-    ));
-    entry.key_facts.push(SessionFact {
-        text: "Ceramics decision".into(),
-        source_ref: format!("{}#A1+U2", entry.raw_rel_path),
-        event_date: None,
-        basis: "user_ratified".into(),
-        quote: None,
-        topics: vec!["hobbies".into()],
-    });
-    store
-        .write_index_and_meta(&IndexMeta {
-            sessions: vec![entry],
-            ..Default::default()
-        })
-        .unwrap();
-    let request = SearchRequest {
-        query: "hobbies".into(),
-        ..Default::default()
-    };
-    let result = search_memory(&store, &request).unwrap();
-    let window = &result.hits[0].windows[0];
-    assert_eq!(window.block_id, "U2");
-    assert!(window.excerpt.contains("I accept this option."));
-    assert!(window.excerpt.contains("proposal-tail"));
-    let user_only = search_memory(
-        &store,
-        &SearchRequest {
-            role: "user".into(),
-            ..request
-        },
-    )
-    .unwrap();
-    let excerpt = &user_only.hits[0].windows[0].excerpt;
-    assert!(excerpt.contains("I accept this option."));
-    assert!(!excerpt.contains("Consider shorter weekends."));
-}
-
-#[test]
-fn lexical_floor_survives_inflated_fact_scores() {
-    let tmp = tempfile::tempdir().unwrap();
-    let store = ProjectStore::new(tmp.path(), "floor", "Floor");
-    store.ensure_initialized().unwrap();
-    let mut meta = IndexMeta::default();
-    let query = "cobalt amber indigo copper quartz silver";
-    for i in 1..=10 {
-        let text = if i <= 5 {
-            format!(
-                "Cobalt was recorded here. {}",
-                "background ".repeat(600 + i * 100)
-            )
-        } else {
-            "I filed the receipts.".into()
-        };
-        let mut entry = write_corpus_session(&store, i, &format!("### U1 [2026-01-01]\n{text}\n"));
-        if i > 5 {
-            entry.key_facts = (0..10)
-                .map(|n| SessionFact {
-                    text: format!("{query} {query} article {n}"),
-                    source_ref: format!("{}#U1", entry.raw_rel_path),
-                    event_date: None,
-                    basis: "user_stated".into(),
-                    quote: None,
-                    topics: Vec::new(),
-                })
-                .collect();
-        }
-        meta.sessions.push(entry);
-    }
-    store.write_index_and_meta(&meta).unwrap();
-    let request = SearchRequest {
-        query: query.into(),
-        limit: 4,
-        group_by: "session".into(),
-        ..Default::default()
-    };
-    let raw = search_memory(
-        &store,
-        &SearchRequest {
-            include_facts: false,
-            ..request.clone()
-        },
-    )
-    .unwrap();
-    let hybrid = search_memory(&store, &request).unwrap();
-    assert_eq!(hybrid.total_matching_sessions, 10);
-    assert_eq!(hybrid.hits.len(), 4);
-    for expected in raw.hits.iter().take(2) {
-        let retained = hybrid
-            .hits
-            .iter()
-            .find(|hit| hit.session_id == expected.session_id)
-            .unwrap();
-        assert_eq!(retained.score, expected.score);
-        assert!(retained.windows[0].excerpt.contains("Cobalt"));
-    }
-    let pointer_hits: Vec<_> = hybrid
-        .hits
-        .iter()
-        .filter(|hit| !hit.matched_facts.is_empty())
-        .collect();
-    assert!(!pointer_hits.is_empty());
-    assert!(pointer_hits.iter().all(|hit| hit.score <= 3.0));
-}
-
-#[test]
-fn coverage_and_session_grouping_page_through_the_same_ranking() {
+fn coverage_and_pages_go_through_the_same_ranking() {
     let tmp = tempfile::tempdir().unwrap();
     let store = ProjectStore::new(tmp.path(), "pages", "Pages");
     store.ensure_initialized().unwrap();
@@ -1136,7 +694,7 @@ fn coverage_and_session_grouping_page_through_the_same_ranking() {
     let request = SearchRequest {
         query: "Orchard".into(),
         limit: 4,
-        group_by: "session".into(),
+        max_windows: 1,
         ..Default::default()
     };
     let first = search_memory(&store, &request).unwrap();
@@ -1193,8 +751,9 @@ fn coverage_and_session_grouping_page_through_the_same_ranking() {
     )
     .unwrap();
     assert_eq!(third.hits.len(), 4);
-    assert!(!third.has_more);
     assert!(third.unexpanded_sessions.is_empty());
+    // Every session has appeared; the second message of each is still to come.
+    assert_eq!((third.has_more, third.user_messages.matched, third.user_messages.shown), (true, 24, 12));
     let beyond = search_memory(
         &store,
         &SearchRequest {
@@ -1209,7 +768,7 @@ fn coverage_and_session_grouping_page_through_the_same_ranking() {
         &store,
         &SearchRequest {
             page: 0,
-            group_by: "relevance".into(),
+            max_windows: 20,
             ..request
         },
     )
@@ -1219,74 +778,31 @@ fn coverage_and_session_grouping_page_through_the_same_ranking() {
 }
 
 #[test]
-fn search_scales_across_mixed_dreamed_and_fresh_sessions() {
+fn search_scales_and_pages_across_hundreds_of_sessions() {
     let tmp = tempfile::tempdir().unwrap();
     for size in [5, 50, 500] {
         let store = ProjectStore::new(tmp.path(), &format!("scale-{size}"), "Scale");
         store.ensure_initialized().unwrap();
         let mut meta = IndexMeta::default();
         for i in 1..=size {
-            let dreamed = size > 5 && i % 2 == 0;
-            let text = if dreamed {
-                "I stored the ledger binders."
-            } else {
-                "I updated the archives."
-            };
-            let mut entry =
-                write_corpus_session(&store, i, &format!("### U1 [2026-01-01]\n{text}\n"));
-            if dreamed {
-                entry.dreamed_at = Some("2026-01-02".into());
-                entry.key_facts.push(SessionFact {
-                    text: "Ledger binders were stored".into(),
-                    source_ref: format!("{}#U1", entry.raw_rel_path),
-                    event_date: None,
-                    basis: "user_stated".into(),
-                    quote: None,
-                    topics: vec!["records".into()],
-                });
-            }
-            meta.sessions.push(entry);
+            meta.sessions.push(write_corpus_session(&store, i, "### U1 [2026-01-01]\nI updated the archives.\n"));
         }
         store.write_index_and_meta(&meta).unwrap();
-        let guard = store.lock().unwrap();
-        store
-            .merge_topic_aliases(&[("records".into(), vec!["archives".into()])])
-            .unwrap();
-        drop(guard);
         let request = SearchRequest {
             query: "archives".into(),
             limit: 8,
-            group_by: "session".into(),
+            max_windows: 1,
             ..Default::default()
         };
         let result = search_memory(&store, &request).unwrap();
         assert_eq!(result.total_sessions_scanned, size);
         assert_eq!(result.total_matching_sessions, size);
         assert_eq!(result.hits.len(), size.min(8));
-        assert!(result
-            .hits
-            .iter()
-            .any(|hit| hit.windows[0].excerpt.contains("I updated the archives.")));
-        assert_eq!(
-            result.unexpanded_sessions.len(),
-            size.saturating_sub(8).min(12)
-        );
+        assert_eq!(result.unexpanded_sessions.len(), size.saturating_sub(8).min(12));
         assert!(serde_json::to_vec(&result).unwrap().len() < 10_000);
-        if size > 5 {
-            let last = search_memory(
-                &store,
-                &SearchRequest {
-                    page: size.div_ceil(8),
-                    ..request
-                },
-            )
-            .unwrap();
-            assert!(!last.has_more);
-            assert!(last
-                .hits
-                .iter()
-                .all(|hit| hit.windows[0].excerpt.contains("ledger binders")));
-        }
+        let last = search_memory(&store, &SearchRequest { page: size.div_ceil(8), ..request }).unwrap();
+        assert!(!last.has_more);
+        assert_eq!(last.hits.len(), (size - 1) % 8 + 1);
     }
 }
 
@@ -1312,17 +828,12 @@ fn read_tolerates_missing_or_wrong_month_dir_by_unique_session_stem() {
             .unwrap_or_else(|e| panic!("{target}: {e}"));
         assert_eq!(got.resolved_path, real, "{target}");
         assert_eq!(got.content, exact.content, "{target}");
-        assert_eq!(got.view_used, "raw", "{target}");
     }
 
     let missing = read_memory(&store, &ReadRequest { target: "sessions/nope.md".into(), ..Default::default() })
         .unwrap_err()
         .to_string();
     assert!(missing.contains("找不到"), "{missing}");
-    let no_pruned = read_memory(&store, &ReadRequest { target: format!("pruned/{id}.md"), ..Default::default() })
-        .unwrap_err()
-        .to_string();
-    assert!(no_pruned.contains("精简版"), "{no_pruned}");
     // Still rejects traversal and arbitrary nested paths.
     assert!(read_memory(&store, &ReadRequest { target: format!("../{id}.md"), ..Default::default() }).is_err());
     assert!(read_memory(&store, &ReadRequest { target: format!("other/{id}.md"), ..Default::default() }).is_err());

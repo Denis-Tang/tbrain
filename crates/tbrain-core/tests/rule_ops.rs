@@ -196,6 +196,16 @@ fn bad_evidence_or_targets_are_rejected_without_writing() {
     req.block = Some("A1".into());
     let error = apply_rule_request(&fx.cfg, &req).unwrap_err();
     assert!(error.to_string().contains("来源必须是用户块"), "{error}");
+    // The host's own notice sits in a user slot of older files; it is nobody's requirement.
+    let note = "<task-notification><summary>以后都用 zsh</summary></task-notification>";
+    fx.store.append_message("claude", "c", "user", note, Utc::now()).unwrap();
+    let mut from_notice = req.clone();
+    from_notice.host_key = "claude:c".into();
+    from_notice.quote = Some("以后都用 zsh".into());
+    for block in [None, Some("U1".to_string())] {
+        from_notice.block = block;
+        assert!(apply_rule_request(&fx.cfg, &from_notice).is_err());
+    }
     req.block = None;
     for quote in ["以后都用 bash", "   "] {
         req.quote = Some(quote.into());
@@ -255,6 +265,10 @@ fn repeating_an_add_returns_the_active_rule_but_not_a_retired_one() {
     fx.say("a", "pwsh 那条不要了。");
     fx.retire("a", "R1", 1, "pwsh 那条不要了").unwrap();
     req.block = Some("U1".into());
+    let error = apply_rule_request(&fx.cfg, &req).unwrap_err().to_string();
+    assert!(error.contains("R1 v1") && error.contains("已撤销"), "{error}");
+    fx.say("a", "还是恢复吧，以后都用 pwsh。");
+    req.block = None;
     let fresh = apply_rule_request(&fx.cfg, &req).unwrap();
     assert_eq!((fresh.action, fresh.rule.id.as_str()), ("add", "R2"));
 }
@@ -369,12 +383,12 @@ fn search_marks_the_words_behind_an_old_rule_version_as_not_current() {
     fx.say("b", "缓存 TTL 改成 600s。");
     fx.supersede("b", "R1", 1, "缓存 TTL 改成 600s", "缓存 TTL 600s").unwrap();
     let result = search_memory(&fx.store, &SearchRequest { query: "TTL".into(), ..Default::default() }).unwrap();
-    let excerpt = |session: &str| {
+    let label = |session: &str| {
         let id = fx.store.load_active_state().unwrap().by_host_key[&format!("codex:{session}")].session_id.clone();
-        result.hits.iter().find(|h| h.session_id == id).unwrap().windows[0].excerpt.clone()
+        result.hits.iter().find(|h| h.session_id == id).unwrap().windows[0].rule.clone().unwrap()
     };
-    assert!(excerpt("a").starts_with("[SUPERSEDED 规则 R1 v1 已被 v2 取代"), "{}", excerpt("a"));
-    assert!(!excerpt("b").contains("SUPERSEDED"), "{}", excerpt("b"));
+    assert!(label("a").starts_with("规则 R1 v1 已被 v2 取代") && label("a").contains("不是现行要求"), "{}", label("a"));
+    assert!(label("b").starts_with("规则 R1 v2 现行"), "{}", label("b"));
 }
 
 #[test]
@@ -392,7 +406,7 @@ fn a_superseded_label_never_lands_on_the_current_words_of_the_same_session() {
     let windows: Vec<_> = result.hits.iter().flat_map(|h| &h.windows).collect();
     assert!(windows.iter().any(|w| w.excerpt.contains("600s")), "{windows:?}");
     for w in windows.iter().filter(|w| !w.excerpt.contains("300s")) {
-        assert!(!w.excerpt.contains("SUPERSEDED"), "{}", w.excerpt);
+        assert!(!w.rule.as_deref().unwrap_or_default().contains("不是现行要求"), "{w:?}");
     }
 }
 
@@ -420,6 +434,48 @@ fn evidence_keeps_its_own_time_and_an_unknown_session_is_refused() {
     assert_eq!(fx.store.load_index_meta().unwrap().rules.len(), 1);
 }
 
+// S24
+#[test]
+fn the_program_finds_the_message_that_holds_the_quote() {
+    let fx = fixture();
+    let first = fx.say("a", "以后都用 pwsh。");
+    fx.say("a", "先看看日志。");
+    let rule = fx.add("a", "以后都用 pwsh", "用 pwsh", RuleLevel::Constraint);
+    assert_eq!(rule.source_ref, format!("{}#U1", session_path(&fx, "a")));
+    assert_eq!(rule.evidence_at, Some(first));
+
+    // Said twice: the latest one counts.
+    fx.say("a", "文档用中文。");
+    fx.say("a", "再说一遍，文档用中文。");
+    let rule = fx.add("a", "文档用中文", "文档用中文", RuleLevel::Principle);
+    assert!(rule.source_ref.ends_with("#U4"), "{}", rule.source_ref);
+
+    // Two passages glued together, and a wrong block, are refused with a way out.
+    let mut req = fx.req("a", RuleOp::Add);
+    req.title = Some("x".into());
+    req.level = Some(RuleLevel::Principle);
+    req.scope = Some(RuleScope::Project);
+    req.quote = Some("先看看日志。文档用中文。".into());
+    let error = apply_rule_request(&fx.cfg, &req).unwrap_err().to_string();
+    assert!(error.contains("4 条用户消息") && error.contains("不要改写或拼接"), "{error}");
+    req.quote = Some("先看看日志".into());
+    req.block = Some("U1".into());
+    let error = apply_rule_request(&fx.cfg, &req).unwrap_err().to_string();
+    assert!(error.contains("它在 U2"), "{error}");
+}
+
+// S22: finding older words must not become a way around the user.
+#[test]
+fn words_older_than_a_constraint_cannot_lift_it() {
+    let fx = fixture();
+    fx.say("a", "外部 API 先随便用。");
+    fx.say("a", "以后禁止使用外部 API。");
+    fx.add("a", "以后禁止使用外部 API", "禁止外部 API", RuleLevel::Constraint);
+    let error = fx.retire("a", "R1", 1, "外部 API 先随便用").unwrap_err().to_string();
+    assert!(error.contains("更早"), "{error}");
+    assert!(fx.rule("R1").is_some());
+}
+
 // From the replay evaluation: a repeated correction must not add a twin rule.
 #[test]
 fn an_add_with_the_title_of_an_active_rule_is_refused() {
@@ -435,4 +491,273 @@ fn an_add_with_the_title_of_an_active_rule_is_refused() {
     let error = apply_rule_request(&fx.cfg, &req).unwrap_err().to_string();
     assert!(error.contains("已有同名规则 R1"), "{error}");
     assert_eq!(fx.store.load_index_meta().unwrap().rules.len(), 1);
+}
+
+impl Fx {
+    fn repeat(&self, session: &str, target: &str, quote: &str) -> anyhow::Result<tbrain_core::ruleops::RuleOutcome> {
+        let mut req = self.req(session, RuleOp::Repeat);
+        req.target = Some(target.into());
+        req.quote = Some(quote.into());
+        apply_rule_request(&self.cfg, &req)
+    }
+
+    fn startup(&self, session: &str) -> String {
+        let payload = serde_json::json!({ "cwd": self.cfg.projects[0].paths[0], "session_id": session });
+        let mut cfg = self.cfg.clone();
+        cfg.role_policy.ignore_subprocesses = false;
+        let out = tbrain_core::hook::handle_hook(&cfg, "codex", "session_start", &payload).unwrap();
+        out["hookSpecificOutput"]["additionalContext"].as_str().unwrap().to_string()
+    }
+}
+
+// S30
+#[test]
+fn a_correction_said_again_is_counted_once_per_message() {
+    let fx = fixture();
+    three_constraints(&fx);
+    fx.say("b", "我说过了，不要用外部 API！");
+    let done = fx.repeat("b", "R1", "不要用外部 API").unwrap();
+    assert_eq!((done.action, done.rule.version, done.rule.repeats.len()), ("repeat", 1, 1));
+    assert_eq!(done.rule.repeats[0].source_ref, format!("{}#U1", session_path(&fx, "b")));
+    let again = fx.repeat("b", "R1", "我说过了").unwrap();
+    assert_eq!((again.action, again.rule.repeats.len()), ("unchanged", 1));
+
+    // The rule's own evidence, or anything older, is not a repetition.
+    assert!(fx.repeat("a", "R1", "禁止使用外部 API").unwrap_err().to_string().contains("原依据"));
+    assert!(fx.repeat("a", "R3", "必须本地运行").is_err());
+    assert!(fx.repeat("b", "R9", "不要用外部 API").is_err());
+    let mut changes = fx.req("b", RuleOp::Repeat);
+    changes.target = Some("R1".into());
+    changes.quote = Some("不要用外部 API".into());
+    changes.title = Some("新标题".into());
+    assert!(apply_rule_request(&fx.cfg, &changes).is_err());
+    assert_eq!(fx.rule("R1").unwrap().repeats.len(), 1);
+}
+
+// S31
+#[test]
+fn repeated_corrections_survive_a_revision_and_lead_the_startup_note() {
+    let fx = fixture();
+    three_constraints(&fx);
+    for session in ["b", "c"] {
+        assert!(!fx.startup("early").contains("动手前先逐条核对"));
+        fx.say(session, "怎么又调外部 API 了？");
+        fx.repeat(session, "R1", "又调外部 API").unwrap();
+    }
+    fx.say("d", "外部 API 一律不许用，测试里也不行。");
+    fx.supersede("d", "R1", 1, "测试里也不行", "禁止外部 API，含测试").unwrap();
+    assert_eq!(fx.rule("R1").unwrap().repeats.len(), 2);
+
+    let note = fx.startup("e");
+    let (first, other) = (note.find("- R1 v2").unwrap(), note.find("- R3 v1").unwrap());
+    assert!(first < other, "{note}");
+    assert!(note.contains("用户已重复纠正 2 次") && note.contains("动手前先逐条核对"), "{note}");
+
+    let before = fx.store.load_index_meta().unwrap();
+    fs::remove_file(fx.store.index_meta_path()).unwrap();
+    reindex(&fx.store, Mode::Write).unwrap();
+    assert_eq!(fx.store.load_index_meta().unwrap().rules, before.rules);
+}
+
+// S28
+#[test]
+fn a_broken_index_is_rebuilt_and_the_broken_file_kept() {
+    let fx = fixture();
+    three_constraints(&fx);
+    fx.say("b", "本地运行这条撤掉吧。");
+    fx.retire("b", "R2", 1, "本地运行这条撤掉吧").unwrap();
+    let healthy = fx.store.load_index_meta().unwrap();
+    for (i, broken) in [Some(""), Some("{\"rules\": [{\"id\""), None, Some("{}")].into_iter().enumerate() {
+        match broken {
+            Some(text) => fs::write(fx.store.index_meta_path(), text).unwrap(),
+            None => fs::remove_file(fx.store.index_meta_path()).unwrap(),
+        }
+        // Reading alone already sees the rules; it writes nothing.
+        assert_eq!(fx.store.load_index_meta().unwrap().rules, healthy.rules);
+        let note = fx.startup(&format!("new{i}"));
+        assert!(note.contains("- R1 v1") && note.contains("- R3 v1") && !note.contains("- R2"), "{note}");
+        let stored: tbrain_core::storage::IndexMeta =
+            serde_json::from_slice(&fs::read(fx.store.index_meta_path()).unwrap()).unwrap();
+        assert_eq!((&stored.rules, &stored.retired_rules), (&healthy.rules, &healthy.retired_rules));
+        assert_eq!(stored.sessions.len(), healthy.sessions.len() + i + 1);
+    }
+    let kept = fs::read_dir(fx.store.root.join("state")).unwrap()
+        .filter(|f| f.as_ref().unwrap().file_name().to_string_lossy().starts_with("index_meta.json.bad-"))
+        .count();
+    assert_eq!(kept, 3);
+
+    // 2.7.1 replaced an unreadable index by one holding only the newest session.
+    let mut lost = fx.store.load_index_meta().unwrap();
+    lost.sessions.truncate(1);
+    lost.rules.clear();
+    lost.retired_rules.clear();
+    fs::write(fx.store.index_meta_path(), serde_json::to_vec(&lost).unwrap()).unwrap();
+    assert!(fx.startup("after 2.7.1").contains("- R1 v1"));
+    let healed = fx.store.load_index_meta().unwrap();
+    assert_eq!((&healed.rules, healed.sessions.len()), (&healthy.rules, healthy.sessions.len() + 5));
+}
+
+// S29
+#[test]
+fn one_damaged_decision_does_not_take_the_others_down() {
+    let fx = fixture();
+    three_constraints(&fx);
+    fx.say("b", "提交信息用英文。");
+    fx.add("b", "提交信息用英文", "提交信息用英文", RuleLevel::Constraint);
+    let path = fx.store.root.join(session_path(&fx, "b"));
+    let raw = fs::read_to_string(&path).unwrap();
+    fs::write(&path, raw.replace("- [DECISION] {", "- [DECISION] {{手改坏了")).unwrap();
+    fs::remove_file(fx.store.index_meta_path()).unwrap();
+    fx.say("b", "继续。");
+    let ids: Vec<_> = fx.store.load_index_meta().unwrap().rules.into_iter().map(|r| r.id).collect();
+    assert_eq!(ids, ["R1", "R2", "R3"]);
+    let error = format!("{:#}", reindex(&fx.store, Mode::Check).err().unwrap());
+    assert!(error.contains(path.file_name().unwrap().to_str().unwrap()), "{error}");
+}
+
+/// Damages the decision line of `session` that holds `needle` and loses the index.
+fn damage(fx: &Fx, session: &str, needle: &str) -> PathBuf {
+    let path = fx.store.root.join(session_path(fx, session));
+    let raw = fs::read_to_string(&path).unwrap();
+    let lines: Vec<_> = raw.lines().map(|l| {
+        if l.starts_with("- [DECISION]") && l.contains(needle) { l.replace("[DECISION] {", "[DECISION] {{") } else { l.to_string() }
+    }).collect();
+    assert_ne!(raw.lines().collect::<Vec<_>>(), lines);
+    fs::write(&path, lines.join("\n") + "\n").unwrap();
+    fs::remove_file(fx.store.index_meta_path()).unwrap();
+    path
+}
+
+// S32
+#[test]
+fn a_rule_whose_revocation_cannot_be_read_is_not_shown_as_certain() {
+    let fx = fixture();
+    three_constraints(&fx);
+    fx.say("b", "外部 API 可以用了，撤掉那条。");
+    fx.retire("b", "R1", 1, "外部 API 可以用了").unwrap();
+    let path = damage(&fx, "b", "revoke");
+    let raw = fs::read_to_string(&path).unwrap();
+    for session in ["c", "d"] {
+        let note = fx.startup(session);
+        assert!(note.contains("【规则记录有损坏】") && note.contains("涉及 R1：可能已被修改或撤销"), "{note}");
+        assert!(note.contains("- R2 v1") && note.contains("- R3 v1"), "{note}");
+    }
+    // Once the line is mended the rule goes and so does the warning.
+    fs::write(&path, raw.replace("[DECISION] {{", "[DECISION] {")).unwrap();
+    reindex(&fx.store, Mode::Write).unwrap();
+    let note = fx.startup("e");
+    assert!(!note.contains("损坏") && !note.contains("- R1"), "{note}");
+}
+
+#[test]
+fn an_unreadable_session_file_is_named_and_not_scanned_for_ever() {
+    let fx = fixture();
+    three_constraints(&fx);
+    fs::write(fx.store.root.join("sessions/2026-12/坏文件.md"), [0xff, 0xfe, 0x00, 0xd8]).unwrap();
+    fs::copy(fx.store.root.join(session_path(&fx, "a")), fx.store.root.join("sessions/2026-12/副本.md")).unwrap();
+    assert!(fx.startup("b").contains("坏文件.md"));
+    let meta = fx.store.load_index_meta().unwrap();
+    assert_eq!((meta.damaged.len(), meta.rules.len(), meta.sessions.len()), (2, 3, 2));
+    fx.startup("c");
+    let backups = fs::read_dir(fx.store.root.join("state")).unwrap()
+        .filter(|f| f.as_ref().unwrap().file_name().to_string_lossy().contains(".bad-")).count();
+    assert_eq!(backups, 1, "completed once");
+}
+
+// S33
+#[test]
+fn the_users_later_words_win() {
+    let fx = fixture();
+    fx.say("a", "外部 API 随便用。");
+    fx.say("a", "从现在起禁止外部 API。");
+    fx.add("a", "禁止外部 API", "禁止外部 API", RuleLevel::Constraint);
+    fx.say("a", "只有地图 API 除外。");
+    assert!(fx.supersede("a", "R1", 1, "外部 API 随便用", "可用外部 API").unwrap_err().to_string().contains("更早"));
+    fx.say("b", "再说一遍，禁止外部 API。");
+    fx.repeat("b", "R1", "禁止外部 API").unwrap();
+    assert!(fx.supersede("a", "R1", 1, "只有地图 API 除外", "地图 API 除外").is_err());
+    assert!(fx.retire("a", "R1", 1, "只有地图 API 除外").is_err());
+    assert_eq!(fx.rule("R1").unwrap().version, 1);
+    fx.say("b", "地图 API 可以用。");
+    assert_eq!(fx.supersede("b", "R1", 1, "地图 API 可以用", "仅地图 API").unwrap().version, 2);
+}
+
+// S34
+#[test]
+fn a_replacement_written_by_2_7_keeps_the_count() {
+    let fx = fixture();
+    three_constraints(&fx);
+    fx.say("b", "说过了，禁止使用外部 API。");
+    fx.repeat("b", "R1", "禁止使用外部 API").unwrap();
+    fx.say("c", "测试里也禁止外部 API。");
+    fx.supersede("c", "R1", 1, "测试里也禁止外部 API", "禁止外部 API，含测试").unwrap();
+    let path = fx.store.root.join(session_path(&fx, "c"));
+    let raw = fs::read_to_string(&path).unwrap();
+    let start = raw.find(",\"repeats\":[").unwrap();
+    let end = start + raw[start..].find(']').unwrap() + 1;
+    fs::write(&path, format!("{}{}", &raw[..start], &raw[end..])).unwrap();
+    fs::remove_file(fx.store.index_meta_path()).unwrap();
+    let r1 = fx.rule("R1").unwrap();
+    assert_eq!((r1.version, r1.repeats.len()), (2, 1));
+}
+
+/// Leaves the index as it is but one session short, so that it is completed.
+fn add_unlisted_session(fx: &Fx) {
+    let path = fx.store.root.join(session_path(fx, "a"));
+    let raw = fs::read_to_string(&path).unwrap();
+    let id = path.file_stem().unwrap().to_string_lossy().to_string();
+    let copy: String = raw.replace(&id, "2026-12-01_000000_unlist").lines().filter(|l| !l.starts_with("- [DECISION]")).map(|l| format!("{l}\n")).collect();
+    fs::write(path.with_file_name("2026-12-01_000000_unlist.md"), copy).unwrap();
+}
+
+// S35
+#[test]
+fn completing_an_index_does_not_revive_what_it_lists_as_retired() {
+    let fx = fixture();
+    three_constraints(&fx);
+    fx.say("b", "外部 API 可以用了。");
+    fx.retire("b", "R1", 1, "外部 API 可以用了").unwrap();
+    let path = fx.store.root.join(session_path(&fx, "b"));
+    let raw = fs::read_to_string(&path).unwrap();
+    fs::write(&path, raw.lines().filter(|l| !l.starts_with("- [DECISION]")).map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+    add_unlisted_session(&fx);
+    let note = fx.startup("c");
+    assert!(!note.contains("- R1") && note.contains("- R2 v1"), "{note}");
+}
+
+#[test]
+fn an_id_given_out_twice_keeps_the_new_rule_and_says_so() {
+    let fx = fixture();
+    fx.say("a", "以后禁止外部 API。");
+    fx.add("a", "禁止外部 API", "禁止外部 API", RuleLevel::Constraint);
+    fx.say("a", "外部 API 那条不要了。");
+    fx.retire("a", "R1", 1, "外部 API 那条不要了").unwrap();
+    // What 2.7.1 did on an unreadable index: start over from nothing.
+    fs::write(fx.store.index_meta_path(), r#"{"rules":[],"sessions":[],"retired_rules":[]}"#).unwrap();
+    let hidden = fx.store.root.join("sessions");
+    let aside = fx.store.root.join("aside");
+    fs::rename(&hidden, &aside).unwrap();
+    fx.say("b", "提交信息用英文。");
+    assert_eq!(fx.add("b", "提交信息用英文", "提交信息用英文", RuleLevel::Constraint).id, "R1");
+    for month in fs::read_dir(&aside).unwrap() {
+        for file in fs::read_dir(month.unwrap().path()).unwrap() {
+            let file = file.unwrap();
+            fs::rename(file.path(), hidden.join("2026-12").join(file.file_name())).unwrap();
+        }
+    }
+    let note = fx.startup("c");
+    assert!(note.contains("提交信息用英文") && note.contains("编号被两条规则用过"), "{note}");
+    assert!(!note.contains("- R1 v1 禁止外部 API"), "{note}");
+}
+
+#[test]
+fn an_index_from_2_0_keeps_its_rules() {
+    let fx = fixture();
+    fx.say("a", "你好。");
+    let mut meta = serde_json::to_value(fx.store.load_index_meta().unwrap()).unwrap();
+    meta["rules"] = serde_json::json!([{ "id": "R1", "text": "不要写死", "source_ref": "x", "updated_at": "2026-01-01" }]);
+    meta.as_object_mut().unwrap().remove("retired_rules");
+    fs::write(fx.store.index_meta_path(), meta.to_string()).unwrap();
+    fx.startup("b");
+    assert_eq!(fx.rule("R1").unwrap().text, "不要写死");
 }

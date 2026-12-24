@@ -439,7 +439,7 @@ fn startup_note(
         "用户提出、修改或取消长期要求，或纠正你违反了要求时，用 flag 记录（依据是用户原话）：\n\
          新增 `{command} flag --project \"{id}\" --host-key \"{host_key}\" --op add --level constraint|principle|decision --scope project|worktree --title \"<短标题>\" --quote \"<原话片段>\"`\n\
          修改或撤销加 `--op supersede|retire --target R<n> --base-version <当前版本>`；只纠正记错的标题、级别或范围时用 `--reuse-evidence` 代替 `--quote`。\n\
-         用户因为你没做到而再次强调或纠正一条已有规则时不要新增，用 `--op repeat --target R<n> --quote \"<原话片段>\"` 记一次；布置任务时顺带提到规则不用记。用户的指令与上面的硬约束冲突时，先向用户确认是否修改或撤销该约束。"
+         用户因为你没做到而再次强调或纠正一条已有规则时不要新增，用 `--op repeat --target R<n> --quote \"<原话片段>\"` 记一次；布置任务时顺带提到规则不用记。用户明说要改或取消某条约束时，直接记录，不用再确认；只是这次的要求和硬约束冲突、没说要改约束时，先问用户是否修改或撤销。"
     ));
 
     lines.push(format!(

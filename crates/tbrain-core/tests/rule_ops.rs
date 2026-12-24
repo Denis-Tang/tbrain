@@ -696,6 +696,8 @@ fn a_replacement_written_by_2_7_keeps_the_count() {
     let start = raw.find(",\"repeats\":[").unwrap();
     let end = start + raw[start..].find(']').unwrap() + 1;
     fs::write(&path, format!("{}{}", &raw[..start], &raw[end..])).unwrap();
+    fs::write(fx.store.root.join("state/index.stale"), "").unwrap();
+    assert_eq!(fx.rule("R1").unwrap().repeats.len(), 1);
     fs::remove_file(fx.store.index_meta_path()).unwrap();
     let r1 = fx.rule("R1").unwrap();
     assert_eq!((r1.version, r1.repeats.len()), (2, 1));
@@ -760,4 +762,137 @@ fn an_index_from_2_0_keeps_its_rules() {
     fs::write(fx.store.index_meta_path(), meta.to_string()).unwrap();
     fx.startup("b");
     assert_eq!(fx.rule("R1").unwrap().text, "不要写死");
+}
+
+#[cfg(windows)]
+fn hold(path: PathBuf) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    fs::OpenOptions::new().read(true).share_mode(3).open(path).unwrap()
+}
+
+fn assert_no_bad_backup(fx: &Fx) {
+    assert!(!fs::read_dir(fx.store.root.join("state")).unwrap()
+        .any(|f| f.unwrap().file_name().to_string_lossy().contains(".bad-")));
+}
+
+#[test]
+#[cfg(windows)]
+fn locked_index_does_not_hide_a_decision_or_reuse_its_id() {
+    use tbrain_core::search::{search_memory, SearchRequest};
+    let fx = fixture();
+    fx.say("a", "以后离线运行，文档用中文");
+    let path = fx.store.index_meta_path();
+    let before = fs::read(&path).unwrap();
+    let lock = hold(path.clone());
+    let mut req = fx.req("a", RuleOp::Add);
+    req.title = Some("离线".into());
+    req.level = Some(RuleLevel::Constraint);
+    req.scope = Some(RuleScope::Project);
+    req.quote = Some("离线运行".into());
+    let err = apply_rule_request(&fx.cfg, &req).unwrap_err().to_string();
+    assert_eq!(fx.change_lines("a").len(), 1);
+    let rules = tbrain_core::rules::resolve_memory_rules(&fx.cfg, "demo").unwrap();
+    assert_eq!(rules.rules.len(), 1);
+    assert!(err.contains("已写入") && err.contains("不要重复"), "{err}");
+    let md = fs::read(fx.store.index_path()).unwrap();
+    let hits = search_memory(&fx.store, &SearchRequest { query: "离线运行".into(), ..Default::default() }).unwrap();
+    assert!(hits.hits[0].windows[0].rule.as_deref().unwrap().contains("R1 v1 现行"));
+    assert!(!reindex(&fx.store, Mode::Check).unwrap().differences.is_empty());
+    assert_eq!(fs::read(path).unwrap(), before);
+    assert_eq!(fs::read(fx.store.index_path()).unwrap(), md);
+    assert!(fx.store.root.join("state/index.stale").is_file());
+    req.title = Some("中文".into());
+    req.quote = Some("文档用中文".into());
+    assert!(apply_rule_request(&fx.cfg, &req).unwrap_err().to_string().contains("已写入"));
+    assert_eq!(fx.rule("R2").unwrap().text, "中文");
+    drop(lock);
+    assert!(fx.startup("b").contains("R1 v1"));
+    assert!(!fx.store.root.join("state/index.stale").exists());
+    assert_eq!(fx.add("a", "文档用中文", "中文", RuleLevel::Constraint).id, "R2");
+    assert_no_bad_backup(&fx);
+}
+
+#[test]
+fn marker_failure_stops_flag_before_the_decision() {
+    let fx = fixture();
+    fx.say("a", "离线运行");
+    let path = fx.store.root.join(session_path(&fx, "a"));
+    let before = fs::read(&path).unwrap();
+    fs::create_dir(fx.store.root.join("state/index.stale")).unwrap();
+    let mut req = fx.req("a", RuleOp::Add);
+    req.title = Some("离线".into());
+    req.level = Some(RuleLevel::Constraint);
+    req.scope = Some(RuleScope::Project);
+    req.quote = Some("离线运行".into());
+    let err = apply_rule_request(&fx.cfg, &req).unwrap_err().to_string();
+    assert!(err.contains("未写入"), "{err}");
+    assert_eq!(fs::read(path).unwrap(), before);
+}
+
+#[test]
+fn missing_session_cannot_receive_a_reused_decision() {
+    let fx = fixture();
+    fx.say("a", "禁止外部 API");
+    fx.add("a", "禁止外部 API", "禁用 API", RuleLevel::Constraint);
+    fx.say("b", "核对标题");
+    fs::remove_file(fx.store.root.join(session_path(&fx, "b"))).unwrap();
+    let mut req = fx.req("b", RuleOp::Supersede);
+    req.reuse_evidence = true;
+    req.target = Some("R1".into());
+    req.base_version = Some(1);
+    req.title = Some("禁止外部 API".into());
+    assert!(apply_rule_request(&fx.cfg, &req).unwrap_err().to_string().contains("未写入"));
+    assert!(!fx.store.root.join("decisions.md").exists());
+    assert_eq!(fx.rule("R1").unwrap().version, 1);
+}
+
+#[test]
+fn replay_preserves_a_repeated_legacy_rule_without_add() {
+    let fx = fixture();
+    fx.say("a", "离线运行");
+    let mut meta = fx.store.load_index_meta().unwrap();
+    meta.rules.push(LongTermRule { id: "R8".into(), text: "离线".into(), source_ref: "old#U1".into(), ..Default::default() });
+    fx.store.write_index_and_meta(&meta).unwrap();
+    fx.repeat("a", "R8", "离线运行").unwrap();
+    fs::write(fx.store.root.join("state/index.stale"), "").unwrap();
+    reindex(&fx.store, Mode::Write).unwrap();
+    assert_eq!(fx.rule("R8").unwrap().repeats.len(), 1);
+    assert!(!fx.store.root.join("state/index.stale").exists());
+    assert_no_bad_backup(&fx);
+}
+
+#[test]
+#[cfg(windows)]
+fn prompts_survive_locked_indexes_and_repair_the_title() {
+    use std::os::windows::fs::OpenOptionsExt;
+    for mode in ["meta", "markdown", "exclusive"] {
+        let mut fx = fixture();
+        fx.cfg.role_policy.ignore_subprocesses = false;
+        fx.store.ensure_initialized().unwrap();
+        let lock = match mode {
+            "markdown" => hold(fx.store.index_path()),
+            "exclusive" => fs::OpenOptions::new().read(true).share_mode(0).open(fx.store.index_meta_path()).unwrap(),
+            _ => hold(fx.store.index_meta_path()),
+        };
+        let prompt = |text| {
+            let payload = serde_json::json!({"cwd": fx.cfg.projects[0].paths[0], "session_id": "a", "prompt": text});
+            tbrain_core::hook::handle_hook(&fx.cfg, "codex", "user_prompt", &payload).unwrap();
+        };
+        prompt("第一句");
+        prompt("第二句");
+        drop(lock);
+        prompt("第三句");
+        let stored: tbrain_core::storage::IndexMeta = serde_json::from_slice(&fs::read(fx.store.index_meta_path()).unwrap()).unwrap();
+        assert_eq!(stored.sessions.len(), 1);
+        assert_eq!(stored.sessions[0].title, "第一句");
+        assert!(fs::read_to_string(fx.store.index_path()).unwrap().contains("第一句"));
+        let path = fx.store.root.join(session_path(&fx, "a"));
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        let blocks = read_and_parse_session(&path).unwrap().blocks;
+        assert_eq!(blocks.iter().map(|b| (&*b.block_id, &*b.content)).collect::<Vec<_>>(),
+            [("U1", "第一句"), ("U2", "第二句"), ("U3", "第三句")]);
+        let _session_lock = hold(path);
+        assert!(fx.store.append_message("codex", "a", "user", "第四句", Utc::now()).is_err());
+        assert_no_bad_backup(&fx);
+    }
 }

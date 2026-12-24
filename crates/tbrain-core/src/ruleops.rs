@@ -7,10 +7,13 @@ use crate::storage::{
     collapse_whitespace, parse_flexible_timestamp, parse_source_ref, read_and_parse_session,
     IndexMeta, LongTermRule, ProjectStore, Repeat, RetiredRule, RuleLevel,
 };
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use chrono::{Local, Utc};
 use serde::Serialize;
 use serde_json::json;
+
+#[cfg(test)]
+mod crash_tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleOp {
@@ -67,6 +70,17 @@ pub struct RuleOutcome {
 }
 
 pub fn apply_rule_request(cfg: &TbrainConfig, req: &RuleRequest) -> Result<RuleOutcome> {
+    let mut written = false;
+    apply_request(cfg, req, &mut written).map_err(|err| {
+        if written {
+            err.context("决定已写入，下次读取即生效。索引更新失败，不要重复提交")
+        } else {
+            anyhow!("决定未写入。{err:#}")
+        }
+    })
+}
+
+fn apply_request(cfg: &TbrainConfig, req: &RuleRequest, written: &mut bool) -> Result<RuleOutcome> {
     // Subagents never write memory (MEMORY_RULES S17). Only an explicit marker counts here:
     // the main agent's own shell also descends from the agent process.
     let marked = |name: &str, values: &[&str]| {
@@ -84,7 +98,7 @@ pub fn apply_rule_request(cfg: &TbrainConfig, req: &RuleRequest) -> Result<RuleO
     let _guard = store.lock()?;
     store.ensure_initialized()?;
     let session = resolve_session(&store, &req.host_key)?;
-    let mut meta = store.load_index_meta()?;
+    let mut meta = store.index_for_update()?;
     let op = req.op.name();
 
     // 1. Target and evidence. Nothing is written until every check has passed.
@@ -292,7 +306,9 @@ pub fn apply_rule_request(cfg: &TbrainConfig, req: &RuleRequest) -> Result<RuleO
     };
 
     let decision = Decision { at: now, action, reused_evidence: req.reuse_evidence };
-    decision.write(&store, Some(&session.session_rel_path))?;
+    store.mark_index_stale().context("无法标记索引过期")?;
+    decision.write(&store, &session.session_rel_path)?;
+    *written = true;
     apply_decision(&mut meta, &decision);
     store.write_index_and_meta(&meta)?;
     let rule = match &decision.action {
@@ -327,7 +343,8 @@ fn evidence_worktree(store: &ProjectStore, source_ref: &str) -> Option<String> {
 /// `R<n>` one above every numbered rule ever issued, so IDs are never reused.
 fn next_rule_id(meta: &IndexMeta) -> String {
     let ids = meta.rules.iter().map(|r| &r.id)
-        .chain(meta.retired_rules.iter().map(|r| &r.id));
+        .chain(meta.retired_rules.iter().map(|r| &r.id))
+        .chain(meta.damaged.iter().flat_map(|d| &d.rules));
     let max = ids.filter_map(|id| id.strip_prefix('R')?.parse::<u32>().ok()).max().unwrap_or(0);
     format!("R{}", max + 1)
 }

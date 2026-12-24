@@ -1,6 +1,6 @@
 //! Recover missing sessions and replay rule decisions from Markdown.
 use crate::rules::{apply_decision, Decision, RuleAction};
-use crate::storage::{read_and_parse_session, Damage, IndexMeta, ProjectStore};
+use crate::storage::{is_default_session_title, read_and_parse_session, Damage, IndexMeta, ProjectStore};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use serde::Serialize;
@@ -29,8 +29,16 @@ pub struct Report {
 pub(crate) fn rebuild(store: &ProjectStore, mut meta: IndexMeta) -> Result<IndexMeta> {
     let mut report = Report { mode: Mode::Write, decisions: vec![], differences: vec![], backups: vec![] };
     let decisions = scan(store, &mut meta, &mut report, true)?;
-    // A rule changed by a line that cannot be read keeps its last readable version, marked.
-    let known = IndexMeta { retired_rules: meta.retired_rules.clone(), ..Default::default() };
+    // Seed only lost retirements. Preloading a recorded replacement would skip the old
+    // version and its repeats, which 2.7 did not copy into the replacement.
+    let recorded: BTreeSet<_> = decisions.iter().filter_map(|d| match &d.action {
+        RuleAction::Replace { retired, .. } | RuleAction::Revoke { retired } =>
+            Some((&retired.id, retired.version, &retired.retired_at)),
+        _ => None,
+    }).collect();
+    let retired_rules = meta.retired_rules.iter()
+        .filter(|r| !recorded.contains(&(&r.id, r.version, &r.retired_at))).cloned().collect();
+    let known = IndexMeta { retired_rules, ..Default::default() };
     project(&decisions, known, &mut meta, &mut report);
     Ok(meta)
 }
@@ -77,8 +85,8 @@ fn scan(store: &ProjectStore, meta: &mut IndexMeta, report: &mut Report, lenient
         }
         Ok(())
     };
-    let mut indexed: BTreeMap<String, String> =
-        meta.sessions.iter().map(|s| (s.session_id.clone(), s.raw_rel_path.replace('\\', "/"))).collect();
+    let mut indexed: BTreeMap<_, _> = meta.sessions.iter().enumerate()
+        .map(|(i, s)| (s.session_id.clone(), (s.raw_rel_path.replace('\\', "/"), i))).collect();
     for path in session_files(store, lenient)? {
         let file = path.strip_prefix(&store.root)?.to_string_lossy().replace('\\', "/");
         let session = match read_and_parse_session(&path) {
@@ -91,16 +99,31 @@ fn scan(store: &ProjectStore, meta: &mut IndexMeta, report: &mut Report, lenient
         read_lines(&file, &mut session.change_lines.iter().map(String::as_str), &mut damaged)?;
         // Without an ID of its own a session cannot be listed: a copy, or a header edited away.
         let known = indexed.get(&session.session_id);
-        if session.session_id.is_empty() || known.is_some_and(|other| *other != file && store.root.join(other).is_file()) {
+        if session.session_id.is_empty() || known.is_some_and(|(other, _)| *other != file && store.root.join(other).is_file()) {
             damaged.push(Damage { file, rules: Vec::new(), whole_file: true });
-        } else if known.is_none() {
-            indexed.insert(session.session_id.clone(), file.clone());
-            report.differences.push(format!("索引缺少会话 {}", session.session_id));
-            if report.mode == Mode::Write {
-                meta.sessions.push(session.index_entry(file));
+        } else if let Some((_, i)) = known {
+            let entry = &mut meta.sessions[*i];
+            if entry.raw_rel_path.replace('\\', "/") != file {
+                report.differences.push(format!("会话文件已挪动 {}", session.session_id));
+                entry.raw_rel_path = file;
             }
+            if is_default_session_title(&entry.title) && !is_default_session_title(&session.title) {
+                report.differences.push(format!("索引缺少会话标题 {}", session.session_id));
+                entry.title = session.title;
+            }
+        } else {
+            indexed.insert(session.session_id.clone(), (file.clone(), meta.sessions.len()));
+            report.differences.push(format!("索引缺少会话 {}", session.session_id));
+            meta.sessions.push(session.index_entry(file));
         }
     }
+    meta.sessions.retain(|s| {
+        let kept = store.root.join(&s.raw_rel_path).is_file();
+        if !kept {
+            report.differences.push(format!("会话文件已不在 {}", s.session_id));
+        }
+        kept
+    });
     report.differences.sort();
     let extra = store.root.join("decisions.md");
     if extra.try_exists()? {
@@ -140,7 +163,13 @@ fn project(decisions: &[Decision], mut rebuilt: IndexMeta, meta: &mut IndexMeta,
             RuleAction::Add { rule } => ("add", rule.id.as_str()),
             RuleAction::Replace { rule, .. } => ("replace", rule.id.as_str()),
             RuleAction::Revoke { retired } => ("revoke", retired.id.as_str()),
-            RuleAction::Repeat { id, .. } => ("repeat", id.as_str()),
+            RuleAction::Repeat { id, .. } => {
+                // A legacy rule can have repeats but no add decision to replay.
+                if !touched.contains(id.as_str()) {
+                    rebuilt.rules.extend(meta.rules.iter().find(|r| r.id == *id).cloned());
+                }
+                ("repeat", id.as_str())
+            }
         };
         touched.insert(id);
         apply_decision(&mut rebuilt, d);
@@ -191,6 +220,9 @@ pub fn reindex(store: &ProjectStore, mode: Mode) -> Result<Report> {
     };
     let decisions = scan(store, &mut meta, &mut report, false)?;
     project(&decisions, IndexMeta::default(), &mut meta, &mut report);
+    if store.stale_path().try_exists()? {
+        report.differences.push("索引更新未完成".into());
+    }
     let missing = !store.index_path().try_exists()? || !store.index_meta_path().try_exists()?;
     let can_rebuild = !decisions.is_empty() || !meta.sessions.is_empty();
     if mode == Mode::Write && (!report.differences.is_empty() || missing && can_rebuild) {

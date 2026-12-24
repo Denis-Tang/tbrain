@@ -61,6 +61,12 @@ python bench/bench_longmemeval.py --tbrain-exe <tbrain.exe> --data D:/data/longm
 
 评测用的数据时间没有时区，按 UTC 写入，所以 `TbrainCLI` 统一设置 `TBRAIN_TZ=UTC`；LongMemEval 的读者调用 `tbrain` 时 `TBRAIN_NOW` 设为该题的提问时间，"两周前"按提问那天换算。
 
+## 和宿主记录对账（不调模型）
+
+`reconcile.py` 拿 Claude Code、Codex、Pi、Antigravity 自己的会话记录，和 Tbrain 存下的用户原话逐条比，报告漏存、多存和误存的系统通知。只读。改动 Hook 或宿主升级之后运行一次；`--since` 限定日期，`--show N` 列出差异的开头（会显示原话）。
+
+`TBRAIN_CRASH_RUNS=200 cargo test -p tbrain-core randomized_writes` 把随机操作加中断的测试放大到 200 个种子，平时默认 24 个。
+
 ## 向量兜底探针（不调模型）
 
 `vector_probe.py` 用独立环境 `D:/TbrainBench/vec-venv`（只装 fastembed）运行，重放以往评测里读者真实发出的搜索，比较关键词、纯向量、始终混合（RRF）和几种"触发才混合"的排序。2026-12-15，模型 paraphrase-multilingual-MiniLM-L12-v2：

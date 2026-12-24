@@ -1,16 +1,125 @@
 //! docs/MEMORY_RULES.md §4: what agents are shown, and when.
 use std::fs;
 use std::path::{Path, PathBuf};
+use serde_json::json;
 use tbrain_core::config::{ProjectConfig, RolePolicy, TbrainConfig};
 use tbrain_core::hook::handle_hook;
 use tbrain_core::ruleops::{apply_rule_request, RuleOp, RuleRequest, RuleScope};
-use tbrain_core::storage::{ProjectStore, RuleLevel};
+use tbrain_core::storage::{LongTermRule, ProjectStore, Repeat, RuleLevel};
+
+#[test]
+fn principles_and_decisions_show_quotes_and_upgrade_seen_rules_once() {
+    let fx = fixture();
+    let store = ProjectStore::new(&fx.cfg.memory_root, "app", "App");
+    store.ensure_initialized().unwrap();
+    let mut meta = store.load_index_meta().unwrap();
+    let repeated = Repeat { source_ref: "old".into(), quote: "中文".into(), evidence_at: String::new() };
+    meta.rules = vec![
+        LongTermRule { id: "R1".into(), text: "中文".into(), version: 3, repeats: vec![repeated],
+            quote: Some(format!("  请\n  用\t{}末", "中".repeat(57))), ..Default::default() },
+        LongTermRule { id: "R2".into(), text: "老原则".into(), ..Default::default() },
+        LongTermRule { id: "R3".into(), text: "配色".into(), level: RuleLevel::Decision,
+            quote: Some("先用蓝色".into()), ..Default::default() },
+    ];
+    store.write_index_and_meta(&meta).unwrap();
+    let note = fx.hook("session_start", "old", &fx.main, "");
+    assert!(note.contains(&format!("【长期原则】\n- R1 v3 中文 · 用户已重复纠正 1 次「请 用 {}…」", "中".repeat(56))), "{note}");
+    assert!(note.contains("- R2 v1 老原则\n【决定"), "{note}");
+    assert!(note.contains("已定背景") && note.contains("以用户现在说的为准"));
+    assert!(note.contains("- R3 v1 配色「先用蓝色」"));
+    let mut state = store.load_active_state().unwrap();
+    let seen = state.by_host_key.get_mut("pi:old").unwrap().seen_rules.as_mut().unwrap();
+    seen.retain(|r| r.level != RuleLevel::Decision);
+    store.save_active_state(&state).unwrap();
+    let next = || fx.hook("user_prompt", "old", &fx.main, "继续");
+    let update = next();
+    assert!(update.contains("新增 R3 v1 配色「先用蓝色」") && !update.contains("R1"));
+    assert_eq!(next(), "");
+
+    meta.rules[1].level = RuleLevel::Decision;
+    meta.rules[1].version += 1;
+    store.write_index_and_meta(&meta).unwrap();
+    let update = next();
+    assert!(update.contains("【决定") && update.contains("已修订 原 v1 → R2 v2 老原则") && !update.contains("不再作为"));
+    assert_eq!(next(), "");
+}
+
+#[test]
+fn startup_and_updates_share_one_budget_without_displacing_constraints() {
+    let fx = fixture();
+    let store = ProjectStore::new(&fx.cfg.memory_root, "app", "App");
+    fx.hook("session_start", "watch", &fx.main, "");
+    let mut meta = store.load_index_meta().unwrap();
+    meta.rules.push(LongTermRule { id: "R1".into(), text: "禁上传".into(), level: RuleLevel::Constraint, ..Default::default() });
+    for i in 2..=81 {
+        meta.rules.push(LongTermRule { id: format!("R{i}"), text: format!("标题{i}"),
+            level: if i <= 21 { RuleLevel::Principle } else { RuleLevel::Decision },
+            quote: Some("字".repeat(60)), ..Default::default() });
+    }
+    store.write_index_and_meta(&meta).unwrap();
+    for note in [fx.hook("user_prompt", "watch", &fx.main, "继续"), fx.hook("session_start", "new", &fx.main, "")] {
+        assert!(note.contains("R1 v1 禁上传"));
+        let section = note.split_once("【长期原则】").unwrap().1.split("\n用户提出").next().unwrap();
+        assert!(section.contains("【决定") && section.contains("R81 v1 标题81") && !section.contains("字…"));
+        assert!(section.chars().count() + "【长期原则】".chars().count() <= 4000);
+        let remaining = 80 - section.matches(" v1 标题").count();
+        assert!(remaining > 0 && section.contains(&format!("还有 {remaining} 条")) && section.contains("rules --project \"app\""));
+    }
+    assert_eq!(fx.hook("user_prompt", "watch", &fx.main, "继续"), "");
+}
 
 struct Fx {
     _tmp: tempfile::TempDir,
     cfg: TbrainConfig,
     main: PathBuf,
     linked: PathBuf,
+}
+
+#[test]
+fn antigravity_child_conversations_never_record_tasks() {
+    let fx = fixture();
+    let run = |root: &str| {
+        let payload = json!({"workspacePaths":[fx.main], "conversationId":"child", "rootConversationId":root, "lastUserInput":"整理资料"});
+        handle_hook(&fx.cfg, "antigravity", "pre_invocation", &payload).unwrap()
+    };
+    assert_eq!(run("parent"), json!({}));
+    assert!(!fx.cfg.memory_root.exists());
+    assert_ne!(run("child"), json!({}));
+    run("");
+    let store = ProjectStore::new(&fx.cfg.memory_root, "app", "App");
+    assert_eq!(store.load_index_meta().unwrap().sessions.len(), 1);
+}
+
+#[test]
+fn antigravity_user_markdown_only_accompanies_startup_for_selected_folders() {
+    let fx = fixture();
+    fx.hook("user_prompt", "m", &fx.main, "用中文，配色用蓝色");
+    fx.add("m", "用中文", "中文", RuleLevel::Principle, RuleScope::Project);
+    fx.add("m", "蓝色", "配色", RuleLevel::Decision, RuleScope::Worktree);
+    let hook = |host: &str, event: &str, id: &str, paths: Vec<&Path>, worker: bool| {
+        let payload = json!({"workspacePaths":paths, "conversationId":id, "isSubagent":worker, "lastUserInput":"开始"});
+        handle_hook(&fx.cfg, host, event, &payload).unwrap()
+    };
+    let start = |paths, worker| hook("antigravity", "session_start", "main", paths, worker);
+    let out = start(vec![&fx.main], false);
+    let msg = &out["injectSteps"][0]["systemMessage"];
+    assert_eq!(msg["metadata"]["user_markdown"], "已载入 Tbrain 记忆：App · 2 条规则");
+    let text = msg["systemMessage"].as_str().unwrap();
+    assert!(text.contains("R2 v1 配色（仅本工作树）「蓝色」") && !text.contains("已载入"));
+    let first = hook("antigravity", "pre_invocation", "other", vec![&fx.linked], false);
+    assert_eq!(first["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"], "已载入 Tbrain 记忆：App · 1 条规则");
+    assert_eq!(hook("antigravity", "pre_invocation", "main", vec![&fx.main], false), json!({}));
+    fx.add("m", "用中文", "补充", RuleLevel::Decision, RuleScope::Project);
+    let update = hook("antigravity", "pre_invocation", "main", vec![&fx.main], false);
+    assert!(update.to_string().contains("R3") && !update.to_string().contains("metadata"));
+    let other = fx._tmp.path();
+    assert_eq!(start(vec![other], false), json!({"injectSteps":[{"systemMessage":{"systemMessage":"",
+        "metadata":{"user_markdown":"这个文件夹没有登记到 Tbrain，这次对话不会用到记忆，也不会保存。"}}}]}));
+    assert_eq!(start(vec![], false), json!({}));
+    assert_eq!(start(vec![other], true), json!({}));
+    assert_eq!(hook("antigravity", "pre_invocation", "none", vec![other], false), json!({}));
+    assert!(!start(vec![&fx.main], true).to_string().contains("metadata"));
+    assert!(!hook("pi", "session_start", "p", vec![&fx.main], false).to_string().contains("metadata"));
 }
 
 /// A registered repository at `main` with a linked worktree `linked` beside it.

@@ -70,8 +70,12 @@ fn fills_only_missing_ids_backs_up_once_and_leaves_existing_entries_intact() {
     let before = paths.each_ref().map(|p| fs::read(p).unwrap());
 
     let write = reindex(&store, Mode::Write).unwrap();
-    assert_eq!(write.differences.len(), 1);
-    assert!(write.differences[0].contains(&missing.session_id));
+    // The second session's file is gone: listing it would break every search.
+    let gone = meta.sessions.remove(1);
+    assert_eq!(write.differences.len(), 2);
+    for id in [&missing.session_id, &gone.session_id] {
+        assert!(write.differences.iter().any(|d| d.contains(id)));
+    }
     assert_eq!(write.backups.len(), 2);
     for (backup, bytes) in write.backups.iter().zip(before) {
         assert_eq!(fs::read(store.root.join(backup)).unwrap(), bytes);

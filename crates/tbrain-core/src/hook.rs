@@ -1,9 +1,9 @@
 use crate::config::{normalize_path_key, ProjectConfig, TbrainConfig};
 use crate::origin::is_host_notice;
-use crate::role::{detect_role, role_and_caller, AgentRole};
+use crate::role::{detect_role, is_antigravity, role_and_caller, AgentRole};
 use crate::ruleops::{evidence_excerpt, EXCERPT_CHARS};
 use crate::storage::{
-    parse_flexible_timestamp, parse_source_ref, ActiveSessionRecord,
+    collapse_whitespace, parse_flexible_timestamp, parse_source_ref, ActiveSessionRecord,
     IndexMeta, LongTermRule, ProjectStore, RuleLevel, SeenRule,
 };
 use crate::usage::Usage;
@@ -102,10 +102,89 @@ mod tests {
         hook("pre_invocation", 6, json!({ "invocationNum": 0, "lastUserInput": "换个配色" }));
         say(7, "PLANNER_RESPONSE", "又换了");
         hook("stop", 7, json!({}));
+        say(8, "USER_INPUT", "继续");
+        hook("pre_invocation", 8, json!({ "invocationNum": 0, "lastUserInput": "继续" }));
+        say(9, "USER_INPUT", "继续");
+        say(10, "PLANNER_RESPONSE", "完成");
+        hook("stop", 10, json!({}));
+        hook("stop", 11, json!({}));
         let path = store.root.join(&store.load_index_meta().unwrap().sessions[0].raw_rel_path);
         let blocks: Vec<_> = crate::storage::read_and_parse_session(&path).unwrap().blocks.into_iter().map(|b| (b.block_id, b.content)).collect();
-        let expected = [("U1", "换个配色"), ("U2", "忘记说了，只换蓝色"), ("U3", &long), ("A3", "好了"), ("U4", "换个配色"), ("A4", "又换了")];
+        let expected = [("U1", "换个配色"), ("U2", "忘记说了，只换蓝色"), ("U3", &long), ("A3", "好了"),
+            ("U4", "换个配色"), ("A4", "又换了"), ("U5", "继续"), ("U6", "继续"), ("A6", "完成")];
         assert_eq!(blocks, expected.map(|(id, text)| (id.to_string(), text.to_string())));
+    }
+
+    #[test]
+    fn antigravity_wakeups_and_late_transcript_repeats() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = TbrainConfig::default();
+        cfg.role_policy.ignore_subprocesses = false;
+        cfg.memory_root = dir.path().join("memory");
+        let repo = dir.path().join("repo").display().to_string();
+        let project = cfg.upsert_project("Demo".into(), vec![repo.clone()]);
+        let store = ProjectStore::new(&cfg.memory_root, &project.id, &project.name);
+        let log = dir.path().join("transcript.jsonl");
+        let mut rows = String::new();
+        let mut say = |minute, text: &str| {
+            rows.push_str(&json!({"type":"USER_INPUT", "source":"USER_EXPLICIT",
+                "created_at":format!("2026-12-01T08:{minute:02}:00Z"),
+                "content":format!("<USER_REQUEST>{text}</USER_REQUEST>")}).to_string());
+            rows.push('\n');
+            fs::write(&log, &rows).unwrap();
+        };
+        let hook = |minute, event, text: &str| {
+            let payload = json!({"workspacePaths":[repo], "conversationId":"s", "invocationNum":0,
+                "timestamp":format!("2026-12-01T08:{minute:02}:01Z"), "transcriptPath":log,
+                "lastUserInput":text, "assistantReply":format!("回复{minute}")});
+            handle_hook(&cfg, "antigravity", event, &payload).unwrap();
+        };
+        let pre = |minute, text| hook(minute, "pre_invocation", text);
+        let stop = |minute| hook(minute, "stop", "");
+        let users = || {
+            let path = store.root.join(&store.load_index_meta().unwrap().sessions[0].raw_rel_path);
+            crate::storage::read_and_parse_session(&path).unwrap().blocks.into_iter()
+                .filter(|b| b.role == "user").map(|b| b.content).collect::<Vec<_>>()
+        };
+        say(1, "继续");
+        pre(1, "继续");
+        stop(2);
+        for minute in [3, 5] {
+            pre(minute, "继续");
+            stop(minute + 1);
+        }
+        assert_eq!(users(), ["继续"]);
+        pre(7, "继续");
+        assert_eq!(users(), ["继续"]);
+        say(7, "继续");
+        stop(8);
+        say(9, "继续");
+        pre(9, "继续");
+        assert_eq!(users(), ["继续", "继续", "继续"]);
+        say(10, "先别改");
+        stop(11);
+        pre(12, "继续");
+        stop(13);
+        pre(14, "先别改");
+        stop(15);
+        assert_eq!(users(), ["继续", "继续", "继续", "先别改"]);
+        // The log cuts long messages; what the hook was given is whole.
+        let long = format!("{}最后一条要求", "很长的话".repeat(100));
+        let cut = long.chars().take(300).collect::<String>();
+        for minute in [30, 32] {
+            say(minute, &cut);
+            pre(minute, &long);
+            stop(minute + 1);
+        }
+        assert_eq!(users()[4..], [long.clone(), long.clone()]);
+        fs::remove_file(&log).unwrap();
+        pre(36, "先别改");
+        pre(37, "先别改");
+        stop(38);
+        assert_eq!(users()[6..], ["先别改", "先别改"]);
+        fs::remove_file(store.root.join(&store.load_index_meta().unwrap().sessions[0].raw_rel_path)).unwrap();
+        pre(39, "文件没了也要存");
+        assert_eq!(users(), ["文件没了也要存"]);
     }
 
     #[test]
@@ -146,13 +225,26 @@ pub fn handle_hook(cfg: &TbrainConfig, host: &str, event: &str, payload: &Value)
     let project = cfg.resolve_project_for_cwd(&cwd);
     let result = match project {
         Some(project) => handle_project_hook(cfg, host, event, payload, project, &cwd, &role),
-        None => Ok((String::new(), 0)),
+        None => Ok((String::new(), None)),
     };
-    let result = result.map(|(context, pushed)| {
+    let result = result.map(|(context, startup_count)| {
         usage.injected_chars = Some(context.chars().count());
-        usage.push_recall = Some(pushed > 0);
-        usage.n_hits = Some(pushed);
-        wrap_host_output(host, event, &context)
+        usage.push_recall = Some(false);
+        usage.n_hits = Some(0);
+        let user_markdown = if is_antigravity(host) && !role.is_worker()
+            && payload["workspacePaths"].as_array().is_some_and(|paths| !paths.is_empty())
+        {
+            match (event, project, startup_count) {
+                ("session_start" | "pre_invocation", Some(p), Some(n)) =>
+                    Some(format!("已载入 Tbrain 记忆：{} · {n} 条规则", p.name)),
+                ("session_start", None, _) =>
+                    Some("这个文件夹没有登记到 Tbrain，这次对话不会用到记忆，也不会保存。".into()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        wrap_host_output(host, event, &context, user_markdown)
     });
     if usage.enabled() {
         usage.project = project.map(|project| project.id.clone());
@@ -177,10 +269,10 @@ fn handle_project_hook(
     project: &ProjectConfig,
     cwd: &str,
     role: &AgentRole,
-) -> Result<(String, usize)> {
+) -> Result<(String, Option<usize>)> {
     if let AgentRole::Worker { .. } = role {
         // Worker NEVER creates sessions or writes memory, but sees the same constraints.
-        if cfg.role_policy.worker_read_rules && event == "session_start" {
+        if cfg.role_policy.worker_read_rules && matches!(event, "session_start" | "post_compact") {
             let store = ProjectStore::new(&cfg.memory_root, &project.id, &project.name);
             let meta = store.load_index_meta()?;
             let worktree = crate::gitinfo::worktree_of(Path::new(cwd))
@@ -188,46 +280,63 @@ fn handle_project_hook(
             if !visible_rules(&meta, worktree.as_deref()).is_empty() {
                 let rules = render_rules(&store, project, &meta, worktree.as_deref());
                 let text = format!("[Tbrain 只读规则 · {}] 当前为子任务，不记录会话记忆。\n{rules}", project.name);
-                return Ok((text, 0));
+                return Ok((text, None));
             }
         }
-        return Ok((String::new(), 0));
+        return Ok((String::new(), None));
     }
 
     let host_session_id = extract_session_id(payload, cwd);
+    let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
     let store = ProjectStore::new(&cfg.memory_root, &project.id, &project.name);
     let _guard = store.lock()?;
-    store.ensure_initialized()?;
     let now = extract_event_timestamp(payload).unwrap_or_else(Utc::now);
     // Whichever write first creates the session records the worktree it runs in.
     let origin = crate::gitinfo::worktree_of(Path::new(cwd));
     let here = origin.as_ref().map(|w| crate::gitinfo::display_path(&w.top));
+    let record_user = |text: &str, at| -> Result<()> {
+        if is_antigravity(host) {
+            store.append_user_words(host, &host_session_id, text, at, origin.as_ref())?;
+        } else {
+            store.append_message_from(host, &host_session_id, "user", text, at, origin.as_ref())?;
+        }
+        Ok(())
+    };
+
+    // None when it cannot be read: storing the words comes before checking for replays.
+    let read_open_session = || {
+        let rec = store.open_session(host, &host_session_id, now, origin.as_ref()).ok()?;
+        crate::storage::read_and_parse_session(&store.root.join(&rec.session_rel_path)).ok()
+    };
 
     match event {
         "session_start" | "post_compact" => {
             // Also after compaction: the earlier constraints may have left the context.
             let rec = store.open_session(host, &host_session_id, now, origin.as_ref())?;
             let worktree = here.or(rec.worktree.clone());
-            let context = deliver_startup(&store, project, &rec, worktree.as_deref())?;
-            Ok((context, 0))
+            deliver_startup(&store, project, &rec, worktree.as_deref())
         }
         "user_prompt" | "pre_invocation" => {
             let prompt = extract_prompt(payload);
             if !prompt.is_empty() && !is_host_notice(host, &prompt) {
-                let _ = store.append_message_from(host, &host_session_id, "user", &prompt, now, origin.as_ref())?;
+                let replay = event == "pre_invocation" && is_antigravity(host)
+                    && read_open_session().is_some_and(|session| antigravity_replay(&session, payload, &prompt));
+                if !replay {
+                    record_user(&prompt, now)?;
+                }
             }
             let state = store.load_active_state()?;
-            let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
             let Some(rec) = state.by_host_key.get(&host_key) else {
-                return Ok((String::new(), 0));
+                return Ok((String::new(), None));
             };
             // Hosts without a SessionStart that reached the model get the full note once;
             // afterwards only rule changes are injected, and nothing when none happened.
             let worktree = here.or(rec.worktree.clone());
             let context = match &rec.seen_rules {
-                None => deliver_startup(&store, project, rec, worktree.as_deref())?,
+                None => return deliver_startup(&store, project, rec, worktree.as_deref()),
                 Some(seen) => {
-                    let meta = store.load_index_meta()?;
+                    // Rules kept only in the index would look withdrawn while it cannot be read.
+                    let Ok(meta) = store.index_for_update() else { return Ok((String::new(), None)) };
                     let (changes, now_seen) =
                         render_rule_changes(&store, project, &meta, seen, worktree.as_deref(), false);
                     if !changes.is_empty() {
@@ -236,7 +345,7 @@ fn handle_project_hook(
                     changes
                 }
             };
-            Ok((context, 0))
+            Ok((context, None))
         }
         // Words the user sends while the agent is working. The host cannot take any context
         // back at this point, so nothing is injected and no rule is marked as seen.
@@ -245,12 +354,14 @@ fn handle_project_hook(
             if !prompt.is_empty() && !is_host_notice(host, &prompt) {
                 store.append_message_from(host, &host_session_id, "user", &prompt, now, origin.as_ref())?;
             }
-            Ok((String::new(), 0))
+            Ok((String::new(), None))
         }
         "stop" | "session_end" => {
-            if host.eq_ignore_ascii_case("antigravity") {
-                for (text, at) in unrecorded_antigravity_messages(&store, &host_session_id, payload)? {
-                    store.append_message_from(host, &host_session_id, "user", &text, at, origin.as_ref())?;
+            if is_antigravity(host) {
+                if let Some(session) = read_open_session() {
+                    for (text, at) in unrecorded_antigravity_messages(&session, payload).unwrap_or_default() {
+                        record_user(&text, at)?;
+                    }
                 }
             }
             // 1. Direct assistant reply from payload if provided
@@ -270,9 +381,9 @@ fn handle_project_hook(
                     )?;
                 }
             }
-            Ok((String::new(), 0))
+            Ok((String::new(), None))
         }
-        _ => Ok((String::new(), 0)),
+        _ => Ok((String::new(), None)),
     }
 }
 
@@ -328,7 +439,7 @@ fn startup_note(
         "用户提出、修改或取消长期要求，或纠正你违反了要求时，用 flag 记录（依据是用户原话）：\n\
          新增 `{command} flag --project \"{id}\" --host-key \"{host_key}\" --op add --level constraint|principle|decision --scope project|worktree --title \"<短标题>\" --quote \"<原话片段>\"`\n\
          修改或撤销加 `--op supersede|retire --target R<n> --base-version <当前版本>`；只纠正记错的标题、级别或范围时用 `--reuse-evidence` 代替 `--quote`。\n\
-         用户因为你没做到而再次强调或纠正一条已有规则时不要新增，用 `--op repeat --target R<n> --quote \"<原话片段>\"` 记一次；布置任务时顺带提到规则不用记。用户的指令与上面的硬约束冲突时，先向用户确认是否修改或撤销该约束。"
+         用户因为你没做到而再次强调或纠正一条已有规则时不要新增，用 `--op repeat --target R<n> --quote \"<原话片段>\"` 记一次；布置任务时顺带提到规则不用记。用户明说要改或取消某条约束时，直接记录，不用再确认；只是这次的要求和硬约束冲突、没说要改约束时，先问用户是否修改或撤销。"
     ));
 
     lines.push(format!(
@@ -352,7 +463,7 @@ fn deliver_startup(
     project: &ProjectConfig,
     rec: &ActiveSessionRecord,
     worktree: Option<&str>,
-) -> Result<String> {
+) -> Result<(String, Option<usize>)> {
     let mut context = startup_note(store, project, &rec.session_id, &rec.host, &rec.host_session_id, worktree)?;
     let host_key = format!("{}:{}", rec.host.to_ascii_lowercase(), rec.host_session_id);
     store.mark_startup_delivered(&host_key)?;
@@ -361,22 +472,22 @@ fn deliver_startup(
         // A compaction summary may still quote a rule that has since gone; say so.
         let (gone, _) = render_rule_changes(store, project, &meta, seen, worktree, true);
         if !gone.is_empty() {
-            context.push_str("\n");
+            context.push('\n');
             context.push_str(&gone);
         }
     }
-    store.record_seen_rules(&host_key, seen_rules(&visible_rules(&meta, worktree)))?;
-    Ok(context)
+    let visible = visible_rules(&meta, worktree);
+    store.record_seen_rules(&host_key, seen_rules(&visible))?;
+    Ok((context, Some(visible.len())))
 }
 
-/// Constraints and principles that apply here: those the user had to repeat most, then the most
+/// Rules that apply here: those the user had to repeat most, then the most
 /// recently changed.
 fn visible_rules<'a>(meta: &'a IndexMeta, worktree: Option<&str>) -> Vec<&'a LongTermRule> {
     let here = worktree.map(normalize_path_key);
     let mut rules: Vec<_> = meta.rules
         .iter()
         .rev()
-        .filter(|r| r.level != RuleLevel::Decision)
         .filter(|r| r.worktree.as_deref().is_none_or(|w| Some(normalize_path_key(w)) == here))
         .collect();
     rules.sort_by_key(|r| std::cmp::Reverse(r.repeats.len()));
@@ -411,11 +522,66 @@ fn render_constraint(store: &ProjectStore, project: &ProjectConfig, rule: &LongT
     format!("- {head}{} v{} {}（{}{}）\n  原话：「{excerpt}」{tail}", rule.id, rule.version, rule.text, scope_label(rule), rule.repeat_note())
 }
 
+fn brief_rule(rule: &LongTermRule, head: &str) -> String {
+    let title = collapse_whitespace(&rule.text);
+    let scope = if rule.worktree.is_some() { "（仅本工作树）" } else { "" };
+    let mut line = format!("- {head}{} v{} {title}{scope}{}", rule.id, rule.version, rule.repeat_note());
+    let quote = collapse_whitespace(rule.quote.as_deref().unwrap_or_default());
+    if !quote.is_empty() {
+        let mut chars = quote.chars();
+        line.push('「');
+        line.extend(chars.by_ref().take(60));
+        if chars.next().is_some() {
+            line.push('…');
+        }
+        line.push('」');
+    }
+    line
+}
+
+fn render_briefs(project: &ProjectConfig, mut entries: Vec<(RuleLevel, String)>) -> String {
+    const BUDGET: usize = 4000;
+    entries.sort_by_key(|(level, _)| *level == RuleLevel::Decision);
+    let mut previous = None;
+    let mut used = 0;
+    for (level, line) in &mut entries {
+        if previous != Some(*level) {
+            let heading = if *level == RuleLevel::Decision {
+                "【决定与经验】已定背景，非硬约束。冲突时以用户现在说的为准。\n"
+            } else {
+                "【长期原则】\n"
+            };
+            line.insert_str(0, heading);
+            previous = Some(*level);
+        }
+        used += 1 + line.chars().count();
+    }
+    let mut more = String::new();
+    if used > BUDGET {
+        let command = current_injected_command();
+        let total = entries.len();
+        while let Some((_, line)) = entries.pop() {
+            used -= 1 + line.chars().count();
+            let hidden = total - entries.len();
+            more = format!("\n还有 {hidden} 条原则或决定，用 `{command} rules --project \"{}\"` 查看。", project.id);
+            if used + more.chars().count() <= BUDGET {
+                break;
+            }
+        }
+    }
+    let mut out = String::new();
+    for (_, line) in entries {
+        out.push('\n');
+        out.push_str(&line);
+    }
+    out + &more
+}
+
 /// The rules block of the startup note (docs/MEMORY_RULES.md §4).
 pub(crate) fn render_rules(store: &ProjectStore, project: &ProjectConfig, meta: &IndexMeta, worktree: Option<&str>) -> String {
     let visible = visible_rules(meta, worktree);
     let often = visible.iter().any(|r| r.repeats.len() >= 2);
-    let (constraints, principles): (Vec<_>, Vec<_>) =
+    let (constraints, briefs): (Vec<_>, Vec<_>) =
         visible.into_iter().partition(|r| r.level == RuleLevel::Constraint);
     let mut out = String::from("【项目硬约束】必须遵守，以用户原话为准：");
     if constraints.is_empty() {
@@ -442,10 +608,7 @@ pub(crate) fn render_rules(store: &ProjectStore, project: &ProjectConfig, meta: 
     if !overflow.is_empty() {
         out.push_str(&format!("\n另有 {} 条硬约束因篇幅未展开原话，同样必须遵守：\n{}", overflow.len(), overflow.join("\n")));
     }
-    if !principles.is_empty() {
-        let titles: Vec<_> = principles.iter().map(|r| format!("{} {}{}", r.id, r.text, r.repeat_note())).collect();
-        out.push_str(&format!("\n【长期原则】{}（原话用 `rules` 或 `read` 查看）", titles.join("；")));
-    }
+    out.push_str(&render_briefs(project, briefs.iter().map(|r| (r.level, brief_rule(r, ""))).collect()));
     out.push_str(&crate::rules::damage_note(meta));
     if often {
         out.push_str("\n标明“重复纠正”的规则光靠提醒没有管住：动手前先逐条核对；能自动检查的，向用户提议在项目里加测试或检查脚本。");
@@ -469,6 +632,7 @@ pub(crate) fn render_rule_changes(
         return (String::new(), now);
     }
     let mut lines = vec!["[Tbrain 项目规则更新] 本会话开始后规则有变化，以下列内容为准：".to_string()];
+    let mut briefs = Vec::new();
     let mut used = 0;
     for rule in visible.iter().filter(|_| !removals_only) {
         let before = seen.iter().find(|s| s.id == rule.id);
@@ -485,7 +649,7 @@ pub(crate) fn render_rule_changes(
             let read = read_command(project, &rule.source_ref);
             lines.push(format!("- {head}{} v{} {}（{}）原话 {read}", rule.id, rule.version, rule.text, scope_label(rule)));
         } else {
-            lines.push(format!("- {head}{} v{} {}（{} · {}）", rule.id, rule.version, rule.text, rule.level.label(), scope_label(rule)));
+            briefs.push((rule.level, brief_rule(rule, &head)));
         }
     }
     for gone in seen.iter().filter(|s| !now.iter().any(|r| r.id == s.id)) {
@@ -494,28 +658,33 @@ pub(crate) fn render_rule_changes(
             .find(|r| r.id == gone.id && r.version == gone.version)
             .map(|r| r.text.as_str());
         let line = match meta.rules.iter().find(|r| r.id == gone.id) {
-            Some(r) if r.level == RuleLevel::Decision => format!(
-                "- {} 已改为普通决定，不再作为约束或原则显示：{}", r.id, seen_title.unwrap_or(&r.text)
-            ),
             Some(r) => format!("- {} 已不再适用于本工作树：{}", r.id, seen_title.unwrap_or(&r.text)),
             None => format!("- {} 已撤销，不再适用：{}", gone.id, seen_title.unwrap_or("")),
         };
-        lines.push(line);
+        if gone.level == RuleLevel::Constraint {
+            lines.push(line);
+        } else {
+            briefs.push((gone.level, line));
+        }
     }
-    if lines.len() == 1 {
+    if lines.len() == 1 && briefs.is_empty() {
         return (String::new(), now);
     }
-    (lines.join("\n"), now)
+    (lines.join("\n") + &render_briefs(project, briefs), now)
 }
 
-fn wrap_host_output(host: &str, event: &str, text: &str) -> Value {
-    if text.trim().is_empty() {
+fn wrap_host_output(host: &str, event: &str, text: &str, user_markdown: Option<String>) -> Value {
+    if text.trim().is_empty() && user_markdown.is_none() {
         return json!({});
     }
     match host.to_ascii_lowercase().as_str() {
-        "antigravity" | "agy" => json!({
-            "injectSteps": [{ "systemMessage": { "systemMessage": text } }]
-        }),
+        "antigravity" | "agy" => {
+            let mut message = json!({"systemMessage": text});
+            if let Some(markdown) = user_markdown {
+                message["metadata"] = json!({"user_markdown": markdown});
+            }
+            json!({"injectSteps": [{"systemMessage": message}]})
+        }
         "pi" | "dsh" => json!({
             "additionalContext": text
         }),
@@ -618,37 +787,40 @@ fn extract_transcript_path(payload: &Value) -> Option<String> {
     None
 }
 
-/// Antigravity tells hooks of a user message only when it starts a turn. What the user added while
-/// the agent worked is in the transcript: the messages since the last stored reply that are not
-/// stored yet, in order.
+fn antigravity_replay(session: &crate::storage::ParsedSession, payload: &Value, prompt: &str) -> bool {
+    // A wake-up can repeat the original prompt even after the user added more mid-run.
+    let key = collapse_whitespace(prompt);
+    if !session.blocks.iter().rev().any(|b| b.role == "user" && collapse_whitespace(&b.content) == key) {
+        return false;
+    }
+    // A real repeat may not be on disk yet. Stop will pick it up before storing the reply.
+    unrecorded_antigravity_messages(session, payload)
+        .is_some_and(|missing| !missing.iter().any(|(text, _)| message_key(text) == message_key(prompt)))
+}
+
+/// The log may cut long messages short, so only the beginning is compared.
+fn message_key(text: &str) -> String {
+    collapse_whitespace(text).chars().take(200).collect()
+}
+
+/// None means no readable transcript, so PreInvocation must keep the prompt.
 fn unrecorded_antigravity_messages(
-    store: &ProjectStore,
-    host_session_id: &str,
+    session: &crate::storage::ParsedSession,
     payload: &Value,
-) -> Result<Vec<(String, DateTime<Utc>)>> {
-    let state = store.load_active_state()?;
-    let Some(rec) = state.by_host_key.get(&format!("antigravity:{host_session_id}")) else {
-        return Ok(Vec::new());
-    };
-    let Some(path) = extract_transcript_path(payload).map(std::path::PathBuf::from) else {
-        return Ok(Vec::new());
-    };
+) -> Option<Vec<(String, DateTime<Utc>)>> {
+    let path = std::path::PathBuf::from(extract_transcript_path(payload)?);
     // transcript.jsonl cuts long messages short; the full copy is next to it.
     let full = path.with_file_name("transcript_full.jsonl");
-    let Ok(raw) = fs::read(&full).or_else(|_| fs::read(&path)) else {
-        return Ok(Vec::new());
-    };
-    let session = crate::storage::read_and_parse_session(&store.root.join(&rec.session_rel_path))?;
+    let raw = fs::read(&full).or_else(|_| fs::read(&path)).ok()?;
     let replied = session.blocks.iter().rposition(|b| b.role == "assistant");
     let since = replied
         .and_then(|at| parse_flexible_timestamp(&session.blocks[at].timestamp))
         // The first message is written down a moment after it was sent.
         .or_else(|| parse_flexible_timestamp(&session.started_at).map(|t| t - chrono::Duration::seconds(5)));
-    let key = |text: &str| crate::storage::collapse_whitespace(text).chars().take(200).collect::<String>();
     let mut stored: Vec<String> = session.blocks[replied.map_or(0, |at| at + 1)..]
         .iter()
         .filter(|b| b.role == "user")
-        .map(|b| key(&b.content))
+        .map(|b| message_key(&b.content))
         .collect();
     let mut missing = Vec::new();
     for line in String::from_utf8_lossy(&raw).lines().filter(|l| l.contains("USER_INPUT")) {
@@ -666,12 +838,12 @@ fn unrecorded_antigravity_messages(
         if text.is_empty() {
             continue;
         }
-        match stored.iter().position(|known| *known == key(text)) {
+        match stored.iter().position(|known| *known == message_key(text)) {
             Some(known) => drop(stored.remove(known)),
             None => missing.push((text.to_string(), at)),
         }
     }
-    Ok(missing)
+    Some(missing)
 }
 
 fn read_latest_assistant_from_transcript(path: &Path) -> Option<String> {

@@ -319,10 +319,31 @@ function assistantText(messages: any[]): string {{
 }}
 
 export default function (pi: any) {{
+  const compacted = new Map<string, {{ id: string; note: string }}>();
   pi.on("session_start", async (_ev: any, ctx: any) => {{
     const sid = sessionId(ctx);
     const note = callHook("session_start", {{ ...base(ctx), is_subagent: isSubagent(ctx) }});
     if (note) startupNotes.set(sid, note);
+  }});
+  pi.on("session_compact", async (ev: any, ctx: any) => {{
+    const sid = sessionId(ctx);
+    const id = ev.compactionEntry?.id;
+    if (id && compacted.get(sid)?.id === id) return;
+    const note = callHook("post_compact", {{ ...base(ctx), is_subagent: isSubagent(ctx) }});
+    if (!note) return;
+    startupNotes.delete(sid);
+    compacted.set(sid, {{ id, note }});
+    pi.sendMessage({{ customType: "tbrain", content: note, display: false }}, {{ triggerTurn: false }});
+  }});
+  // While running, Pi flushes triggerTurn:false at turn_end, after the next request or retry.
+  pi.on("context", (ev: any, ctx: any) => {{
+    const pending = compacted.get(sessionId(ctx));
+    if (!pending?.note) return;
+    const content = pending.note;
+    pending.note = "";
+    if (ev.messages.some((m: any) => m.customType === "tbrain" && m.content === content)) return;
+    const message = {{ role: "custom", customType: "tbrain", content, display: false, timestamp: Date.now() }};
+    return {{ messages: [...ev.messages, message] }};
   }});
   pi.on("before_agent_start", async (ev: any, ctx: any) => {{
     if (ev?.messageType !== "user") return;

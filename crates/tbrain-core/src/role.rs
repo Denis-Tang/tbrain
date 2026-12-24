@@ -32,6 +32,10 @@ pub fn role_and_caller(host: Option<&str>, payload: &Value, policy: &RolePolicy)
     (role, caller)
 }
 
+pub(crate) fn is_antigravity(host: &str) -> bool {
+    host.eq_ignore_ascii_case("antigravity") || host.eq_ignore_ascii_case("agy")
+}
+
 fn detect_role_with(
     host: &str,
     payload: &Value,
@@ -60,6 +64,19 @@ fn detect_role_with(
     }
 
     // Layer 2: non-interactive / subagent payload markers
+    if is_antigravity(host) {
+        let root = payload["rootConversationId"].as_str().unwrap_or_default().trim();
+        if !root.is_empty() && root != payload["conversationId"].as_str().unwrap_or_default().trim() {
+            return AgentRole::Worker { reason: "payload:rootConversationId".into() };
+        }
+        // A short-lived shell may already have broken the CLI's parent chain.
+        let cli = ["transcriptPath", "artifactDirectoryPath"].iter()
+            .filter_map(|key| payload[key].as_str())
+            .any(|path| path.split(['/', '\\']).any(|part| part.eq_ignore_ascii_case("antigravity-cli")));
+        if cli && std::env::var_os("CLAUDECODE").is_some() {
+            return AgentRole::Worker { reason: "env:CLAUDECODE".into() };
+        }
+    }
     if payload
         .get("ephemeral")
         .and_then(|v| v.as_bool())

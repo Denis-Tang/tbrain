@@ -173,6 +173,9 @@ mod tests {
         pre(17, "先别改");
         stop(18);
         assert_eq!(users(), ["继续", "继续", "继续", "先别改", "先别改", "先别改"]);
+        fs::remove_file(store.root.join(&store.load_index_meta().unwrap().sessions[0].raw_rel_path)).unwrap();
+        pre(19, "文件没了也要存");
+        assert_eq!(users(), ["文件没了也要存"]);
     }
 
     #[test]
@@ -303,7 +306,7 @@ fn handle_project_hook(
             let prompt = extract_prompt(payload);
             if !prompt.is_empty() && !is_host_notice(host, &prompt) {
                 let replay = event == "pre_invocation" && is_antigravity(host)
-                    && antigravity_replay(&store, &host_key, payload, &prompt)?;
+                    && antigravity_replay(&store, &host_key, payload, &prompt);
                 if !replay {
                     record_user(&prompt, now)?;
                 }
@@ -340,7 +343,7 @@ fn handle_project_hook(
         }
         "stop" | "session_end" => {
             if is_antigravity(host) {
-                if let Some(session) = antigravity_session(&store, &host_key)? {
+                if let Some(session) = antigravity_session(&store, &host_key) {
                     for (text, at) in unrecorded_antigravity_messages(&session, payload).unwrap_or_default() {
                         record_user(&text, at)?;
                     }
@@ -769,26 +772,25 @@ fn extract_transcript_path(payload: &Value) -> Option<String> {
     None
 }
 
-fn antigravity_session(store: &ProjectStore, host_key: &str) -> Result<Option<crate::storage::ParsedSession>> {
-    let state = store.load_active_state()?;
-    let Some(rec) = state.by_host_key.get(host_key) else {
-        return Ok(None);
-    };
-    Ok(Some(crate::storage::read_and_parse_session(&store.root.join(&rec.session_rel_path))?))
+/// None also when it cannot be read: storing the words comes before checking for replays.
+fn antigravity_session(store: &ProjectStore, host_key: &str) -> Option<crate::storage::ParsedSession> {
+    let state = store.load_active_state().ok()?;
+    let rec = state.by_host_key.get(host_key)?;
+    crate::storage::read_and_parse_session(&store.root.join(&rec.session_rel_path)).ok()
 }
 
-fn antigravity_replay(store: &ProjectStore, host_key: &str, payload: &Value, prompt: &str) -> Result<bool> {
-    let Some(session) = antigravity_session(store, host_key)? else {
-        return Ok(false);
+fn antigravity_replay(store: &ProjectStore, host_key: &str, payload: &Value, prompt: &str) -> bool {
+    let Some(session) = antigravity_session(store, host_key) else {
+        return false;
     };
     // A wake-up can repeat the original prompt even after the user added more mid-run.
     let key = collapse_whitespace(prompt);
     if !session.blocks.iter().rev().any(|b| b.role == "user" && collapse_whitespace(&b.content) == key) {
-        return Ok(false);
+        return false;
     }
     // A real repeat may not be on disk yet. Stop will pick it up before storing the reply.
-    Ok(unrecorded_antigravity_messages(&session, payload)
-        .is_some_and(|missing| !missing.iter().any(|(text, _)| collapse_whitespace(text) == key)))
+    unrecorded_antigravity_messages(&session, payload)
+        .is_some_and(|missing| !missing.iter().any(|(text, _)| collapse_whitespace(text) == key))
 }
 
 /// None means no readable transcript, so PreInvocation must keep the prompt.

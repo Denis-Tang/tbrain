@@ -613,6 +613,8 @@ fn one_damaged_decision_does_not_take_the_others_down() {
     assert_eq!(ids, ["R1", "R2", "R3"]);
     let error = format!("{:#}", reindex(&fx.store, Mode::Check).err().unwrap());
     assert!(error.contains(path.file_name().unwrap().to_str().unwrap()), "{error}");
+    // The damaged line held R4: a new rule must not take its number.
+    assert_eq!(fx.add("b", "继续", "继续推进", RuleLevel::Constraint).id, "R5");
 }
 
 /// Damages the decision line of `session` that holds `needle` and loses the index.
@@ -862,6 +864,49 @@ fn a_session_file_moved_or_deleted_by_hand_does_not_lose_later_words() {
     fs::remove_file(&moved).unwrap();
     fx.say("a", "第三句");
     assert_eq!(words(&fx.store.root.join(session_path(&fx, "a"))), ["第三句"]);
+}
+
+#[test]
+fn search_and_evidence_survive_a_session_file_moved_or_deleted_in_an_editor() {
+    use tbrain_core::search::{search_memory, SearchRequest};
+    let fx = fixture();
+    three_constraints(&fx);
+    fx.say("b", "另一场也提到外部 API");
+    let hits = || search_memory(&fx.store, &SearchRequest { query: "外部 API".into(), ..Default::default() }).unwrap().hits.len();
+    assert_eq!(hits(), 2);
+    let before = fx.startup("c");
+    let old = fx.store.root.join(session_path(&fx, "a"));
+    let moved = fx.store.root.join("sessions/归档").join(old.file_name().unwrap());
+    fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    fs::rename(&old, &moved).unwrap();
+    assert_eq!(hits(), 2);
+    let rules = |note: &str| note.lines().filter(|l| l.starts_with("- R") || l.contains("原话：")).map(str::to_string).collect::<Vec<_>>();
+    assert_eq!(rules(&fx.startup("d")), rules(&before), "the user's words are found in the new folder");
+    fs::remove_file(&moved).unwrap();
+    assert_eq!(hits(), 1);
+    let note = fx.startup("e");
+    assert!(note.contains("- R1 v1") && note.contains("只剩这一段") && !note.contains("原话无法读取"), "{note}");
+    assert!(reindex(&fx.store, Mode::Check).unwrap().differences.is_empty());
+}
+
+#[test]
+#[cfg(windows)]
+fn an_index_that_cannot_be_read_does_not_look_like_withdrawn_rules() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut fx = fixture();
+    fx.cfg.role_policy.ignore_subprocesses = false;
+    let mut meta = fx.store.load_index_meta().unwrap();
+    meta.rules.push(LongTermRule { id: "R8".into(), text: "离线".into(), source_ref: "old#U1".into(), ..Default::default() });
+    fx.store.write_index_and_meta(&meta).unwrap();
+    let hook = |event, text| {
+        let payload = serde_json::json!({"cwd": fx.cfg.projects[0].paths[0], "session_id": "a", "prompt": text});
+        tbrain_core::hook::handle_hook(&fx.cfg, "codex", event, &payload).unwrap().to_string()
+    };
+    assert!(hook("session_start", "").contains("R8"));
+    let lock = fs::OpenOptions::new().read(true).share_mode(0).open(fx.store.index_meta_path()).unwrap();
+    assert_eq!(hook("user_prompt", "第一句"), "{}");
+    drop(lock);
+    assert_eq!(hook("user_prompt", "第二句"), "{}");
 }
 
 #[test]

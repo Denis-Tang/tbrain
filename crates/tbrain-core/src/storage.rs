@@ -270,7 +270,7 @@ impl ProjectStore {
     /// Called under the project lock: it may write the index.
     pub fn ensure_initialized(&self) -> Result<()> {
         fs::create_dir_all(self.root.join("sessions"))?;
-        // The hook calls this before it has stored the user's words.
+        // Called before the user's words are stored: a busy index must not stop that.
         let _ = self.refresh_index();
         Ok(())
     }
@@ -315,8 +315,12 @@ impl ProjectStore {
             return Ok((crate::reindex::rebuild(self, IndexMeta::default())?, false));
         };
         let listed = meta.sessions.len() + meta.damaged.iter().filter(|d| d.whole_file).count();
-        if !stale && crate::reindex::session_files(self, true)?.len() <= listed {
-            return Ok((meta, true));
+        if !stale {
+            // Both ways: files that are not listed, and files deleted or moved in an editor.
+            let files: HashSet<_> = crate::reindex::session_files(self, true)?.into_iter().collect();
+            if files.len() <= listed && meta.sessions.iter().all(|s| files.contains(&self.root.join(&s.raw_rel_path))) {
+                return Ok((meta, true));
+            }
         }
         Ok((crate::reindex::rebuild(self, meta)?, false))
     }
@@ -677,11 +681,16 @@ impl ProjectStore {
             None if relative == "INDEX.md" => root,
             _ => return Err(anyhow!("无效的记忆路径: {relative}")),
         };
-        let path = self
-            .root
-            .join(relative)
-            .canonicalize()
-            .with_context(|| format!("记忆文件不存在: {relative}"))?;
+        let mut path = self.root.join(relative);
+        if !path.is_file() {
+            // Moved in an editor: older references still name the previous folder.
+            let mut files = crate::reindex::session_files(self, true)?;
+            files.retain(|p| p.file_name() == path.file_name());
+            if files.len() == 1 {
+                path = files.remove(0);
+            }
+        }
+        let path = path.canonicalize().with_context(|| format!("记忆文件不存在: {relative}"))?;
         if !path.starts_with(base) || !path.is_file() {
             return Err(anyhow!("无效的记忆文件: {relative}"));
         }

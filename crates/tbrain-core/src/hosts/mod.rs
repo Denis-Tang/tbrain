@@ -340,8 +340,11 @@ export default function (pi: any) {{
     const pending = compacted.get(sessionId(ctx));
     if (!pending?.note) return;
     const content = pending.note;
-    pending.note = "";
-    if (ev.messages.some((m: any) => m.customType === "tbrain" && m.content === content)) return;
+    // A failed request is retried before the message is flushed, so repeat it until it is there.
+    if (ev.messages.some((m: any) => m.customType === "tbrain" && m.content === content)) {{
+      pending.note = "";
+      return;
+    }}
     const message = {{ role: "custom", customType: "tbrain", content, display: false, timestamp: Date.now() }};
     return {{ messages: [...ev.messages, message] }};
   }});

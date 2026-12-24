@@ -168,13 +168,22 @@ mod tests {
         pre(14, "先别改");
         stop(15);
         assert_eq!(users(), ["继续", "继续", "继续", "先别改"]);
+        // The log cuts long messages; what the hook was given is whole.
+        let long = format!("{}最后一条要求", "很长的话".repeat(100));
+        let cut = long.chars().take(300).collect::<String>();
+        for minute in [30, 32] {
+            say(minute, &cut);
+            pre(minute, &long);
+            stop(minute + 1);
+        }
+        assert_eq!(users()[4..], [long.clone(), long.clone()]);
         fs::remove_file(&log).unwrap();
-        pre(16, "先别改");
-        pre(17, "先别改");
-        stop(18);
-        assert_eq!(users(), ["继续", "继续", "继续", "先别改", "先别改", "先别改"]);
+        pre(36, "先别改");
+        pre(37, "先别改");
+        stop(38);
+        assert_eq!(users()[6..], ["先别改", "先别改"]);
         fs::remove_file(store.root.join(&store.load_index_meta().unwrap().sessions[0].raw_rel_path)).unwrap();
-        pre(19, "文件没了也要存");
+        pre(39, "文件没了也要存");
         assert_eq!(users(), ["文件没了也要存"]);
     }
 
@@ -281,7 +290,6 @@ fn handle_project_hook(
     let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
     let store = ProjectStore::new(&cfg.memory_root, &project.id, &project.name);
     let _guard = store.lock()?;
-    store.ensure_initialized()?;
     let now = extract_event_timestamp(payload).unwrap_or_else(Utc::now);
     // Whichever write first creates the session records the worktree it runs in.
     let origin = crate::gitinfo::worktree_of(Path::new(cwd));
@@ -295,6 +303,12 @@ fn handle_project_hook(
         Ok(())
     };
 
+    // None when it cannot be read: storing the words comes before checking for replays.
+    let read_open_session = || {
+        let rec = store.open_session(host, &host_session_id, now, origin.as_ref()).ok()?;
+        crate::storage::read_and_parse_session(&store.root.join(&rec.session_rel_path)).ok()
+    };
+
     match event {
         "session_start" | "post_compact" => {
             // Also after compaction: the earlier constraints may have left the context.
@@ -306,7 +320,7 @@ fn handle_project_hook(
             let prompt = extract_prompt(payload);
             if !prompt.is_empty() && !is_host_notice(host, &prompt) {
                 let replay = event == "pre_invocation" && is_antigravity(host)
-                    && antigravity_replay(&store, &host_key, payload, &prompt);
+                    && read_open_session().is_some_and(|session| antigravity_replay(&session, payload, &prompt));
                 if !replay {
                     record_user(&prompt, now)?;
                 }
@@ -321,7 +335,8 @@ fn handle_project_hook(
             let context = match &rec.seen_rules {
                 None => return deliver_startup(&store, project, rec, worktree.as_deref()),
                 Some(seen) => {
-                    let meta = store.load_index_meta()?;
+                    // Rules kept only in the index would look withdrawn while it cannot be read.
+                    let Ok(meta) = store.index_for_update() else { return Ok((String::new(), None)) };
                     let (changes, now_seen) =
                         render_rule_changes(&store, project, &meta, seen, worktree.as_deref(), false);
                     if !changes.is_empty() {
@@ -343,7 +358,7 @@ fn handle_project_hook(
         }
         "stop" | "session_end" => {
             if is_antigravity(host) {
-                if let Some(session) = antigravity_session(&store, &host_key) {
+                if let Some(session) = read_open_session() {
                     for (text, at) in unrecorded_antigravity_messages(&session, payload).unwrap_or_default() {
                         record_user(&text, at)?;
                     }
@@ -772,25 +787,20 @@ fn extract_transcript_path(payload: &Value) -> Option<String> {
     None
 }
 
-/// None also when it cannot be read: storing the words comes before checking for replays.
-fn antigravity_session(store: &ProjectStore, host_key: &str) -> Option<crate::storage::ParsedSession> {
-    let state = store.load_active_state().ok()?;
-    let rec = state.by_host_key.get(host_key)?;
-    crate::storage::read_and_parse_session(&store.root.join(&rec.session_rel_path)).ok()
-}
-
-fn antigravity_replay(store: &ProjectStore, host_key: &str, payload: &Value, prompt: &str) -> bool {
-    let Some(session) = antigravity_session(store, host_key) else {
-        return false;
-    };
+fn antigravity_replay(session: &crate::storage::ParsedSession, payload: &Value, prompt: &str) -> bool {
     // A wake-up can repeat the original prompt even after the user added more mid-run.
     let key = collapse_whitespace(prompt);
     if !session.blocks.iter().rev().any(|b| b.role == "user" && collapse_whitespace(&b.content) == key) {
         return false;
     }
     // A real repeat may not be on disk yet. Stop will pick it up before storing the reply.
-    unrecorded_antigravity_messages(&session, payload)
-        .is_some_and(|missing| !missing.iter().any(|(text, _)| collapse_whitespace(text) == key))
+    unrecorded_antigravity_messages(session, payload)
+        .is_some_and(|missing| !missing.iter().any(|(text, _)| message_key(text) == message_key(prompt)))
+}
+
+/// The log may cut long messages short, so only the beginning is compared.
+fn message_key(text: &str) -> String {
+    collapse_whitespace(text).chars().take(200).collect()
 }
 
 /// None means no readable transcript, so PreInvocation must keep the prompt.
@@ -807,11 +817,10 @@ fn unrecorded_antigravity_messages(
         .and_then(|at| parse_flexible_timestamp(&session.blocks[at].timestamp))
         // The first message is written down a moment after it was sent.
         .or_else(|| parse_flexible_timestamp(&session.started_at).map(|t| t - chrono::Duration::seconds(5)));
-    let key = |text: &str| collapse_whitespace(text).chars().take(200).collect::<String>();
     let mut stored: Vec<String> = session.blocks[replied.map_or(0, |at| at + 1)..]
         .iter()
         .filter(|b| b.role == "user")
-        .map(|b| key(&b.content))
+        .map(|b| message_key(&b.content))
         .collect();
     let mut missing = Vec::new();
     for line in String::from_utf8_lossy(&raw).lines().filter(|l| l.contains("USER_INPUT")) {
@@ -829,7 +838,7 @@ fn unrecorded_antigravity_messages(
         if text.is_empty() {
             continue;
         }
-        match stored.iter().position(|known| *known == key(text)) {
+        match stored.iter().position(|known| *known == message_key(text)) {
             Some(known) => drop(stored.remove(known)),
             None => missing.push((text.to_string(), at)),
         }

@@ -103,6 +103,10 @@ fn scan(store: &ProjectStore, meta: &mut IndexMeta, report: &mut Report, lenient
             damaged.push(Damage { file, rules: Vec::new(), whole_file: true });
         } else if let Some((_, i)) = known {
             let entry = &mut meta.sessions[*i];
+            if entry.raw_rel_path.replace('\\', "/") != file {
+                report.differences.push(format!("会话文件已挪动 {}", session.session_id));
+                entry.raw_rel_path = file;
+            }
             if is_default_session_title(&entry.title) && !is_default_session_title(&session.title) {
                 report.differences.push(format!("索引缺少会话标题 {}", session.session_id));
                 entry.title = session.title;
@@ -113,6 +117,13 @@ fn scan(store: &ProjectStore, meta: &mut IndexMeta, report: &mut Report, lenient
             meta.sessions.push(session.index_entry(file));
         }
     }
+    meta.sessions.retain(|s| {
+        let kept = store.root.join(&s.raw_rel_path).is_file();
+        if !kept {
+            report.differences.push(format!("会话文件已不在 {}", s.session_id));
+        }
+        kept
+    });
     report.differences.sort();
     let extra = store.root.join("decisions.md");
     if extra.try_exists()? {

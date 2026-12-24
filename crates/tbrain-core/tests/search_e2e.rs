@@ -845,14 +845,12 @@ fn read_stem_fallback_reports_candidates_when_ambiguous() {
     let (_, store) = recall_fixture(tmp.path());
     let at = parse_flexible_timestamp("2026-12-05").unwrap();
     store.append_message("pi", "s1", "user", "第一条", at).unwrap();
-    let mut meta = store.load_index_meta().unwrap();
-    let first = meta.sessions[0].clone();
+    let first = store.load_index_meta().unwrap().sessions[0].clone();
     let stem = first.session_id.clone();
-    let mut twin = first.clone();
-    twin.session_id = format!("{stem}-legacy");
-    twin.raw_rel_path = format!("sessions/2026-11/{stem}.md");
-    meta.sessions.push(twin);
-    store.write_index_and_meta(&meta).unwrap();
+    let raw = fs::read_to_string(store.root.join(&first.raw_rel_path)).unwrap();
+    let twin = store.root.join(format!("sessions/2026-11/{stem}.md"));
+    fs::create_dir_all(twin.parent().unwrap()).unwrap();
+    fs::write(twin, raw.replace(&stem, &format!("{stem}-legacy"))).unwrap();
 
     let err = read_memory(&store, &ReadRequest { target: format!("sessions/{stem}.md"), ..Default::default() })
         .unwrap_err()

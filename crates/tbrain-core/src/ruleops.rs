@@ -356,7 +356,8 @@ pub const EXCERPT_CHARS: usize = 300;
 /// Returns the text and whether it was cut.
 pub fn evidence_excerpt(store: &ProjectStore, rule: &LongTermRule, limit: usize) -> (String, bool) {
     let Ok(block) = store.cited_user_block(&rule.source_ref) else {
-        return ("（原话无法读取）".into(), false);
+        let left = rule.quote.as_deref().map(collapse_whitespace).filter(|q| !q.is_empty());
+        return (left.map_or("（原话无法读取）".into(), |q| format!("{q}（原会话读不到了，只剩这一段）")), false);
     };
     let text: Vec<char> = collapse_whitespace(&block.content).chars().collect();
     if text.len() <= limit {

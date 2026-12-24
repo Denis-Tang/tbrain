@@ -91,7 +91,10 @@ for (const child of [false, true]) {
     const request = async messages => (await emit("context", {messages}))?.messages ?? messages;
     const first = await request(reason === "manual" ? [saved] : [{role:"user", content:"补充"}]);
     assert.equal(first.filter(m => m.customType === "tbrain" && m.content === msg.content).length, 1, reason);
+    // The first request fails and is sent again before Pi has flushed the message.
+    if (reason !== "manual") assert.deepEqual(await request([{role:"user", content:"补充"}]), first);
     assert.deepEqual(await request([saved]), [saved]);
+    assert.deepEqual(await request([]), []);
   }
 }
 "#, |store| assert_eq!(store.load_index_meta().unwrap().sessions.len(), 1));

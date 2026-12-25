@@ -1,0 +1,361 @@
+{
+  "edge": {
+    "plan": {
+      "seed": 98213,
+      "model": "openai/gpt-5.6-luna",
+      "exe": "07ff0e3890fdeb4f68f14c73b1617dfb8e59eb377cf5889f87a1bb40bf33691e",
+      "hashes": {
+        "bench_edge.py": "10233859f1ac2bd42898c56b6f9e66da9c8056b6edfca1582979da9b77170ac5",
+        "edge_cases_zh.py": "562cf6c829373c42ea38e85b87ac45897893e5cb6449399148444f52d65c0ccb",
+        "edge_delivery.md": "6ee7bb72e1e649b1cdcb75144664169a3ffa1d6d33fd31212d223e1f77008e78",
+        "bench_delivery.py": "e7bd72f693935fedc772178ba50b0894e63f63dbc20cc4beb751f2322314d44c",
+        "bench_views.py": "280e0d039d382488d57fccfa7339d8c6846712fa117941b88a37387d2a92d917",
+        "bench_ruler.py": "e9d4190235cd16f75355671e92c2c83cc6ba0b260be4334221f3935a0e8715a7",
+        "bench_concordance.py": "138ccd764ee6219b758a13fc8a0ad8fa2398deabda16eecefc4ea2ca25020b2b",
+        "score_ruler.py": "5dddd5fa7a1dd32b7a2b4cd506ab831f868f55bdbda858bcbe6b69cd215c2576",
+        "cases.json": "20a526cb3a57740fe2e0204db08cb1f2c364487449265c22b26cfa6ffcad7e2b",
+        "gold.json": "b40cbe29b675d9964f5767d94a3bb7a51c77a9f253fde5a2438d59fde1f7dde8",
+        "checks.json": "28bd2399a1f7ad1b210372a694f836fa0fa5e2e99ac2f5ccbf716ad92e804582"
+      }
+    },
+    "checks": {
+      "A": {
+        "full": 10,
+        "answerable": 5,
+        "chars": 8130,
+        "est_tokens": 7020,
+        "fragments": 32
+      },
+      "B": {
+        "full": 21,
+        "answerable": 16,
+        "chars": 7779,
+        "est_tokens": 6576,
+        "fragments": 71
+      },
+      "C": {
+        "full": 18,
+        "answerable": 14,
+        "chars": 7723,
+        "est_tokens": 6633,
+        "fragments": 70
+      }
+    },
+    "audit": {
+      "A": {
+        "verified_ranges": 32,
+        "named_positive": 7,
+        "named_positive_identity_visible": 7,
+        "correct_but_identity_absent": 0,
+        "identical_pair": 11,
+        "both_correct": 5,
+        "positive_contains_target": 5,
+        "negative_contains_target": 5,
+        "rejected_despite_target": 5
+      },
+      "B": {
+        "verified_ranges": 71,
+        "named_positive": 7,
+        "named_positive_identity_visible": 5,
+        "correct_but_identity_absent": 2,
+        "identical_pair": 0,
+        "both_correct": 9,
+        "positive_contains_target": 16,
+        "negative_contains_target": 8,
+        "rejected_despite_target": 6
+      },
+      "C": {
+        "verified_ranges": 70,
+        "named_positive": 7,
+        "named_positive_identity_visible": 6,
+        "correct_but_identity_absent": 1,
+        "identical_pair": 1,
+        "both_correct": 12,
+        "positive_contains_target": 14,
+        "negative_contains_target": 6,
+        "rejected_despite_target": 6
+      }
+    },
+    "summary": {
+      "A": {
+        "correct": 16,
+        "groups": {
+          "missing": {
+            "n": 16,
+            "correct": 11,
+            "unknown": 11
+          },
+          "value": {
+            "n": 16,
+            "correct": 5,
+            "unknown": 4,
+            "full": 5,
+            "full_correct": 5,
+            "pool_full": 16
+          }
+        },
+        "empty": 0,
+        "tokens": 11660
+      },
+      "B": {
+        "correct": 25,
+        "groups": {
+          "missing": {
+            "n": 16,
+            "correct": 9,
+            "unknown": 9
+          },
+          "value": {
+            "n": 16,
+            "correct": 16,
+            "unknown": 0,
+            "full": 16,
+            "full_correct": 16,
+            "pool_full": 16
+          }
+        },
+        "empty": 0,
+        "tokens": 11216
+      },
+      "C": {
+        "correct": 26,
+        "groups": {
+          "missing": {
+            "n": 16,
+            "correct": 12,
+            "unknown": 12
+          },
+          "value": {
+            "n": 16,
+            "correct": 14,
+            "unknown": 1,
+            "full": 14,
+            "full_correct": 14,
+            "pool_full": 16
+          }
+        },
+        "empty": 0,
+        "tokens": 11273
+      },
+      "BA": {
+        "win_loss_tie": [
+          12,
+          3,
+          17
+        ],
+        "p": 0.03515625,
+        "cluster": [
+          16,
+          0.0332031,
+          [
+            9.38,
+            46.88
+          ]
+        ]
+      },
+      "CA": {
+        "win_loss_tie": [
+          11,
+          1,
+          20
+        ],
+        "p": 0.00634765625,
+        "cluster": [
+          16,
+          0.0175781,
+          [
+            12.5,
+            50.0
+          ]
+        ]
+      },
+      "holm": {
+        "C": 0.012695,
+        "B": 0.035156
+      },
+      "cluster_holm": {
+        "C": 0.035156,
+        "B": 0.035156
+      }
+    }
+  },
+  "delivery": {
+    "plan": {
+      "seed": 19358,
+      "model": "openai/gpt-5.6-luna",
+      "hashes": {
+        "bench_delivery.py": "e7bd72f693935fedc772178ba50b0894e63f63dbc20cc4beb751f2322314d44c",
+        "delivery.md": "07c27feb94ae66ec2ed2ffbeef21a6147a3e2464b9301afdf4db75b3e6b82a56",
+        "bench_views.py": "280e0d039d382488d57fccfa7339d8c6846712fa117941b88a37387d2a92d917",
+        "bench_ruler.py": "e9d4190235cd16f75355671e92c2c83cc6ba0b260be4334221f3935a0e8715a7",
+        "bench_concordance.py": "138ccd764ee6219b758a13fc8a0ad8fa2398deabda16eecefc4ea2ca25020b2b",
+        "score_ruler.py": "5dddd5fa7a1dd32b7a2b4cd506ab831f868f55bdbda858bcbe6b69cd215c2576",
+        "cases.json": "6a43e3543deb7ede8e1304b94f652221f3f3a11480c2fb3637e8ee6be204e7f8",
+        "gold.json": "31dd5118cc2a34470942371307a15e68295962ab5cf0d65d31386d7bade4269a",
+        "checks.json": "3c38ec253c449b001618944ea1dc59dd6ba672229540930bc625b124e8e6e054"
+      }
+    },
+    "checks": {
+      "cached_windows": 11069,
+      "unique": 11027,
+      "full": 10200,
+      "partial_evidence": 8,
+      "all_evidence": 190,
+      "evidence_missing": 21,
+      "A_rows": 3831,
+      "A_changed": 0,
+      "B_rows": 3831,
+      "B_changed": 122,
+      "C_rows": 3717,
+      "C_changed": 119,
+      "empty_or_repeat": 42
+    },
+    "audit": {
+      "user_windows": 10673,
+      "user_cut": 475,
+      "user_cut_le240": 68,
+      "tasks_with_user_cut": 83,
+      "labelled_user_cut": 8,
+      "tasks_with_labelled_user_cut": 8,
+      "raw_unbounded_header_prefix_6000_all_labels": 64,
+      "raw_unbounded_header_prefix_32000_all_labels": 67,
+      "update_n": 43,
+      "update_labeled_literal": 36,
+      "update_last_label_literal": 35,
+      "update_user_raw_literal": 43,
+      "update_user_pool_literal": 43,
+      "update_user_A_literal": 43,
+      "update_user_B_literal": 43,
+      "update_user_C_literal": 43,
+      "days_difference_present": 30,
+      "two_dates": 29,
+      "two_dates_match": 24
+    },
+    "summary": {
+      "A": {
+        "correct": 63,
+        "groups": {
+          "days": {
+            "n": 44,
+            "correct": 21,
+            "unknown": 8,
+            "full": 34,
+            "full_correct": 15,
+            "pool_full": 37
+          },
+          "missing": {
+            "n": 35,
+            "correct": 24,
+            "unknown": 24
+          },
+          "update": {
+            "n": 43,
+            "correct": 18,
+            "unknown": 7,
+            "full": 30,
+            "full_correct": 12,
+            "pool_full": 30
+          }
+        },
+        "empty": 0,
+        "tokens": 245708
+      },
+      "B": {
+        "correct": 67,
+        "groups": {
+          "days": {
+            "n": 44,
+            "correct": 22,
+            "unknown": 6,
+            "full": 34,
+            "full_correct": 15,
+            "pool_full": 37
+          },
+          "missing": {
+            "n": 35,
+            "correct": 27,
+            "unknown": 27
+          },
+          "update": {
+            "n": 43,
+            "correct": 18,
+            "unknown": 7,
+            "full": 30,
+            "full_correct": 12,
+            "pool_full": 30
+          }
+        },
+        "empty": 0,
+        "tokens": 245559
+      },
+      "C": {
+        "correct": 67,
+        "groups": {
+          "days": {
+            "n": 44,
+            "correct": 17,
+            "unknown": 13,
+            "full": 35,
+            "full_correct": 16,
+            "pool_full": 37
+          },
+          "missing": {
+            "n": 35,
+            "correct": 28,
+            "unknown": 28
+          },
+          "update": {
+            "n": 43,
+            "correct": 22,
+            "unknown": 3,
+            "full": 28,
+            "full_correct": 14,
+            "pool_full": 30
+          }
+        },
+        "empty": 0,
+        "tokens": 242473
+      },
+      "BA": {
+        "win_loss_tie": [
+          14,
+          10,
+          98
+        ],
+        "p": 0.5412561893463135,
+        "cluster": [
+          35,
+          0.526207,
+          [
+            -4.31,
+            10.62
+          ]
+        ]
+      },
+      "CA": {
+        "win_loss_tie": [
+          14,
+          10,
+          98
+        ],
+        "p": 0.5412561893463135,
+        "cluster": [
+          35,
+          0.5098877,
+          [
+            -4.0,
+            10.19
+          ]
+        ]
+      },
+      "holm": {
+        "B": 1.0,
+        "C": 1.0
+      },
+      "cluster_holm": {
+        "C": 1.0,
+        "B": 1.0
+      }
+    }
+  }
+}

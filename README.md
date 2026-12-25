@@ -8,6 +8,7 @@
   <p>默认零大模型依赖 · 原话块只存不改 · 规则带出处校验 · Hook 跳过子任务归档</p>
 
   <p>
+    <a href="Cargo.toml"><img src="https://img.shields.io/badge/main-2.8.1-2563eb?style=flat-square" alt="main 源码 2.8.1"></a>
     <a href="https://github.com/Denis-Tang/tbrain/releases/tag/v2.4.0"><img src="https://img.shields.io/badge/Release-v2.4.0-0F4D92?style=flat-square" alt="Release v2.4.0"></a>
     <img src="https://img.shields.io/badge/Engine-Pure%20Rust-1E293B?style=flat-square&logo=rust&logoColor=white" alt="Pure Rust">
     <img src="https://img.shields.io/badge/Platform-Windows%20x64-3775BA?style=flat-square" alt="Windows x64">
@@ -28,9 +29,17 @@
 
 ## Overview | 产品介绍
 
+> **版本说明：** 本页介绍 `main` 分支的 **2.8.1 源码**。GitHub 最新公开安装包仍为 [v2.4.0](https://github.com/Denis-Tang/tbrain/releases/tag/v2.4.0)，使用该安装包请看 [v2.4.0 使用说明](https://github.com/Denis-Tang/tbrain/blob/v2.4.0/README.md)。要使用下列新功能，请[从源码构建](#build-from-source)。
+
 Tbrain 是一款面向多会话编程开发者的本地记忆工具，挂载在 Claude Code、Codex、Antigravity、Pi、DSH 的标准 Hook 上，解决编程 Agent 跨会话失忆、摘要失真和记忆污染问题。
 
 通过纯 Rust 确定性存储、BM25 检索与规则出处校验，你可以在不接入任何外部大模型、不配置 API 密钥的情况下，把主会话原话与长期约束稳定带进每一次新会话。
+
+### 从 v2.4.0 到 2.8.1，使用上有什么变化？
+
+- **新会话先看现行约束。** 2.7 起移除后台 Dreaming，不再每轮推送历史片段。Agent 通过 `tbrain flag` 引用原话记录变更，需要背景时再搜索。[规则如何生效](docs/MEMORY_RULES.md)
+- **搜索先看你说过什么。** 2.8 起按单条消息展示，用户原话排在助手回复之前。可以按[时间线](docs/TIMELINE.md)查找；[本地向量模型](docs/VECTOR.md)仅作可选兜底。
+- **压缩上下文后恢复约束。** 2.8.1 还处理了会话文件被移动或删除时，搜索和规则引用找不到已保存原话的问题。这里指已归档的内容，不是任意文件恢复工具。
 
 ### 为什么需要它？
 
@@ -64,7 +73,9 @@ Tbrain 是一款面向多会话编程开发者的本地记忆工具，挂载在 
 
 ![Tbrain 与常见记忆方案的机制对比](docs/figures/comparison_matrix.png)
 
-### 2. 评测结果
+### 2. 历史评测结果（v2.4）
+
+以下成绩不代表 2.8.1。当前版本已移除 Dreaming，历史推送回放也不衡量今天的按需搜索。评测方法和可运行的检查见 [bench/README.md](bench/README.md)。
 
 我们在冻结提交 `64f0306`（`tbrain.exe` SHA-256 前缀 `ef25fecb7e812aae`）上完成了 **4 个维度** 的系统评测：公开长记忆基准、对抗防污染专项、真实工程时间回放与大规模冷查询性能。主要计数与统计汇总已公开在 [`docs/eval/v24_summary.json`](docs/eval/v24_summary.json)，图表可由 [`docs/figures/make_figures.py`](docs/figures/make_figures.py) 一键重绘。
 
@@ -83,7 +94,7 @@ Tbrain 是一款面向多会话编程开发者的本地记忆工具，挂载在 
 
 - **强项（>80%）：** 对抗拒答 **96.0%**（历史没说过就不胡编）、单跳检索 **91.3%**（精准找回原话事实）、时间推理 **81.0%**（分清先后顺序）。这三项对应日常编程里最常遇到的“别忘了之前定过的规矩、别把旧方案当新的用”。
 - **短板（~50%）：** 多跳推理 **50.7%** 与开放推断 **50.0%** 需要把分散在多场会话里的线索拼在一起再联想，在不调用外部大模型做语义整理的前提下，纯关键词检索天然较弱。
-- **默认模式不掉分且零维护费：** V2.4 全量 1,986 题仅完成了开启 Dreaming 一组的完整盲判（无 Dreaming 全量批次当时因接口失败未完整判分）；在同二进制 100 题配对抽测中，**默认关闭 Dreaming 为 82/100（82.0%）**（开启为 79/100），平均每题带入约 **6,682 tokens** 记忆上下文（相比直接塞入全量原文省约 74%），且记忆写入与检索全程 **0 额外 LLM 费用**。
+- **默认模式只做了配对抽测：** V2.4 全量 1,986 题仅完成了开启 Dreaming 一组的完整盲判（无 Dreaming 全量批次当时因接口失败未完整判分）；在同二进制 100 题配对抽测中，**默认关闭 Dreaming 为 82/100（82.0%）**（开启为 79/100），平均每题带入约 **6,682 tokens** 记忆上下文（相比直接塞入全量原文省约 74%），且记忆写入与检索全程 **0 额外 LLM 费用**。
 
 > 查看内部历史版本回归对比、推送召回纯净度拆分、100 条真实输入盲审、Dreaming 消融实验与完整局限说明，请阅读 [完整评测报告（docs/BENCHMARKS.md）](docs/BENCHMARKS.md)。
 
@@ -93,11 +104,13 @@ Tbrain 是一款面向多会话编程开发者的本地记忆工具，挂载在 
 
 ### 1. 安装
 
-前往 [Release v2.4.0](https://github.com/Denis-Tang/tbrain/releases/tag/v2.4.0) 下载并运行 `Tbrain_2.4.0_x64-setup.exe`。
+**使用公开安装包**：前往 [Release v2.4.0](https://github.com/Denis-Tang/tbrain/releases/tag/v2.4.0) 下载 `Tbrain_2.4.0_x64-setup.exe`。安装后按 [v2.4.0 文档](https://github.com/Denis-Tang/tbrain/blob/v2.4.0/README.md) 操作。
 
 - 程序按当前用户安装到 `%LOCALAPPDATA%\Tbrain`（含桌面端与命令行 `tbrain.exe`），不需要管理员权限。
-- 安装包未购买商业代码签名证书，首次运行若触发 Windows 安全提示，点击 **更多信息 → 仍要运行**。
+- 安装包未使用商业代码签名证书。如遇 Windows 安全提示，请先核实下载来源。
 - 后续版本可在桌面端 **设置 → 关于** 中一键更新，更新过程经签名校验，不影响已有项目与记忆。
+
+**使用 2.8.1 源码**：按[构建说明](#build-from-source)生成桌面端与 CLI。下面的步骤和命令以源码版为准，不要混用旧版 CLI。
 
 ### 2. 接通 Agent
 
@@ -120,7 +133,8 @@ Tbrain 是一款面向多会话编程开发者的本地记忆工具，挂载在 
 常规开发中不需要手动干预：Hook 会在新会话启动和上下文压缩后注入当前的项目硬约束，之后只在规则变化时提示变化；历史原话不主动推送，由 Agent 按需搜索。需要主动检索或纠偏时，运行以下命令：
 
 ```powershell
-$tbrain = "$env:LOCALAPPDATA\Tbrain\tbrain.exe"
+# 对应下方源码构建目录；项目 ID、会话路径和原话请替换为实际值
+$tbrain = "$env:LOCALAPPDATA\tbrain-cargo-target\release\tbrain.exe"
 
 # 跨会话搜索原话与长期规则
 & $tbrain search --project Tbrain --query "推送阈值"
@@ -153,7 +167,7 @@ $tbrain = "$env:LOCALAPPDATA\Tbrain\tbrain.exe"
 
 ![Tbrain 本地记忆闭环架构](docs/figures/architecture.png)
 
-默认流程不调用任何外部大模型，全部数据留在本地磁盘。搜索以单条消息为单位，先放你的原话，再用剩下的篇幅放助手的回复，并写明命中几条、显示几条（见 [docs/SEARCH.md](docs/SEARCH.md)）。`tbrain flag` 把每次规则变化作为一条决定记录写进会话的变更区，`state/index_meta.json` 是由这些记录回放得到的当前规则；索引删掉或写坏了，会自动从会话文件重建。
+Tbrain 默认在本地存储、检索和校验证据，不额外调用外部大模型。注入或检索到的内容会进入宿主 Agent 的上下文；若宿主使用云端模型，这部分内容可能发送到云端。搜索以单条消息为单位，先放你的原话，再用剩下的篇幅放助手的回复，并写明命中几条、显示几条（见 [docs/SEARCH.md](docs/SEARCH.md)）。`tbrain flag` 把每次规则变化作为一条决定记录写进会话的变更区，`state/index_meta.json` 是由这些记录回放得到的当前规则；索引删掉或写坏了，会自动从会话文件重建。
 
 ---
 
@@ -161,6 +175,8 @@ $tbrain = "$env:LOCALAPPDATA\Tbrain\tbrain.exe"
 
 ```text
 Tbrain/
+├── AGENTS.md              # 开发入口，指向 agent.md 和 rules.md
+├── bench/                 # 评测脚本、样本清单和运行说明
 ├── crates/
 │   ├── tbrain-core/       # 存储、BM25 检索、规则写入与回放、Hook 注入
 │   ├── tbrain-cli/        # tbrain.exe：Agent Hook 入口与命令行工具
@@ -175,8 +191,13 @@ Tbrain/
 └── LICENSE                # Apache-2.0 协议
 ```
 
-<details>
-<summary><strong>展开从源码构建与发布命令</strong></summary>
+开发前请阅读[技术路线](agent.md)与[开发及验收规则](rules.md)。
+
+<a id="build-from-source"></a>
+
+### 从源码构建
+
+在已配置 Rust 和 Tauri 2 构建环境的 Windows 上，从仓库根目录执行：
 
 ```powershell
 # 本地测试与 Release 构建
@@ -184,6 +205,15 @@ $env:CARGO_TARGET_DIR = "$env:LOCALAPPDATA\tbrain-cargo-target"
 cargo test --workspace -j 4
 cargo build --workspace --release -j 4
 ```
+
+构建不会更新已安装的程序，也不会发布 GitHub Release。**启动桌面端可能把已接入的 Hook 指向同目录下的 `tbrain.exe`**，请在现有任务结束后再切换：
+
+```powershell
+& "$env:CARGO_TARGET_DIR\release\tbrain-desktop.exe"
+```
+
+<details>
+<summary><strong>维护者：构建安装包与发布</strong></summary>
 
 发布新版本时，先修改根目录 `Cargo.toml` 中的 `version`，再运行：
 
@@ -203,7 +233,10 @@ powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Notes "更新说�
 
 ## Roadmap | 开发计划
 
-2.7 起，记忆不再由后台模型整理，也不再每轮推送历史片段：规则由正在工作的 Agent 通过 `tbrain flag` 记录，Agent 按需搜索历史原话。后续计划按优先级推进：
+目标是让用户少重复要求，让已经纠正的问题少复发。以下是研究与验证计划，不是已交付功能：
+
+- [ ] **验证跨会话证据组合**：区分消息时间与事件时间，检查新旧决定冲突时能否找全证据、识别现行要求。
+- [ ] **评估原话渐进式披露**：在相同上下文预算下对比准确率、旧决定回流和额外开销，未证明有效前不采用。
 
 - [ ] **扩充真实回放评测（最高优先级）**：`bench/replay_flag_eval.py` 让全新的 Agent 处理真实用户消息，检查它是否正确记录规则；扩充场景、覆盖更多宿主，并对比“有无 Tbrain”的接手效果。
 - [ ] **补跑 V2 架构的 LongMemEval_S 公开基准**：在纯 Rust V2 引擎上完成 LongMemEval_S 评测并公开结果（早期 0.7.x Python 版成绩不混入 V2）。

@@ -1,0 +1,16 @@
+# These frozen studies hash source bytes. Windows checkouts must preserve LF.
+bench_docket.py text eol=lf
+bench_ruler.py text eol=lf
+score_ruler.py text eol=lf
+ruler_protocol.md text eol=lf
+ruler_concordance.md text eol=lf
+bench_concordance.py text eol=lf
+ruler_cost.py text eol=lf
+archive_views.* text eol=lf
+bench_views.py text eol=lf
+views_user_control.py text eol=lf
+bench_delivery.py text eol=lf
+delivery.md text eol=lf
+bench_edge.py text eol=lf
+edge_cases_zh.py text eol=lf
+edge_delivery.md text eol=lf

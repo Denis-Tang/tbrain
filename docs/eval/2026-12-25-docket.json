@@ -1,0 +1,156 @@
+{
+  "sources": {
+    "items": 500,
+    "ambiguous_8": 219,
+    "other_8": 182,
+    "first_unique_8": 623,
+    "ambiguous_16": 104,
+    "other_16": 84,
+    "ambiguous_32": 19,
+    "other_32": 15,
+    "ambiguous_64": 3,
+    "other_64": 2,
+    "ambiguous_full": 0,
+    "other_full": 0,
+    "questions": 428,
+    "gold": 842,
+    "window": 1175,
+    "extra_questions": 264,
+    "extra": 333,
+    "missing": 0,
+    "first_unique_16": 115,
+    "first_unique_32": 85,
+    "first_unique_64": 16,
+    "first_unique_full": 3
+  },
+  "run": {
+    "model": "openai/gpt-5.6-luna",
+    "binary": "07ff0e3890fdeb4f68f14c73b1617dfb8e59eb377cf5889f87a1bb40bf33691e",
+    "source": "44c46582ab170a9b2bdcc73321a6a12a400e139be107b9bb242837b3b0c71593",
+    "scores": {
+      "search": {
+        "n": 36,
+        "correct": 18,
+        "tokens": 31409,
+        "wins": 0,
+        "losses": 0,
+        "by_case": {
+          "absent": 6,
+          "explicit": 6,
+          "follow": 0,
+          "patch": 0,
+          "shared": 0,
+          "switch": 6
+        }
+      },
+      "literal": {
+        "n": 36,
+        "correct": 18,
+        "tokens": 8873,
+        "wins": 0,
+        "losses": 0,
+        "by_case": {
+          "absent": 6,
+          "explicit": 6,
+          "follow": 0,
+          "patch": 0,
+          "shared": 0,
+          "switch": 6
+        }
+      },
+      "thread": {
+        "n": 36,
+        "correct": 24,
+        "tokens": 9405,
+        "wins": 6,
+        "losses": 0,
+        "by_case": {
+          "absent": 6,
+          "explicit": 6,
+          "follow": 6,
+          "patch": 0,
+          "shared": 0,
+          "switch": 6
+        }
+      },
+      "pivot": {
+        "n": 36,
+        "correct": 36,
+        "tokens": 10158,
+        "wins": 18,
+        "losses": 0,
+        "by_case": {
+          "absent": 6,
+          "explicit": 6,
+          "follow": 6,
+          "patch": 6,
+          "shared": 6,
+          "switch": 6
+        }
+      }
+    }
+  },
+  "stress": {
+    "model": "openai/gpt-5.6-luna",
+    "binary": "07ff0e3890fdeb4f68f14c73b1617dfb8e59eb377cf5889f87a1bb40bf33691e",
+    "source": "9ec20b354438ffb0b71f70698946f27a2da3af984d290cdc3f91930a00efbd5b",
+    "scores": {
+      "search": {
+        "n": 30,
+        "correct": 18,
+        "tokens": 16146,
+        "wins": 0,
+        "losses": 0,
+        "by_case": {
+          "ambiguous": 6,
+          "files": 6,
+          "followup": 0,
+          "retracted": 6,
+          "supported": 0
+        }
+      },
+      "pivot": {
+        "n": 30,
+        "correct": 5,
+        "tokens": 7806,
+        "wins": 5,
+        "losses": 18,
+        "by_case": {
+          "ambiguous": 0,
+          "files": 0,
+          "followup": 0,
+          "retracted": 0,
+          "supported": 5
+        }
+      },
+      "patch": {
+        "n": 30,
+        "correct": 13,
+        "tokens": 7405,
+        "wins": 6,
+        "losses": 11,
+        "by_case": {
+          "ambiguous": 1,
+          "files": 6,
+          "followup": 0,
+          "retracted": 0,
+          "supported": 6
+        }
+      },
+      "dossier": {
+        "n": 30,
+        "correct": 24,
+        "tokens": 7776,
+        "wins": 12,
+        "losses": 6,
+        "by_case": {
+          "ambiguous": 0,
+          "files": 6,
+          "followup": 6,
+          "retracted": 6,
+          "supported": 6
+        }
+      }
+    }
+  }
+}

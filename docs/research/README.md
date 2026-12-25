@@ -14,6 +14,6 @@
 
 ## 复核环境
 
-专题中的绝对路径是当次宿主示例，换机须换成本地数据路径。使用 Python 3.11，成本与交付实验另需 `tiktoken` 和 `o200k_base`。原始数据和逐题回答未发布，只有本地保留这些材料才能逐题复算。`audit_docket.py` 只用标准库；其他冻结脚本导入的 `bench_subscription.PiChat` 位于 `bench/subscription` 的 `99d50548228c300ee53ddbb211b899c0841e293f:bench/bench_subscription.py`，用 `PYTHONPATH` 指向该版本所在的 `bench` 目录。离线判分不启动模型。使用 `score_delivery.py` 复核交付两组，勿用冻结原型有参数错误的 `score` 子命令。重新跑 `run` 会调用模型，不属于离线复核。
+专题中的绝对路径是当次宿主示例，换机须换成本地数据路径。使用 Python 3.11，成本与交付实验另需 `tiktoken` 和 `o200k_base`。原始数据和逐题回答未发布，只有本地保留这些材料才能逐题复算。`audit_docket.py` 只用标准库；其他冻结脚本导入的 [PiChat](../../bench/runner/bench_subscription.py) 已随本分支提供，来自 `bench/subscription` 的 `99d5054`，不需要另取分支。从仓库根目录设置 `$env:PYTHONPATH=(Resolve-Path bench/runner).Path`（PowerShell）或 `export PYTHONPATH=bench/runner`（Bash）。离线判分不启动模型。使用 `score_delivery.py` 复核交付两组，勿用冻结原型有参数错误的 `score` 子命令。重新跑 `run` 会调用模型，不属于离线复核。
 
 本分支从 `50ad7ae` 新建，不包含主工作区尚未提交的目录。合并时按专题文件名合并条目，不替换其他日志。

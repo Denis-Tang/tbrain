@@ -47,7 +47,7 @@ B 选 `/all` 57 次，用户 10 次、日期 2 次、最新 2 次、助手 1 次
 宿主数据 `D:/TbrainBench/ruler-1225/views/`；依赖系统 Node、Pi CLI 和前序研究的 `bench_subscription.PiChat`。在研究工作树运行以下命令只复核，不再调用模型：
 
 ```powershell
-$env:PYTHONPATH='D:/TbrainBench/det-1825/runner'
+$env:PYTHONPATH=(Resolve-Path bench/runner).Path
 $p='D:/TbrainBench/ruler-1225/views'
 python -B bench/bench_views.py score --out $p
 python -B bench/audit_views.py $p

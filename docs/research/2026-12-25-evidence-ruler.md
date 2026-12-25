@@ -62,7 +62,7 @@ A 拒答 11 题，D 拒答 3 题。在这批全可答题上组合有效，但拒
 本机原始档案及快照不进 Git。运行目录 `D:/TbrainBench/ruler-1225`，`trial/`、`concordance-02/`、`cost/` 各有计划、逐题回答、脱敏前汇总。`node.json`、`pip.json` 是当次公开接口快照；在线版本会变，按 [脱敏数据](../eval/2026-12-25-evidence-ruler.json) 的指纹核对。依赖 Python 3.11、`tiktoken`、系统 Node、Pi 命令行和 `bench_subscription.PiChat`（本次使用本机研究适配器）。复核既有结果不请求模型：
 
 ```powershell
-$env:PYTHONPATH='D:/TbrainBench/det-1825/runner'
+$env:PYTHONPATH=(Resolve-Path bench/runner).Path
 $env:PATH='C:/Program Files/nodejs;'+$env:PATH
 $p='D:/TbrainBench/ruler-1225'
 python -B bench/score_ruler.py "$p/trial"

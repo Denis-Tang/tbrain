@@ -464,6 +464,23 @@ fn the_program_finds_the_message_that_holds_the_quote() {
     assert!(error.contains("它在 U2"), "{error}");
 }
 
+#[test]
+fn a_repeated_quote_can_be_pinned_to_its_original_scope() {
+    let fx = fixture();
+    let first = fx.say("a", "正式版：日志保留七天，不含调试输出。");
+    fx.say("a", "预览版：日志保留七天，包含调试输出。");
+    let mut req = fx.req("a", RuleOp::Add);
+    req.title = Some("正式版日志保留范围".into());
+    req.level = Some(RuleLevel::Constraint);
+    req.scope = Some(RuleScope::Project);
+    req.quote = Some("日志保留七天".into());
+    req.block = Some("U1".into());
+    let rule = apply_rule_request(&fx.cfg, &req).unwrap().rule;
+    assert_eq!(rule.source_ref, format!("{}#U1", session_path(&fx, "a")));
+    assert_eq!(rule.evidence_at, Some(first));
+    assert_eq!(fx.store.cited_user_block(&rule.source_ref).unwrap().content, "正式版：日志保留七天，不含调试输出。");
+}
+
 // S22: finding older words must not become a way around the user.
 #[test]
 fn words_older_than_a_constraint_cannot_lift_it() {

@@ -1,0 +1,230 @@
+{
+  "date": "2026-12-25",
+  "model": "openai/gpt-5.6-luna",
+  "provenance": {
+    "branch": "bench/subscription",
+    "report_commit": "99d50548228c300ee53ddbb211b899c0841e293f",
+    "rules": "55f7056",
+    "beam": "f85b7b0",
+    "reference": "25ca66f",
+    "unflagged": "a3bbe50",
+    "repo": [
+      "627ff71",
+      "f5026f4"
+    ]
+  },
+  "preferences": {
+    "ask": {
+      "n": 100,
+      "followed": {
+        "mem0": 99,
+        "new": 79,
+        "none": 13,
+        "oracle": 96,
+        "v280": 70
+      },
+      "new_vs_v280_wlt": [
+        15,
+        6,
+        79
+      ]
+    },
+    "compact": {
+      "n": 40,
+      "followed": {
+        "new": 31,
+        "v280": 22
+      },
+      "new_vs_v280_wlt": [
+        9,
+        0,
+        31
+      ]
+    },
+    "v280": {
+      "chinese_passed_of_57": 45,
+      "drop_retired_of_20": 17,
+      "task_retired_of_20": 0
+    },
+    "new": {
+      "chinese_passed_of_57": 48,
+      "drop_retired_of_20": 20,
+      "task_retired_of_20": 0
+    }
+  },
+  "beam_500k": {
+    "conversations": 35,
+    "questions_per_type": 70,
+    "context_limit_chars": 32000,
+    "systems": {
+      "tbrain": {
+        "questions": 700,
+        "rubric_items": 1959,
+        "score_100": 65.1293,
+        "at_least_half": 504,
+        "estimated_memory_tokens": 6313.53,
+        "median_ms": 531.0,
+        "p95_ms": 984,
+        "ingest_seconds": 5046.9,
+        "by_type_100": {
+          "abstention": 64.2857,
+          "contradiction_resolution": 59.1071,
+          "event_ordering": 45.7439,
+          "information_extraction": 80.9167,
+          "instruction_following": 65.1786,
+          "knowledge_update": 60.7143,
+          "multi_session_reasoning": 65.2857,
+          "preference_following": 93.75,
+          "summarization": 69.0495,
+          "temporal_reasoning": 47.2619
+        },
+        "exploratory_excluding_abstention_100": 65.2231,
+        "stored_user_turns": 19029
+      },
+      "mem0": {
+        "questions": 700,
+        "rubric_items": 1959,
+        "score_100": 63.6923,
+        "at_least_half": 493,
+        "estimated_memory_tokens": 7979.63,
+        "median_ms": 250.0,
+        "p95_ms": 656,
+        "ingest_seconds": 219149.2,
+        "by_type_100": {
+          "abstention": 47.1429,
+          "contradiction_resolution": 61.4286,
+          "event_ordering": 46.1191,
+          "information_extraction": 77.0697,
+          "instruction_following": 69.4643,
+          "knowledge_update": 56.6667,
+          "multi_session_reasoning": 66.2857,
+          "preference_following": 93.0952,
+          "summarization": 72.508,
+          "temporal_reasoning": 47.1429
+        },
+        "exploratory_excluding_abstention_100": 65.5311
+      },
+      "everos": {
+        "questions": 700,
+        "rubric_items": 1959,
+        "score_100": 62.8692,
+        "at_least_half": 491,
+        "estimated_memory_tokens": 7997.72,
+        "median_ms": 344.0,
+        "p95_ms": 750,
+        "ingest_seconds": 132870.3,
+        "by_type_100": {
+          "abstention": 40.7143,
+          "contradiction_resolution": 59.2857,
+          "event_ordering": 52.8394,
+          "information_extraction": 77.4796,
+          "instruction_following": 69.5238,
+          "knowledge_update": 50.5952,
+          "multi_session_reasoning": 60.5595,
+          "preference_following": 95.0595,
+          "summarization": 72.9924,
+          "temporal_reasoning": 49.6429
+        },
+        "exploratory_excluding_abstention_100": 65.3309
+      }
+    },
+    "tbrain_minus": {
+      "mem0": {
+        "diff_points": 1.44,
+        "ci95_points": [
+          -1.14,
+          3.96
+        ]
+      },
+      "everos": {
+        "diff_points": 2.26,
+        "ci95_points": [
+          -0.13,
+          4.65
+        ]
+      }
+    },
+    "bootstrap": {
+      "unit": "conversation",
+      "draws": 10000,
+      "seed": 20261223,
+      "margin_points": 5
+    },
+    "withdrawn": {
+      "system": "hindsight",
+      "conversations": 5,
+      "questions": 100
+    }
+  },
+  "reference": {
+    "refstudy": {
+      "complete_triples": 40,
+      "scored": {
+        "base": 40,
+        "reference": 40,
+        "direct": 40
+      },
+      "followed_paired": {
+        "base": 38,
+        "reference": 39,
+        "direct": 39
+      },
+      "failed": 0,
+      "negative_per_arm": 40,
+      "misuse_each": 0,
+      "target_eligible": 2
+    },
+    "refmechanism": {
+      "complete_triples": 79,
+      "scored": {
+        "base": 79,
+        "reference": 79,
+        "direct": 80
+      },
+      "followed_paired": {
+        "base": 17,
+        "reference": 33,
+        "direct": 77
+      },
+      "failed": 2,
+      "read_x_followed": {
+        "target_read=False/followed=False": 46,
+        "target_read=False/followed=True": 10,
+        "target_read=True/followed=True": 23
+      },
+      "reference_minus_direct_mean_input_tokens": 481.77
+    }
+  },
+  "repository": {
+    "tbrain": {
+      "completed": 6,
+      "passed": 3,
+      "stale_hits": 0,
+      "stale_observable": 5,
+      "median_input": 88712.5,
+      "median_seconds": 60.31,
+      "common_cases": 4,
+      "common_passed": 2
+    },
+    "stale": {
+      "completed": 6,
+      "passed": 3,
+      "stale_hits": 2,
+      "stale_observable": 6,
+      "median_input": 101594.5,
+      "median_seconds": 50.9,
+      "common_cases": 4,
+      "common_passed": 2
+    },
+    "none": {
+      "completed": 6,
+      "passed": 2,
+      "stale_hits": 0,
+      "stale_observable": 5,
+      "median_input": 56720.5,
+      "median_seconds": 55.53,
+      "common_cases": 4,
+      "common_passed": 2
+    }
+  }
+}

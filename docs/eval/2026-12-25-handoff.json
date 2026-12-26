@@ -1,0 +1,561 @@
+{
+  "binary_sha256": "07ff0e3890fdeb4f68f14c73b1617dfb8e59eb377cf5889f87a1bb40bf33691e",
+  "model": "openai/gpt-5.6-luna",
+  "thinking": "off",
+  "rounds": {
+    "paired": {
+      "n": 64,
+      "n_unknown": 16,
+      "malformed": 0,
+      "reference": "rank",
+      "plan": {
+        "model": "openai/gpt-5.6-luna",
+        "arms": [
+          "native",
+          "rank",
+          "latest",
+          "reply",
+          "receipt",
+          "both"
+        ],
+        "cap": 2400,
+        "binary": "07ff0e3890fdeb4f68f14c73b1617dfb8e59eb377cf5889f87a1bb40bf33691e",
+        "source": "7bd5eb1025b0f3ec54bd9fe54cf3845075b70f28e35eb71b03c791d1ef77756b"
+      },
+      "arms": {
+        "native": {
+          "correct": 50,
+          "unknown_correct": 9,
+          "tokens": 88249,
+          "mean_tokens": 1378.89,
+          "chars_mean": 2400,
+          "wlt": [
+            3,
+            5,
+            56
+          ],
+          "changed_wlt": [
+            3,
+            5,
+            56
+          ],
+          "identical_wlt": [
+            0,
+            0,
+            0
+          ],
+          "by_kind": {
+            "caller": 7,
+            "change": 3,
+            "noise": 8,
+            "oneoff": 8,
+            "proposal": 8,
+            "rename": 8,
+            "same_key": 7,
+            "withdraw": 1
+          }
+        },
+        "rank": {
+          "correct": 52,
+          "unknown_correct": 9,
+          "tokens": 41305,
+          "mean_tokens": 645.39,
+          "chars_mean": 855.45,
+          "wlt": [
+            0,
+            0,
+            64
+          ],
+          "changed_wlt": [
+            0,
+            0,
+            0
+          ],
+          "identical_wlt": [
+            0,
+            0,
+            64
+          ],
+          "by_kind": {
+            "caller": 8,
+            "change": 4,
+            "noise": 8,
+            "oneoff": 8,
+            "proposal": 8,
+            "rename": 8,
+            "same_key": 7,
+            "withdraw": 1
+          }
+        },
+        "latest": {
+          "correct": 55,
+          "unknown_correct": 11,
+          "tokens": 41297,
+          "mean_tokens": 645.27,
+          "chars_mean": 854.58,
+          "wlt": [
+            3,
+            0,
+            61
+          ],
+          "changed_wlt": [
+            0,
+            0,
+            4
+          ],
+          "identical_wlt": [
+            3,
+            0,
+            57
+          ],
+          "by_kind": {
+            "caller": 8,
+            "change": 4,
+            "noise": 8,
+            "oneoff": 8,
+            "proposal": 8,
+            "rename": 8,
+            "same_key": 8,
+            "withdraw": 3
+          }
+        },
+        "reply": {
+          "correct": 59,
+          "unknown_correct": 14,
+          "tokens": 41030,
+          "mean_tokens": 641.09,
+          "chars_mean": 839.36,
+          "wlt": [
+            8,
+            1,
+            55
+          ],
+          "changed_wlt": [
+            7,
+            0,
+            15
+          ],
+          "identical_wlt": [
+            1,
+            1,
+            40
+          ],
+          "by_kind": {
+            "caller": 8,
+            "change": 5,
+            "noise": 8,
+            "oneoff": 8,
+            "proposal": 8,
+            "rename": 8,
+            "same_key": 8,
+            "withdraw": 6
+          }
+        },
+        "receipt": {
+          "correct": 52,
+          "unknown_correct": 10,
+          "tokens": 47146,
+          "mean_tokens": 736.66,
+          "chars_mean": 1013.05,
+          "wlt": [
+            2,
+            2,
+            60
+          ],
+          "changed_wlt": [
+            2,
+            2,
+            60
+          ],
+          "identical_wlt": [
+            0,
+            0,
+            0
+          ],
+          "by_kind": {
+            "caller": 8,
+            "change": 3,
+            "noise": 8,
+            "oneoff": 8,
+            "proposal": 8,
+            "rename": 8,
+            "same_key": 7,
+            "withdraw": 2
+          }
+        },
+        "both": {
+          "correct": 57,
+          "unknown_correct": 13,
+          "tokens": 47289,
+          "mean_tokens": 738.89,
+          "chars_mean": 1009.61,
+          "wlt": [
+            7,
+            2,
+            55
+          ],
+          "changed_wlt": [
+            7,
+            2,
+            55
+          ],
+          "identical_wlt": [
+            0,
+            0,
+            0
+          ],
+          "by_kind": {
+            "caller": 7,
+            "change": 5,
+            "noise": 8,
+            "oneoff": 8,
+            "proposal": 8,
+            "rename": 8,
+            "same_key": 8,
+            "withdraw": 5
+          }
+        }
+      }
+    },
+    "hold": {
+      "n": 64,
+      "n_unknown": 16,
+      "malformed": 0,
+      "reference": "native",
+      "plan": {
+        "model": "openai/gpt-5.6-luna",
+        "arms": [
+          "native",
+          "reply",
+          "two",
+          "gated"
+        ],
+        "cap": 16000,
+        "binary": "07ff0e3890fdeb4f68f14c73b1617dfb8e59eb377cf5889f87a1bb40bf33691e",
+        "source": "2ff1f192eb83778230bc50004f7ad8aa8a75e2925e8911e3405c2202e75a7212",
+        "stress": "be1ecce39e388f8ea64182a16df1a1bc6001a623d1180a0b7cda97205757c268"
+      },
+      "arms": {
+        "native": {
+          "correct": 32,
+          "unknown_correct": 8,
+          "tokens": 86456,
+          "mean_tokens": 1350.88,
+          "chars_mean": 2260.23,
+          "wlt": [
+            0,
+            0,
+            64
+          ],
+          "changed_wlt": [
+            0,
+            0,
+            0
+          ],
+          "identical_wlt": [
+            0,
+            0,
+            64
+          ],
+          "by_kind": {
+            "cancel": 0,
+            "cross_session": 8,
+            "double": 0,
+            "long_gap": 0,
+            "proposal": 8,
+            "reconfirm": 8,
+            "reverse": 0,
+            "sidebar": 8
+          }
+        },
+        "reply": {
+          "correct": 44,
+          "unknown_correct": 13,
+          "tokens": 89490,
+          "mean_tokens": 1398.28,
+          "chars_mean": 2317.02,
+          "wlt": [
+            12,
+            0,
+            52
+          ],
+          "changed_wlt": [
+            12,
+            0,
+            52
+          ],
+          "identical_wlt": [
+            0,
+            0,
+            0
+          ],
+          "by_kind": {
+            "cancel": 5,
+            "cross_session": 8,
+            "double": 0,
+            "long_gap": 0,
+            "proposal": 8,
+            "reconfirm": 8,
+            "reverse": 7,
+            "sidebar": 8
+          }
+        },
+        "two": {
+          "correct": 52,
+          "unknown_correct": 11,
+          "tokens": 90147,
+          "mean_tokens": 1408.55,
+          "chars_mean": 2329.03,
+          "wlt": [
+            22,
+            2,
+            40
+          ],
+          "changed_wlt": [
+            22,
+            2,
+            40
+          ],
+          "identical_wlt": [
+            0,
+            0,
+            0
+          ],
+          "by_kind": {
+            "cancel": 3,
+            "cross_session": 8,
+            "double": 8,
+            "long_gap": 4,
+            "proposal": 8,
+            "reconfirm": 8,
+            "reverse": 7,
+            "sidebar": 6
+          }
+        },
+        "gated": {
+          "correct": 51,
+          "unknown_correct": 12,
+          "tokens": 89077,
+          "mean_tokens": 1391.83,
+          "chars_mean": 2308.91,
+          "wlt": [
+            20,
+            1,
+            43
+          ],
+          "changed_wlt": [
+            20,
+            1,
+            39
+          ],
+          "identical_wlt": [
+            0,
+            0,
+            4
+          ],
+          "by_kind": {
+            "cancel": 4,
+            "cross_session": 8,
+            "double": 8,
+            "long_gap": 0,
+            "proposal": 8,
+            "reconfirm": 8,
+            "reverse": 8,
+            "sidebar": 7
+          }
+        }
+      }
+    },
+    "bridge": {
+      "n": 64,
+      "n_unknown": 16,
+      "malformed": 0,
+      "reference": "two",
+      "plan": {
+        "model": "openai/gpt-5.6-luna",
+        "arms": [
+          "two",
+          "dialogue"
+        ],
+        "cap": 16000,
+        "binary": "07ff0e3890fdeb4f68f14c73b1617dfb8e59eb377cf5889f87a1bb40bf33691e",
+        "source": "e217ad549f85ae112edc17a423c3a2b390f0035c63df642b322737870682656e",
+        "stress": "a91a380716b623d595b442dd95b3b0c517bbaa254660a137f3e933e575acd331"
+      },
+      "arms": {
+        "two": {
+          "correct": 52,
+          "unknown_correct": 12,
+          "tokens": 90147,
+          "mean_tokens": 1408.55,
+          "chars_mean": 2329.03,
+          "wlt": [
+            0,
+            0,
+            64
+          ],
+          "changed_wlt": [
+            0,
+            0,
+            0
+          ],
+          "identical_wlt": [
+            0,
+            0,
+            64
+          ],
+          "by_kind": {
+            "cancel": 4,
+            "cross_session": 8,
+            "double": 7,
+            "long_gap": 4,
+            "proposal": 8,
+            "reconfirm": 8,
+            "reverse": 8,
+            "sidebar": 5
+          }
+        },
+        "dialogue": {
+          "correct": 51,
+          "unknown_correct": 11,
+          "tokens": 91520,
+          "mean_tokens": 1430.0,
+          "chars_mean": 2358.25,
+          "wlt": [
+            4,
+            5,
+            55
+          ],
+          "changed_wlt": [
+            4,
+            5,
+            55
+          ],
+          "identical_wlt": [
+            0,
+            0,
+            0
+          ],
+          "by_kind": {
+            "cancel": 3,
+            "cross_session": 8,
+            "double": 6,
+            "long_gap": 5,
+            "proposal": 8,
+            "reconfirm": 8,
+            "reverse": 5,
+            "sidebar": 8
+          }
+        }
+      }
+    }
+  },
+  "attempts": 768,
+  "tokens": 843153,
+  "longmemeval": {
+    "data": "d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442",
+    "binary": "07ff0e3890fdeb4f68f14c73b1617dfb8e59eb377cf5889f87a1bb40bf33691e",
+    "all": {
+      "n": 428,
+      "base": 374,
+      "full_block": 376,
+      "next3": 376,
+      "near": 392,
+      "full_session": 403,
+      "added": 474,
+      "added_chars": 103325,
+      "nohit": 0
+    },
+    "knowledge-update": {
+      "n": 72,
+      "base": 71,
+      "full_block": 71,
+      "next3": 71,
+      "near": 71,
+      "full_session": 71,
+      "added": 77,
+      "added_chars": 16751,
+      "nohit": 0
+    },
+    "multi-session": {
+      "n": 125,
+      "base": 94,
+      "full_block": 94,
+      "next3": 94,
+      "near": 104,
+      "full_session": 109,
+      "added": 136,
+      "added_chars": 29621,
+      "nohit": 0
+    },
+    "single-session-assistant": {
+      "n": 5,
+      "base": 3,
+      "full_block": 5,
+      "next3": 3,
+      "near": 5,
+      "full_session": 5,
+      "added": 4,
+      "added_chars": 464,
+      "nohit": 0
+    },
+    "single-session-preference": {
+      "n": 30,
+      "base": 25,
+      "full_block": 25,
+      "next3": 25,
+      "near": 27,
+      "full_session": 28,
+      "added": 36,
+      "added_chars": 7423,
+      "nohit": 0
+    },
+    "single-session-user": {
+      "n": 64,
+      "base": 63,
+      "full_block": 63,
+      "next3": 63,
+      "near": 64,
+      "full_session": 64,
+      "added": 79,
+      "added_chars": 17996,
+      "nohit": 0
+    },
+    "temporal-reasoning": {
+      "n": 132,
+      "base": 118,
+      "full_block": 118,
+      "next3": 120,
+      "near": 121,
+      "full_session": 126,
+      "added": 142,
+      "added_chars": 31070,
+      "nohit": 0
+    }
+  },
+  "cochange": {
+    "head": "50ad7ae2c0ab5b59a1cf221e3f43bda0b7cee758",
+    "source_changes": 58,
+    "source_and_test": 45,
+    "n": 36,
+    "with_prior_link": 36,
+    "top1": {
+      "common": 16,
+      "linked": 16,
+      "wlt": [
+        0,
+        0,
+        36
+      ]
+    },
+    "top3": {
+      "common": 24,
+      "linked": 27,
+      "wlt": [
+        3,
+        0,
+        33
+      ]
+    }
+  }
+}

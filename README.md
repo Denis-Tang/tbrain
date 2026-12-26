@@ -1,269 +1,379 @@
 <div align="center">
 
-  <img src="crates/tbrain-desktop/icons/icon.png" alt="Tbrain Logo" width="84" height="84">
+  <img src="crates/tbrain-desktop/icons/icon.png" alt="Tbrain Logo" width="88" height="88">
 
   <h1>Tbrain</h1>
 
-  <p><strong>面向编程 Agent 的本地会话记忆工具</strong></p>
-  <p>默认零大模型依赖 · 原话块只存不改 · 规则带出处校验 · Hook 跳过子任务归档</p>
+  <p><strong>Local, verbatim, provenance-checked memory for coding agents.</strong></p>
+  <p>Pure Rust · Zero LLM calls by default · Immutable Markdown · Native hooks for Claude Code, Codex, Antigravity, Pi &amp; DSH</p>
 
   <p>
-    <a href="Cargo.toml"><img src="https://img.shields.io/badge/main-2.8.1-2563eb?style=flat-square" alt="main 源码 2.8.1"></a>
-    <a href="https://github.com/Denis-Tang/tbrain/releases/tag/v2.4.0"><img src="https://img.shields.io/badge/Release-v2.4.0-0F4D92?style=flat-square" alt="Release v2.4.0"></a>
-    <img src="https://img.shields.io/badge/Engine-Pure%20Rust-1E293B?style=flat-square&logo=rust&logoColor=white" alt="Pure Rust">
-    <img src="https://img.shields.io/badge/Platform-Windows%20x64-3775BA?style=flat-square" alt="Windows x64">
-    <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-2E8B57?style=flat-square" alt="Apache-2.0"></a>
+    <a href="Cargo.toml"><img src="https://img.shields.io/badge/Version-2.8.1-1D4ED8?style=flat-square" alt="Version 2.8.1"></a>
+    <img src="https://img.shields.io/badge/Core-Pure%20Rust-0F172A?style=flat-square&logo=rust&logoColor=white" alt="Pure Rust">
+    <img src="https://img.shields.io/badge/Default%20LLM%20Cost-%240-047857?style=flat-square" alt="Default LLM Cost $0">
+    <img src="https://img.shields.io/badge/Platform-Windows%20x64-334155?style=flat-square" alt="Windows x64">
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-047857?style=flat-square" alt="Apache-2.0"></a>
   </p>
 
   <p>
-    <a href="https://github.com/Denis-Tang/tbrain/releases/tag/v2.4.0"><strong>下载 v2.4.0</strong></a> ·
-    <a href="#quick-start--快速开始">快速开始</a> ·
-    <a href="#comparison--benchmarks--对比与评测">对比与评测</a> ·
-    <a href="docs/BENCHMARKS.md">完整评测报告</a> ·
-    <a href="https://github.com/Denis-Tang/tbrain/issues">问题反馈</a>
+    <strong>English</strong> · <a href="README_zh.md">简体中文</a>
+  </p>
+
+  <p>
+    <a href="#what-you-actually-experience">What You Experience</a> ·
+    <a href="#see-it-in-action">See It in Action</a> ·
+    <a href="#why-tbrain">Why Tbrain</a> ·
+    <a href="#under-the-hood">Under the Hood</a> ·
+    <a href="#benchmarks">Benchmarks</a> ·
+    <a href="#architecture">Architecture</a> ·
+    <a href="#quick-start">Quick Start</a> ·
+    <a href="#cli-reference">CLI</a>
   </p>
 
 </div>
 
 ---
 
-## Overview | 产品介绍
+## What You Actually Experience
 
-> **版本说明：** 本页介绍 `main` 分支的 **2.8.1 源码**。GitHub 最新公开安装包仍为 [v2.4.0](https://github.com/Denis-Tang/tbrain/releases/tag/v2.4.0)，使用该安装包请看 [v2.4.0 使用说明](https://github.com/Denis-Tang/tbrain/blob/v2.4.0/README.md)。要使用下列新功能，请[从源码构建](#build-from-source)。
+Install Tbrain once, toggle your coding agents on, register your repository, and forget about memory management. Here is what tangibly changes in your day-to-day coding workflow:
 
-Tbrain 是一款面向多会话编程开发者的本地记忆工具，挂载在 Claude Code、Codex、Antigravity、Pi、DSH 的标准 Hook 上，解决编程 Agent 跨会话失忆、摘要失真和记忆污染问题。
+![What It Feels Like to Use Tbrain — Across Sessions, Compaction & Agents](docs/figures/experience_en.png)
 
-通过纯 Rust 确定性存储、BM25 检索与规则出处校验，你可以在不接入任何外部大模型、不配置 API 密钥的情况下，把主会话原话与长期约束稳定带进每一次新会话。
-
-### 从 v2.4.0 到 2.8.1，使用上有什么变化？
-
-- **新会话先看现行约束。** 2.7 起移除后台 Dreaming，不再每轮推送历史片段。Agent 通过 `tbrain flag` 引用原话记录变更，需要背景时再搜索。[规则如何生效](docs/MEMORY_RULES.md)
-- **搜索先看你说过什么。** 2.8 起按单条消息展示，用户原话排在助手回复之前。可以按[时间线](docs/TIMELINE.md)查找；[本地向量模型](docs/VECTOR.md)仅作可选兜底。
-- **压缩上下文后恢复约束。** 2.8.1 还处理了会话文件被移动或删除时，搜索和规则引用找不到已保存原话的问题。这里指已归档的内容，不是任意文件恢复工具。
-
-### 为什么需要它？
-
-- **问题一：跨会话失忆与旧决定回流。** 新开会话后，Agent 经常忘记你昨天敲定的架构约束，甚至把已经推翻的方案重新写一遍。
-- **问题二：LLM 摘要失真与子代理污染。** 依赖大模型做二手摘要的记忆插件容易丢掉关键参数且无法溯源；Agent 派出的 Worker 子进程产生的中间噪声一旦写入记忆，会把后续会话一起带偏。
-- **解决方案：** Tbrain 在默认流程中完全不调用大模型，直接把主会话原话块落盘为本地 Markdown，Hook 入口自动跳过子进程归档，要求长期规则绑定原话出处，Agent 通过 `tbrain flag` 记录你提出、修改或撤销的长期要求，立即生效；每个会话开头都能看到当前的项目硬约束及其原话，规则一变，下一轮就会收到变化。
-
----
-
-## Features | 核心功能
-
-### 1. 原话块只存不改，拒绝二手摘要失真
-
-已保存的会话对话块写入 `sessions/` 后永不修改，检索结果直接给出磁盘上的原话和出处，没有摘要或整理副本。搜索时你的原话排在助手的长篇回复前面，不会被顶掉。
-
-### 2. 规则带出处校验，Hook 跳过子任务归档
-
-每条长期规则都指回某场会话中你的原话（如 `#U6`），写入时程序核对：出处必须是你本人的消息、引用片段必须逐字出现在其中、被修改的规则必须仍然有效且版本对得上。硬约束只能凭你的新话语被撤销、降级或缩小范围。你不需要审批或整理任何记忆。Hook 入口自动区分主会话与 Worker 子进程，子进程不写入记忆，但同样能看到项目硬约束。你在 Agent 干活途中补发的话也会存下来；宿主自动插入的通知不会被当成你说的话。
-
-### 3. 规则自动更新，旧规则不会冒充现行要求
-
-规则分三档：硬约束（每个会话开头连同原话一起显示）、长期原则（显示标题）、决定与经验（按需搜索）。Agent 用 `tbrain flag --op add|supersede|retire` 记录新增、修订或撤销，立即生效；你又强调一遍的规则用 `--op repeat` 计数，次数多的排在最前；每条修订保留完整历史，搜索到旧版本的原话时会标出“不是现行要求”。同一仓库的所有工作树共享项目规则，也可以把规则限定在某个工作树。详细规格见 [docs/MEMORY_RULES.md](docs/MEMORY_RULES.md)。
+1. **Say a rule once — stop repeating yourself across sessions and context compactions.**
+   You never hand-edit `CLAUDE.md` or babysit an approval queue. Just tell your agent what matters in plain conversation (*"never upload raw user data"*, *"keep core search pure Rust"*). Next time you start a fresh session — or even right after a long session auto-compacts — your agent already starts with your active constraints **in your exact words**. If you ever have to correct the same mistake twice, Tbrain counts it (`Repeated 2×`), pins that rule to the top of future sessions, and nudges the agent to double-check before editing.
+2. **Change your mind naturally — and old rules actually stay retired.**
+   Tell your agent *"okay, open up the Maps API now, just keep raw user data local."* The rule updates immediately with the full nuance of your sentence preserved, while the old rule is explicitly retired. Weeks later, if any agent searches past discussions about external APIs, it sees `[NOT ACTIVE]` on the superseded quote instead of accidentally reviving outdated constraints.
+3. **Ask about past work in plain language — including vague time expressions.**
+   Ask *"why did we drop Dreaming two weeks ago?"* or *"what port constraint did I set last Wednesday?"* Your agent searches your history on demand, reads **what you said** ahead of pages of assistant output, gets exact resolved calendar dates alongside your quote, and sees an honest coverage count (*"matched 12, shown 8 — run `--page 2` for more"*) instead of guessing from a blurry summary.
+4. **Switch freely across 5 coding agents and linked Git worktrees without losing context.**
+   Design in **Claude Code**, implement in **Codex**, debug in **Antigravity**, **Pi**, or **DSH**, or spin up a second Git worktree for a feature branch — they all automatically share the same local project memory. You can also scope temporary rules to a single worktree so branch-specific decisions never leak into `main`.
+5. **Run parallel subagents without trashing your memory — and send mid-run follow-ups safely.**
+   Worker subagents still receive your project's active hard constraints so they don't violate your rules, yet they are blocked from writing a single byte of noisy chatter into your memory vault. Follow-up messages you send while the agent is still working are captured in order, while host system notifications and auto-resume prompts are automatically filtered out.
+6. **Zero-maintenance desktop workbench + plain Markdown you own completely.**
+   Open the lightweight Desktop Workbench to toggle all 5 agents on/off in one click, browse active rules, repeat counts, and recent sessions per project, or click straight into `INDEX.md` or any raw Markdown transcript. Normal turns with no rule changes stay completely silent (zero prompt spam, zero MCP context bloat, `$0` ongoing LLM bills). In Antigravity, a subtle UI status line confirms *"Tbrain memory loaded · N rules"* at startup without touching the model's prompt — and disconnecting removes only Tbrain's block with zero residue.
 
 ---
 
-## Comparison & Benchmarks | 对比与评测
+## See It in Action
 
-### 1. 与常见方案相比有什么不同？
+### 1. What Your Agent Sees Automatically (Session Start & After Compaction)
 
-相比手写规则文件、LLM 摘要型记忆插件和普通检索方案，Tbrain 把重点放在**本地确定性**与**抗污染护栏**上。
-
-![Tbrain 与常见记忆方案的机制对比](docs/figures/comparison_matrix.png)
-
-### 2. 历史评测结果（v2.4）
-
-以下成绩不代表 2.8.1。当前版本已移除 Dreaming，历史推送回放也不衡量今天的按需搜索。评测方法和可运行的检查见 [bench/README.md](bench/README.md)。
-
-我们在冻结提交 `64f0306`（`tbrain.exe` SHA-256 前缀 `ef25fecb7e812aae`）上完成了 **4 个维度** 的系统评测：公开长记忆基准、对抗防污染专项、真实工程时间回放与大规模冷查询性能。主要计数与统计汇总已公开在 [`docs/eval/v24_summary.json`](docs/eval/v24_summary.json)，图表可由 [`docs/figures/make_figures.py`](docs/figures/make_figures.py) 一键重绘。
-
-| 评测维度 | 测试规模与方法 | V2.4 实测表现 | 怎么看这个表现 |
-|---|---|---|---|
-| **对抗防污染专项** | 4 类污染、每类 6 题、每题 24 场干扰会话 + 3 类专属防线 | **23/24 正确，0 次被带偏**（专属防线：出处 6/6、存储 5/6、问答 6/6、打标 6/6） | 本轮比无保护普通记忆（18/24，4 次被带偏）多答对 5 题；每类仅 6 题且由开发方编写 |
-| **LoCoMo 公开基准** | 全量 **1,986 题**，双模型盲判 + 抽检复核 | 全量 **82.93%**（`V2.4 + Dreaming + P2`）；**默认无 Dreaming 100 题抽测 82.0%**（开启 79.0%） | 不胡编（96.0%）、单条原话找回（91.3%）与时间推理（81.0%）表现扎实；跨会话多跳（50.7%）为纯本地检索的已知短板 |
-| **真实工程回放** | 3 个真实项目、77 场会话按时间防泄露回放 + 100 条盲审 | 71 探针召回 **64.8%**（朴素 BM25 83.1%），均摊注入 **297 字符/轮**（朴素 645） | 注入体积省一半以上，但剔除回声/模板后的干净探针召回 **41.4%（12/29）** 偏保守（未单测朴素基线） |
-| **性能与成本底线** | 500 场会话、50 次交替冷查询 + 全量自动化测试 | **113.6 ± 13.6 ms**（p95 127.1 ms）· 默认记忆层 **\$0 维护费** · **48/48 测试零警告** | 纯 Rust 本地检索百毫秒级响应，不产生额外 LLM API 费用 |
-
-![防污染专项评测](docs/figures/anti_pollution.png)
-
-![LoCoMo 公开长记忆基准分能力表现](docs/figures/locomo_by_category.png)
-
-**怎么读懂 LoCoMo 这组数字：** LoCoMo 是公开的多会话长对话记忆基准，用来考察记忆系统在几十场历史对话后能否准确回忆细节、理清时间线并拒绝胡编。
-
-- **强项（>80%）：** 对抗拒答 **96.0%**（历史没说过就不胡编）、单跳检索 **91.3%**（精准找回原话事实）、时间推理 **81.0%**（分清先后顺序）。这三项对应日常编程里最常遇到的“别忘了之前定过的规矩、别把旧方案当新的用”。
-- **短板（~50%）：** 多跳推理 **50.7%** 与开放推断 **50.0%** 需要把分散在多场会话里的线索拼在一起再联想，在不调用外部大模型做语义整理的前提下，纯关键词检索天然较弱。
-- **默认模式只做了配对抽测：** V2.4 全量 1,986 题仅完成了开启 Dreaming 一组的完整盲判（无 Dreaming 全量批次当时因接口失败未完整判分）；在同二进制 100 题配对抽测中，**默认关闭 Dreaming 为 82/100（82.0%）**（开启为 79/100），平均每题带入约 **6,682 tokens** 记忆上下文（相比直接塞入全量原文省约 74%），且记忆写入与检索全程 **0 额外 LLM 费用**。
-
-> 查看内部历史版本回归对比、推送召回纯净度拆分、100 条真实输入盲审、Dreaming 消融实验与完整局限说明，请阅读 [完整评测报告（docs/BENCHMARKS.md）](docs/BENCHMARKS.md)。
-
----
-
-## Quick Start | 快速开始
-
-### 1. 安装
-
-**使用公开安装包**：前往 [Release v2.4.0](https://github.com/Denis-Tang/tbrain/releases/tag/v2.4.0) 下载 `Tbrain_2.4.0_x64-setup.exe`。安装后按 [v2.4.0 文档](https://github.com/Denis-Tang/tbrain/blob/v2.4.0/README.md) 操作。
-
-- 程序按当前用户安装到 `%LOCALAPPDATA%\Tbrain`（含桌面端与命令行 `tbrain.exe`），不需要管理员权限。
-- 安装包未使用商业代码签名证书。如遇 Windows 安全提示，请先核实下载来源。
-- 后续版本可在桌面端 **设置 → 关于** 中一键更新，更新过程经签名校验，不影响已有项目与记忆。
-
-**使用 2.8.1 源码**：按[构建说明](#build-from-source)生成桌面端与 CLI。下面的步骤和命令以源码版为准，不要混用旧版 CLI。
-
-### 2. 接通 Agent
-
-打开 Tbrain 桌面工作台，进入 **Agent** 页打开对应开关。关闭开关时仅移除 Tbrain 自身的 Hook 配置块，不影响其他插件。
-
-| Agent | 开启后生效方式 |
-|---|---|
-| Claude Code | 新开会话生效 |
-| Codex | 重开 Codex；首次接入需在 Codex 中运行 `/hooks` 信任 |
-| Antigravity | 下一轮新会话生效 |
-| Pi | 新开会话或执行 `/reload` |
-| DSH | 完整退出并重开 |
-
-### 3. 添加项目
-
-进入桌面端 **项目** 页，点击 **新增项目** 并选择你的代码仓库根目录。此后在该目录下开启的 Agent 会话都会归入该项目，记忆默认保存在 `D:\TbrainMemory\<项目 ID>`（例如项目 `Tbrain` 对应 `D:\TbrainMemory\tbrain`，可在设置中修改）。
-
-### 4. 日常使用与常用命令
-
-常规开发中不需要手动干预：Hook 会在新会话启动和上下文压缩后注入当前的项目硬约束，之后只在规则变化时提示变化；历史原话不主动推送，由 Agent 按需搜索。需要主动检索或纠偏时，运行以下命令：
-
-```powershell
-# 对应下方源码构建目录；项目 ID、会话路径和原话请替换为实际值
-$tbrain = "$env:LOCALAPPDATA\tbrain-cargo-target\release\tbrain.exe"
-
-# 跨会话搜索原话与长期规则
-& $tbrain search --project Tbrain --query "推送阈值"
-
-# 按 search 返回的相对路径或会话 ID 与块编号展开完整上下文
-& $tbrain read   --project Tbrain --target "sessions/2026-12-08_example.md" --around-block U12
-
-# 用户提出、修改或取消长期要求时记录，立即生效（--host-key 见本会话 Tbrain 提示；规格见 docs/MEMORY_RULES.md）
-& $tbrain flag   --project Tbrain --host-key "codex:<会话 ID>" --op add --level constraint --scope project --title "禁止外部 API" --quote "禁止使用任何外部 API"
-& $tbrain flag   --project Tbrain --host-key "codex:<会话 ID>" --op supersede --target R1 --base-version 1 --title "仅放开地图 API" --quote "可以使用地图 API"
-
-# 查看当前生效的长期规则及其原话
-& $tbrain rules  --project Tbrain
-```
-
----
-
-## Architecture | 技术架构
-
-### 技术栈
-
-| 层级 | 技术 |
-|---|---|
-| 核心引擎与 CLI | Rust（workspace：`tbrain-core`、`tbrain-cli`） |
-| 检索算法 | 纯 Rust BM25，以单条消息为单位，中文按相邻双字切分；可选的本地向量模型只在一个词都搜不到时兜底 |
-| 桌面工作台 | Tauri 2 + 原生 HTML / CSS / JavaScript |
-| 本地存储 | Markdown 原始底稿（`sessions/`）+ JSON 状态元数据（`state/`） |
-
-### 系统架构
-
-![Tbrain 本地记忆闭环架构](docs/figures/architecture.png)
-
-Tbrain 默认在本地存储、检索和校验证据，不额外调用外部大模型。注入或检索到的内容会进入宿主 Agent 的上下文；若宿主使用云端模型，这部分内容可能发送到云端。搜索以单条消息为单位，先放你的原话，再用剩下的篇幅放助手的回复，并写明命中几条、显示几条（见 [docs/SEARCH.md](docs/SEARCH.md)）。`tbrain flag` 把每次规则变化作为一条决定记录写进会话的变更区，`state/index_meta.json` 是由这些记录回放得到的当前规则；索引删掉或写坏了，会自动从会话文件重建。
-
----
-
-## Project Structure | 项目结构
+Whenever you open a new session or trigger automatic context compaction in a registered repository (or any of its linked Git worktrees), Tbrain injects only active rules — ranked by repeat count — alongside your exact words:
 
 ```text
-Tbrain/
-├── AGENTS.md              # 开发入口，指向 agent.md 和 rules.md
-├── bench/                 # 评测脚本、样本清单和运行说明
-├── crates/
-│   ├── tbrain-core/       # 存储、BM25 检索、规则写入与回放、Hook 注入
-│   ├── tbrain-cli/        # tbrain.exe：Agent Hook 入口与命令行工具
-│   └── tbrain-desktop/    # tbrain-desktop.exe：Tauri 2 桌面工作台
-├── docs/
-│   ├── MEMORY_RULES.md    # 规则与记录的行为规格；SEARCH / TIMELINE / VECTOR 同理
-│   ├── BENCHMARKS.md      # 完整评测、消融与审计记录
-│   ├── eval/              # 冻结评测汇总数据（v24_summary.json）
-│   └── figures/           # README 与评测图表及生成脚本（make_figures.py）
-├── scripts/
-│   └── release.ps1        # 测试、构建、签名安装包与发版脚本
-└── LICENSE                # Apache-2.0 协议
+[Tbrain Memory · myapp] D:\TbrainMemory\myapp\INDEX.md
+Active Hard Constraints (must follow; user's exact words prevail):
+- R1 v2 · Only allow Maps API; raw user data must never leave the device (project) [Repeated 2x]
+  Quote: "You can open up the Maps API now, but raw user data still cannot be uploaded." (sessions/2026-12/2026-12-24_091200_a1b2c3.md#U14)
+- R2 v1 · All core indexing stays pure Rust with zero runtime LLM calls (project)
+  Quote: "Keep core indexing pure Rust and zero LLM calls at runtime." (sessions/2026-12/2026-12-20_140511_d4e5f6.md#U3)
+
+Notice: R1 has been corrected by the user 2 times. Double-check before editing, and consider adding an automated check to the repo.
 ```
 
-开发前请阅读[技术路线](agent.md)与[开发及验收规则](rules.md)。
+> On ordinary turns with no rule changes, Tbrain stays completely silent. If a rule is added, revised, or retired in another session or agent, the next turn receives only the diff.
 
-<a id="build-from-source"></a>
+### 2. Changing Your Mind & Searching History Later
 
-### 从源码构建
-
-在已配置 Rust 和 Tauri 2 构建环境的 Windows 上，从仓库根目录执行：
+When you revise a requirement mid-project, the agent records a version-locked update citing your exact words:
 
 ```powershell
-# 本地测试与 Release 构建
+# Revise R1 from v1 -> v2 (rejected if version is stale, or if --quote isn't verbatim in a user turn)
+tbrain flag --project myapp --host-key "codex:session-9f8e" `
+  --op supersede --target R1 --base-version 1 `
+  --title "Allow Maps API; keep raw user data local" `
+  --quote "You can open up the Maps API now"
+```
+
+Days later, if any agent searches for `"external API"`, Tbrain puts your exact words first **and explicitly tags the superseded version as inactive**:
+
+```powershell
+tbrain search --project myapp --query "external API"
+```
+
+```text
+Your words matched 4 messages, shown 4; assistant replies matched 9 messages, shown 2.
+
+## 2026-12-24 Allow Maps API while keeping raw data local
+sessions/2026-12/2026-12-24_091200_a1b2c3.md
+
+[USER] U14 2026-12-24 09:12 (2 days ago) [Active rule R1 v2]
+You can open up the Maps API now, but raw user data still cannot be uploaded.
+
+## 2026-12-18 Initial offline architecture
+sessions/2026-12/2026-12-18_113000_77aa11.md
+
+[USER] U6 2026-12-18 11:30 (8 days ago) [Rule R1 v1 superseded — NOT an active requirement]
+Disable all external APIs for now until security review completes.
+```
+
+---
+
+## Why Tbrain
+
+Most coding-agent memory setups eventually break down in one of three ways:
+
+- **Static rule files (`CLAUDE.md` / `AGENTS.md`)** go stale fast — you have to remember to edit them by hand every time decisions evolve, and they archive zero session history.
+- **LLM-summarized memory plugins** rewrite your words in the background, burn API cost and hours of ingestion time, quietly drop critical qualifiers, and let outdated summaries resurface as active truth.
+- **Naive full-text or vector RAG** mixes old and new decisions by similarity, drowns user requirements under verbose assistant outputs, and lets worker subagents pollute the shared index.
+
+### Tbrain's Design Principle: *Code Manages Facts. Models Manage Understanding.*
+
+Tbrain leaves intent judgment to the active coding agent and hands **everything deterministic** — verbatim storage, provenance verification, version locking, date arithmetic, user-first ranking, and index recovery — to a fast local pure-Rust engine with **zero external LLM calls by default**.
+
+![Why Tbrain — Architectural Comparison Across Memory Approaches](docs/figures/comparison_en.png)
+
+---
+
+## Under the Hood
+
+For engineers auditing Tbrain's exact invariants and specifications:
+
+- **Append-Only Verbatim Storage:** Main-session turns (`#U1`, `#A1`, ...) are written atomically to `sessions/*.md` and never modified. Even if you move or delete a session file in an editor, Tbrain locates relocated files by filename and keeps active rule quotes functional.
+- **Code-Enforced Rule Guardrails ([docs/MEMORY_RULES.md](docs/MEMORY_RULES.md) *(ZH)*):** Rules are organized into `constraint`, `principle`, and `decision` tiers. Every `tbrain flag` mutation checks that `--quote` appears verbatim in a real user turn, guards concurrent updates with `--base-version` (recording `[CONFLICT]` evidence on mismatch), and blocks relaxing or retiring a `constraint` unless backed by *new* user words.
+- **Message-Level BM25, Timeline & Dormant Vector Fallback ([docs/SEARCH.md](docs/SEARCH.md) · [docs/TIMELINE.md](docs/TIMELINE.md) · [docs/VECTOR.md](docs/VECTOR.md) *(ZH)*):** Scores user and assistant messages separately (CJK bigrams + English inflection normalization), uses active rule titles as zero-LLM signposts to original quotes, resolves English/Chinese dates in ~60 µs/message, and keeps the optional local ONNX model (`tbrain-embed`) completely dormant unless a query hits `no_match` or `cross_language`.
+- **Self-Healing Indexes & Corruption Transparency:** `INDEX.md` and `state/index_meta.json` are pure deterministic replays of `[DECISION]` records. Delete or corrupt them and Tbrain rebuilds automatically; if a decision record inside a session file is damaged, Tbrain explicitly warns which rule ID and file may be stale instead of silently masking the error.
+
+---
+
+## Benchmarks
+
+Tbrain publishes **all evaluation scripts, anonymized summary JSONs, confidence intervals, and negative/retracted findings** in [`docs/research/`](docs/research/README.md) *(ZH)* and [`bench/`](bench/README.md) *(ZH)*. We never cherry-pick numbers or compare across mismatched models and prompts.
+
+### 1. BEAM 500K Head-to-Head (`Tbrain 2.8.1` vs `Mem0 2.2.1` vs `EverOS`)
+
+Under a pre-frozen protocol across **35 long public conversations (700 questions, 1,959 rubric items)** using the exact same answering & blind judge model (`openai/gpt-5.6-luna`) and the same 32,000-character memory budget:
+
+![BEAM 500K Head-to-Head Evaluation and Cost Efficiency](docs/figures/beam_eval_en.png)
+
+| System | Mean Score (/100) | Score ≥ 0.5 | Abstention (/100) | Avg Context (est. tokens) | Cumulative Ingest | Standalone Store |
+|---|---:|---:|---:|---:|---:|---:|
+| **Tbrain 2.8.1** *(pure local, $0 LLM ingest)* | **65.13** | **504 / 700** | **64.29** | **6,314** *(-21%)* | **1.40 h** *(0 LLM calls)* | **79.5 MB** |
+| Mem0 2.2.1 | 63.69 | 493 / 700 | 47.14 | 7,980 | 60.87 h | 2,985.0 MB |
+| EverOS (`b1f865e`) | 62.87 | 491 / 700 | 40.71 | 7,998 | 36.91 h | *(shared DB)* |
+
+**How to read these results honestly:**
+- **Overall score parity without LLM ingestion:** Tbrain recorded the highest mean score (`65.13`), while storing all `19,029 / 19,029` user turns verbatim with **0 LLM extractions** and **0 vector fallback triggers**. In 10,000 conversation-cluster bootstrap draws, `Tbrain − Mem0 = +1.44 [−1.14, +3.96]` and `Tbrain − EverOS = +2.26 [−0.13, +4.65]` — neither crosses our pre-registered 5-point superiority threshold, so we report parity rather than claiming statistical dominance.
+- **Where Tbrain pulls far ahead:** **Abstention** (`64.29` vs `47.14` / `40.71`) — because Tbrain returns verbatim evidence and honest coverage counts instead of fabricated summaries, models hallucinate far less when evidence is missing. Tbrain also scores highest on **Information Extraction** (`80.92` vs `77.07` / `77.48`) and **Knowledge Update** (`60.71` vs `56.67` / `50.60`), while using **21% fewer context tokens** and **37× less standalone disk space** than Mem0 (optional shared fallback model adds ~241 MiB if installed).
+- **Known tradeoffs & open fronts:** Excluding the 70 abstention questions, all three average `65.2–65.5`. Event ordering (`45.7`) and temporal reasoning (`47.3`) remain active research priorities. Retrieval median latency in this benchmark was `531 ms` (p95 `984 ms`, including repeated CLI process startup) vs Mem0 `250 ms` (in-process) and EverOS `344 ms` (local HTTP). Cumulative ingest hours include queuing/rate-limits and are not guaranteed speedup ratios. Full write-up: [2026-12-25 BEAM & Preferences Study](docs/research/2026-12-25-beam-and-preferences.md) *(ZH)* · Data: [`docs/eval/2026-12-25-beam-and-preferences.json`](docs/eval/2026-12-25-beam-and-preferences.json).
+
+### 2. Rule Adherence, Compaction Survival & Verbatim Search
+
+![Rule Survival, Post-Compaction Recovery & Message-Level Search Upgrade](docs/figures/rules_recovery_en.png)
+
+- **Cross-session rule adherence (PrefEval, n=100):** `13/100` (No Memory) → `70/100` (Tbrain 2.8.0) → **`79/100`** (Tbrain 2.8.1; `+9 pp`, 95% CI `[+1, +18]`). *(In this tiny 5-item profile, Mem0 fits all 5 preferences in a single recall window at 99/100, which does not extrapolate to long-running repositories.)*
+- **Survival across automatic context compaction (n=40):** `22/40` (55%) → **`31/40` (77.5%)** (`+22.5 pp`, 95% CI `[+12.5, +32.5]`).
+- **Safe retirement (n=20 each):** **`20/20`** correctly retired when explicitly requested; **`0/20`** falsely retired during normal tasks.
+- **Message-level search upgrade (2.7.1 → 2.8, zero LLM calls):**
+  - Real project memory (76 rule titles → page-1 original user quote): `46%` → **`97%`** (`86%` even without rule-title signposts).
+  - BEAM 100K (355 questions → page-1 annotated evidence, same ~2,300 token budget): `41%` → **`65%`** across all 9 categories.
+  - Pure-Rust throughput: `~0.5–0.6 s` over 2,000 sessions / 10,000 messages; bilingual date parser processes 99,046 LongMemEval user turns in `~6 s`.
+
+> **Reproduce all README charts:** `python docs/figures/make_readme_figures.py`
+> **Historical v2.4 Benchmarks (LoCoMo 1,986Q, Anti-Pollution, Dreaming Ablation):** See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) *(ZH)*.
+> **Open Research & Retraction Log:** See [docs/research/README.md](docs/research/README.md) *(ZH)*.
+
+---
+
+## Architecture
+
+![Tbrain Architecture — Local, Verbatim, Provenance-Checked Memory](docs/figures/architecture_en.png)
+
+### Tech Stack
+
+| Layer | Implementation |
+|---|---|
+| Core Engine & CLI | Pure Rust workspace (`tbrain-core`, `tbrain-cli`) — zero external runtime dependencies |
+| Retrieval Engine | Message-level BM25 (CJK bigrams + English normalization) · pure-function bilingual timeline · rule-title signposts |
+| Optional Vector Fallback | Standalone `tbrain-embed` ONNX helper (`paraphrase-multilingual-MiniLM-L12-v2` quantized, 384-dim, SHA-256 verified) — never loaded unless triggered |
+| Desktop Workbench | Tauri 2 + native HTML / CSS / JS (`tbrain-desktop`) — zero heavy frontend framework |
+| Local Storage | Append-only Markdown (`sessions/`) + deterministic derived state (`INDEX.md`, `state/index_meta.json`) |
+
+### On-Disk Vault Layout
+
+```text
+<memory_root>/<project_id>/
+├── INDEX.md                        # Human-readable rule & session directory (derived, rebuildable)
+├── sessions/
+│   └── 2026-12/
+│       └── 2026-12-25_100412_ab12cd.md   # Immutable verbatim turns (#U1, #A1...) + [DECISION] log
+└── state/
+    └── index_meta.json             # Deterministic replay projection (auto-heals if deleted/corrupted)
+```
+
+---
+
+## Quick Start
+
+> **Platform & Release Status:** Tbrain targets **Windows x64** (`tbrain-desktop` and process-tree subagent detection use Windows APIs). The latest `2.8.1` architecture is currently built from source below; the prebuilt GitHub installer still points to legacy [v2.4.0](https://github.com/Denis-Tang/tbrain/releases/tag/v2.4.0) until the next release build is published.
+
+### 1. Build from Source
+
+Requires the [Rust toolchain](https://rustup.rs/) and [Tauri 2 prerequisites](https://v2.tauri.app/start/prerequisites/) on Windows:
+
+```powershell
+# Clone the repository
+git clone https://github.com/Denis-Tang/tbrain.git
+cd tbrain
+
+# Run the test suite and build release binaries (CLI + Desktop + optional embed helper)
 $env:CARGO_TARGET_DIR = "$env:LOCALAPPDATA\tbrain-cargo-target"
 cargo test --workspace -j 4
 cargo build --workspace --release -j 4
 ```
 
-构建不会更新已安装的程序，也不会发布 GitHub Release。**启动桌面端可能把已接入的 Hook 指向同目录下的 `tbrain.exe`**，请在现有任务结束后再切换：
+This produces:
+- `tbrain.exe` — CLI & native agent hook engine
+- `tbrain-desktop.exe` — lightweight desktop workbench for 1-click setup
+- `tbrain-embed.exe` — optional local ONNX fallback worker (dormant until installed)
+
+### 2. Connect Your Coding Agents
+
+Use either the **Desktop Workbench** (`& "$env:CARGO_TARGET_DIR\release\tbrain-desktop.exe"` → **Agent** tab) or the **CLI**:
 
 ```powershell
-& "$env:CARGO_TARGET_DIR\release\tbrain-desktop.exe"
+$tbrain = "$env:LOCALAPPDATA\tbrain-cargo-target\release\tbrain.exe"
+
+# Connect one agent or all five at once (only adds Tbrain's block; preserves existing hooks)
+& $tbrain connect claude      # or: codex | antigravity | pi | dsh | all
+& $tbrain status
+```
+
+| Agent | How Changes Take Effect |
+|---|---|
+| **Claude Code** | Open a new session |
+| **Codex** | Restart Codex (first-time setup: run `/hooks` inside Codex to trust) |
+| **Antigravity** | Takes effect on the next new conversation |
+| **Pi** | Open a new session or run `/reload` |
+| **DSH** | Fully quit and relaunch DSH |
+
+> Disconnecting (`tbrain disconnect <host|all>`) cleanly removes only Tbrain's hook block and leaves every other hook/plugin untouched.
+
+### 3. Register a Repository
+
+Register your repository root in the Desktop Workbench (**Projects → Add Project**) or via CLI:
+
+```powershell
+& $tbrain project add myapp "D:\repos\myapp"
+```
+
+All agent sessions opened inside `D:\repos\myapp` — including any linked Git worktrees of that repo — automatically share this project's memory under your configured memory root (inspect or change via `tbrain config --memory-root <path>`).
+
+### 4. Optional: Enable Local Vector Fallback
+
+Only needed if you frequently search across languages (e.g., querying in Chinese against English sessions) or want a semantic fallback when keyword search finds zero matches:
+
+```powershell
+& $tbrain vector install           # Downloads pinned ONNX model (~252 MB) with SHA-256 verification
+& $tbrain vector warm --project myapp
+```
+
+---
+
+## CLI Reference
+
+In normal day-to-day coding, hooks handle recording and constraint injection automatically. Agents (or you) can invoke these commands directly whenever needed:
+
+```powershell
+# Search verbatim user turns and rules (user quotes ranked first)
+tbrain search --project myapp --query "auth timeout"
+tbrain search --project myapp --query "last Wednesday deployment" --page 1
+
+# Expand full surrounding context for a specific message block
+tbrain read --project myapp --target "sessions/2026-12/2026-12-24_091200_a1b2c3.md" --around-block U14
+
+# List active long-term rules with original user quotes
+tbrain rules --project myapp
+
+# Record, revise, retire, or count a repeated user rule (requires verbatim --quote)
+tbrain flag --project myapp --host-key "codex:<session-id>" `
+  --op add --level constraint --scope project `
+  --title "No external APIs" --quote "Do not call any external APIs"
+
+tbrain flag --project myapp --host-key "codex:<session-id>" `
+  --op supersede --target R1 --base-version 1 `
+  --title "Allow Maps API only" --quote "You can open up the Maps API now"
+
+tbrain flag --project myapp --host-key "codex:<session-id>" `
+  --op repeat --target R1 --quote "Again, raw user data must stay local"
+
+# List sessions by date window, inspect index health, or rebuild derived indexes
+tbrain list --project myapp --since 2026-12-01 --with-preview
+tbrain reindex --project myapp --check     # read-only diff; add --write to rebuild after manual edits
+tbrain doctor                              # verify binary path and PATH consistency
+```
+
+---
+
+## Project Structure
+
+```text
+Tbrain/
+├── AGENTS.md                 # Agent development entry point -> agent.md & rules.md
+├── agent.md                  # Technical roadmap & engineering trade-off principles
+├── rules.md                  # Non-negotiable invariants & evaluation gating rules
+├── crates/
+│   ├── tbrain-core/          # Verbatim storage, BM25 search, timeline, rule replay, host hooks
+│   ├── tbrain-cli/           # tbrain.exe: hook runner & developer/agent CLI
+│   ├── tbrain-desktop/       # tbrain-desktop.exe: Tauri 2 desktop workbench
+│   └── tbrain-embed/         # tbrain-embed.exe: isolated optional local ONNX vector helper
+├── docs/
+│   ├── MEMORY_RULES.md       # Rule lifecycle, provenance verification & self-healing spec (ZH)
+│   ├── SEARCH.md             # Message-level BM25, budget & coverage spec (ZH)
+│   ├── TIMELINE.md           # Pure-function bilingual date resolution spec (ZH)
+│   ├── VECTOR.md             # Optional local ONNX fallback spec (ZH)
+│   ├── BENCHMARKS.md         # Historical V2.4 benchmarks, ablations & audit trail (ZH)
+│   ├── research/             # Chronological research log: hypotheses, failures & retractions (ZH)
+│   ├── eval/                 # Anonymized evaluation summary JSONs
+│   └── figures/              # Bilingual README charts & reproducible plotting scripts
+├── bench/                    # Evaluation scripts, fixtures & reproducibility docs
+└── scripts/
+    └── release.ps1           # Test, build, sign & GitHub Release automation
 ```
 
 <details>
-<summary><strong>维护者：构建安装包与发布</strong></summary>
+<summary><strong>Maintainers: Building & Publishing a Signed Installer</strong></summary>
 
-发布新版本时，先修改根目录 `Cargo.toml` 中的 `version`，再运行：
+Update `version` in the root `Cargo.toml`, then run:
 
 ```powershell
-# 仅构建与签名
-powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Notes "更新说明"
+# Build and sign locally
+powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Notes "Release notes"
 
-# 构建并发布到 GitHub Release
-powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Notes "更新说明" -Publish
+# Build, sign, and publish to GitHub Releases
+powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Notes "Release notes" -Publish
 ```
 
-安装包使用 `%USERPROFILE%\.tauri\tbrain-updater.key` 签名，公钥写在 `crates/tbrain-desktop/tauri.conf.json`。请妥善备份私钥，丢失后已安装客户端将无法校验后续更新包。
+Installers are signed with `%USERPROFILE%\.tauri\tbrain-updater.key` (public key in `crates/tbrain-desktop/tauri.conf.json`).
 
 </details>
 
 ---
 
-## Roadmap | 开发计划
+## FAQ
 
-目标是让用户少重复要求，让已经纠正的问题少复发。以下是研究与验证计划，不是已交付功能：
+**Why did Tbrain remove background "Dreaming" / LLM memory consolidation?**
+In our V2.4 controlled ablation ([docs/BENCHMARKS.md](docs/BENCHMARKS.md#5-dreaming-夜间整理消融实验)), a single full Dreaming pass burned ~2.54M tokens while yielding no net QA gain on 100 paired LoCoMo questions (`82%` off vs `79%` on, McNemar `p = 0.45`) — and second-hand rewriting introduced subtle semantic drift. Since v2.7, Tbrain relies exclusively on immutable verbatim records plus code-verified `tbrain flag` mutations from the active agent: immediate effect, zero background LLM cost, zero approval queues.
 
-- [ ] **验证跨会话证据组合**：区分消息时间与事件时间，检查新旧决定冲突时能否找全证据、识别现行要求。
-- [ ] **评估原话渐进式披露**：在相同上下文预算下对比准确率、旧决定回流和额外开销，未证明有效前不采用。
+**Does Tbrain send my conversation history to any cloud service?**
+No. Tbrain stores, indexes, searches, and validates everything locally on disk with zero telemetry and zero external API calls. Naturally, any rules or search excerpts injected into your host coding agent become part of that agent's prompt context and follow your host agent's own model provider policy.
 
-- [ ] **扩充真实回放评测（最高优先级）**：`bench/replay_flag_eval.py` 让全新的 Agent 处理真实用户消息，检查它是否正确记录规则；扩充场景、覆盖更多宿主，并对比“有无 Tbrain”的接手效果。
-- [ ] **补跑 V2 架构的 LongMemEval_S 公开基准**：在纯 Rust V2 引擎上完成 LongMemEval_S 评测并公开结果（早期 0.7.x Python 版成绩不混入 V2）。
-- [ ] **扩充独立评测集**：将真实工程回放扩充至至少 100 个去重干净探针，并引入第三方编写的防污染非数字语义篡改场景。
+**What happens if I move/delete a session file or corrupt `state/index_meta.json`?**
+`INDEX.md` and `state/index_meta.json` are derived caches rebuilt deterministically from `sessions/*.md`. Deleting or corrupting them triggers automatic recovery. If you relocate a session file, Tbrain finds it by filename; if you delete it, active rules keep working using their recorded verbatim `quote`. If a decision record itself is corrupted, Tbrain explicitly warns you which rule may be stale instead of silently masking the error.
 
----
+**Does legacy `0.7.x` auto-upgrade to V2?**
+No. V2 is a ground-up pure-Rust rewrite with an independent install path and storage format. Legacy `0.7.x` can be uninstalled cleanly.
 
-## FAQ | 常见问题
-
-**Q：旧版 `0.7.x` 会自动升级到 V2 吗？**
-
-A：不会。V2 是纯 Rust 完全重写，安装路径与程序标识均独立，也不读取 0.7.x 知识库。旧版可直接卸载；若本机 PATH 仍指向旧版 `tbrain`，调用 V2 命令行请使用 `& "$env:LOCALAPPDATA\Tbrain\tbrain.exe"`。
-
-**Q：Dreaming 夜间整理去哪了？**
-
-A：2.7 起已移除。V2.4 消融实验显示，开启 Dreaming 一次全量整理约耗费 254 万 tokens，但在 100 题配对问答中未带来净收益（详见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md#5-dreaming-夜间整理消融实验)）；模型二次加工原话还会带来语义漂移。现在规则由正在工作的 Agent 通过 `tbrain flag` 引用你的原话记录，立即生效，不需要后台模型，也不需要你审批。
-
-**Q：Windows 上运行安装包报 `Error writing temporary file` 怎么办？**
-
-A：⚠️ 这是系统开启“Beta 版：使用 Unicode UTF-8 提供全球语言支持”（代码页 65001）时，安装包位于含中文路径下触发的 NSIS 已知问题。将安装包移至纯英文路径（例如 `Downloads` 文件夹）再运行即可，应用内自动更新不受影响。
+**Windows installer error `Error writing temporary file` (legacy NSIS package)?**
+This is a known NSIS limitation when Windows has *"Beta: Use Unicode UTF-8 for worldwide language support"* enabled and the `.exe` sits inside a non-ASCII directory path. Move the installer to an ASCII-only folder (such as `Downloads`) before running it.
 
 ---
 
-## License | 开源协议
+## Contributing & License
 
-本项目采用 [Apache-2.0](LICENSE) 协议开源。
+Before contributing code or retrieval changes, please read [agent.md](agent.md) and [rules.md](rules.md) — Tbrain enforces strict regression invariants (verbatim user words first, code-verified rule state, vector fallback strictly secondary, paired evaluation before adopting new mechanisms).
 
----
+Licensed under the [Apache-2.0](LICENSE) License.
 
-如果这个项目对你的日常开发有帮助，欢迎给它一个 Star。
+If Tbrain saves you from repeating yourself across coding sessions, consider giving it a Star.

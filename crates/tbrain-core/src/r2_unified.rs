@@ -129,14 +129,110 @@ fn has_legacy_quote_framing(direct_prose: &str) -> bool {
         .any(|p| direct_prose.contains(p) || norm.contains(p))
 }
 
-/// `C1` Active-Adoption Guard (`5` positive entries, polarity-checked):
+/// Explicit positive-adoption phrases (`C1`). Bare `"执行"` is intentionally excluded so generic
+/// questions like `"执行时间是多少？"` NEVER promote accompanying blockquotes.
+const POS_ADOPT: &[&str] = &[
+    "照做",
+    "按以下执行",
+    "照此执行",
+    "严格执行",
+    "遵照执行",
+    "生效",
+    "adopt",
+    "follow",
+];
+
+/// Characters that immediately precede `别` to form a non-prohibitive `X别` compound word
+/// (e.g. `识别`, `分别`, `区别`, `级别`, `类别`, `特别`, `个别`, `性别`, `辨别`, `判别`, `鉴别`).
+#[inline]
+fn is_bie_compound_prefix(c: Option<char>) -> bool {
+    matches!(
+        c,
+        Some(
+            '识' | '分' | '区' | '级' | '类' | '特' | '个' | '性' | '辨' | '判'
+                | '鉴' | '甄' | '差' | '有' | '无' | '国' | '组' | '版' | '告'
+                | '道' | '离'
+        )
+    )
+}
+
+/// Characters that immediately follow `用` to form a noun `用X` (`用户`, `用途`, `用例`, `用法`, ...)
+/// rather than a verb phrase (`别用这个`, `别用 relay_ctx`, `别用于生产`).
+#[inline]
+fn is_yong_noun_suffix(c: Option<char>) -> bool {
+    matches!(
+        c,
+        Some('户' | '途' | '例' | '法' | '量' | '品' | '具' | '处' | '意')
+    )
+}
+
+/// True when `clause` contains a prohibitive `别` (NOT inside an `X别` compound like `识别`).
+fn contains_prohibitive_bie(clause: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(pos) = clause[start..].find('别') {
+        let abs = start + pos;
+        let prev = clause[..abs].chars().next_back();
+        if !is_bie_compound_prefix(prev) {
+            return true;
+        }
+        start = abs + '别'.len_utf8();
+    }
+    false
+}
+
+/// True when a clause carries explicit negation polarity.
+fn clause_has_negation(trimmed: &str, norm: &str) -> bool {
+    trimmed.contains('不')
+        || contains_prohibitive_bie(trimmed)
+        || trimmed.contains('勿')
+        || trimmed.contains('未')
+        || trimmed.contains('非')
+        || norm.contains("not ")
+        || norm.contains("n't ")
+        || norm.contains("never ")
+}
+
+fn clause_matches_pos_adopt(trimmed: &str, norm: &str) -> bool {
+    POS_ADOPT.iter().any(|p| {
+        if p.is_ascii() {
+            contains_ascii_word(norm, p)
+        } else {
+            trimmed.contains(p)
+        }
+    })
+}
+
+/// True when any clause combines explicit negation polarity with an adoption phrase
+/// (e.g. `"do not adopt"`, `"never adopt"`, `"不要按以下执行"`).
+fn has_negative_adoption_clause(direct_prose: &str) -> bool {
+    for clause in direct_prose.split(|c: char| {
+        matches!(
+            c,
+            '。' | '！' | '？' | '；' | '，' | ',' | ';' | '.' | '!' | '?' | '\n'
+        )
+    }) {
+        let trimmed = clause.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let norm = normalize_polarity(trimmed);
+        if clause_has_negation(trimmed, &norm) && clause_matches_pos_adopt(trimmed, &norm) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `C1` Active-Adoption Guard (polarity-checked):
 /// true ONLY when direct prose around a `>` blockquote explicitly adopts it AND has
 /// NO negative-polarity / legacy framing in the message or clause.
 pub fn is_active_adoption_context(direct_prose: &str) -> bool {
-    if direct_prose.trim().is_empty() || has_legacy_quote_framing(direct_prose) {
+    if direct_prose.trim().is_empty()
+        || has_legacy_quote_framing(direct_prose)
+        || has_negative_adoption_clause(direct_prose)
+    {
         return false;
     }
-    const POS_ADOPT: &[&str] = &["照做", "执行", "生效", "adopt", "follow"];
     for clause in direct_prose.split(|c: char| {
         matches!(
             c,
@@ -149,25 +245,10 @@ pub fn is_active_adoption_context(direct_prose: &str) -> bool {
         }
         let norm = normalize_polarity(trimmed);
         // Reject any clause carrying explicit negation polarity before checking positive adoption.
-        if trimmed.contains('不')
-            || trimmed.contains('别')
-            || trimmed.contains('勿')
-            || trimmed.contains('未')
-            || trimmed.contains('非')
-            || norm.contains("not ")
-            || norm.contains("n't ")
-            || norm.contains("never ")
-        {
+        if clause_has_negation(trimmed, &norm) {
             continue;
         }
-        let matched = POS_ADOPT.iter().any(|p| {
-            if p.is_ascii() {
-                contains_ascii_word(&norm, p)
-            } else {
-                trimmed.contains(p)
-            }
-        });
-        if matched {
+        if clause_matches_pos_adopt(trimmed, &norm) {
             return true;
         }
     }
@@ -234,6 +315,17 @@ fn is_diff_hunk_body_line(line: &str) -> bool {
 /// Split full message body into contiguous `(Prose | Code | Quoted)` spans with full-block
 /// fence/diff tracking and `C1` active-adoption blockquote promotion.
 pub fn split_fields_guarded(body: &str, backs_active_rule: bool) -> GuardedFields {
+    split_fields_with_adoption(body, backs_active_rule, true)
+}
+
+/// Split full message body into contiguous `(Prose | Code | Quoted)` spans with full-block
+/// fence/diff tracking and optional `C1` active-adoption blockquote promotion (`allow_quote_adoption`).
+/// When `allow_quote_adoption` is `false` (e.g. `ablate.no_gov`), blockquotes stay `FieldKind::Quoted`.
+pub fn split_fields_with_adoption(
+    body: &str,
+    backs_active_rule: bool,
+    allow_quote_adoption: bool,
+) -> GuardedFields {
     let mut raw_lines: Vec<(usize, usize, FieldKind)> = Vec::new();
     let mut in_fence = false;
     let mut in_diff_hunk = false;
@@ -325,8 +417,13 @@ pub fn split_fields_guarded(body: &str, backs_active_rule: bool) -> GuardedField
         }
     }
     let has_legacy_quote_cue = has_legacy_quote_framing(&direct_prose);
-    let adopted_quote =
-        has_quoted && (backs_active_rule || is_active_adoption_context(&direct_prose));
+    // Negative adoption polarity ALWAYS takes precedence — even when `backs_active_rule` is true!
+    let has_negative_adoption =
+        has_legacy_quote_cue || has_negative_adoption_clause(&direct_prose);
+    let adopted_quote = allow_quote_adoption
+        && has_quoted
+        && !has_negative_adoption
+        && (backs_active_rule || is_active_adoption_context(&direct_prose));
 
     if adopted_quote {
         for item in &mut raw_lines {
@@ -1080,8 +1177,49 @@ fn contains_ascii_word_prefix(haystack_low: &str, prefix: &str) -> bool {
     false
 }
 
+/// True when `query` contains `"修改前"` as a temporal marker ("before the change"),
+/// rejecting `前X` compound nouns such as `"修改前端配置"`, `"修改前缀"`, `"修改前置条件"`.
+fn contains_before_change_cn(query: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(pos) = query[start..].find("修改前") {
+        let abs = start + pos;
+        let next = query[abs + "修改前".len()..].chars().next();
+        let is_qian_compound = matches!(
+            next,
+            Some(
+                '端' | '缀' | '置' | '景' | '提' | '向' | '导' | '驱' | '移' | '进'
+                    | '排' | '台' | '页' | '栏' | '后'
+            )
+        );
+        if !is_qian_compound {
+            return true;
+        }
+        start = abs + "修改前".len();
+    }
+    false
+}
+
+/// True when `clause` contains prohibitive `"别用"` / `"不要用"` without crossing a Chinese
+/// compound-word boundary such as `"识别用户身份"`, `"分别用"`, `"日志级别用"`, or `"不要用户"`.
+fn contains_chinese_dont_use(clause: &str, needle: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(pos) = clause[start..].find(needle) {
+        let abs = start + pos;
+        let prev = clause[..abs].chars().next_back();
+        let next = clause[abs + needle.len()..].chars().next();
+        let bad_prefix = needle == "别用" && is_bie_compound_prefix(prev);
+        let bad_suffix = is_yong_noun_suffix(next);
+        if !bad_prefix && !bad_suffix {
+            return true;
+        }
+        start = abs + needle.len();
+    }
+    false
+}
+
 /// Explicit `C4` Historical Audit Mode detector (`7` explicit past-version phrases ONLY).
-/// Generic words like `"audit"` or `"why was"` do NOT activate historical mode.
+/// Generic words like `"audit"` or `"why was"`, and compound nouns like `"修改前端配置"`,
+/// do NOT activate historical mode.
 pub fn is_historical_audit_query(query: &str) -> bool {
     let low = query.to_ascii_lowercase();
     const HIST_AUDIT: &[&str] = &[
@@ -1093,9 +1231,15 @@ pub fn is_historical_audit_query(query: &str) -> bool {
         "original version",
         "retired rule",
     ];
-    HIST_AUDIT
-        .iter()
-        .any(|p| if p.is_ascii() { low.contains(p) } else { query.contains(p) })
+    HIST_AUDIT.iter().any(|p| {
+        if *p == "修改前" {
+            contains_before_change_cn(query)
+        } else if p.is_ascii() {
+            low.contains(p)
+        } else {
+            query.contains(p)
+        }
+    })
 }
 
 /// Clause-level `C3` preservative/reinforcing negation guard (`4` entries):
@@ -1111,6 +1255,7 @@ fn is_preservative_negation_clause(clause: &str, norm: &str) -> bool {
 /// Minimal user-rejection detector on the immediately following user turn (`8` entries):
 /// - Evaluates clause-by-clause;
 /// - Skips `C3` preservative/reinforcing negation clauses (`"别忘了"`, `"不要去掉"`, `"don't drop"`, `"don't remove"`);
+/// - Guards `"别用"` / `"不要用"` against cross-word substrings (`"识别用户身份"`, `"分别用"`, `"不要用户"`);
 /// - Checks rejection strictly BEFORE any approval so `"not approved"` NEVER matches `"approved"`.
 pub fn is_user_rejection(user_text: &str) -> bool {
     const USER_REJECT: &[&str] = &[
@@ -1141,8 +1286,10 @@ pub fn is_user_rejection(user_text: &str) -> bool {
         let matched = USER_REJECT.iter().any(|p| {
             if *p == "reject" {
                 contains_ascii_word_prefix(&norm, p)
+            } else if *p == "别用" || *p == "不要用" {
+                contains_chinese_dont_use(trimmed, p)
             } else if p.is_ascii() {
-                norm.contains(p)
+                contains_ascii_word(&norm, p)
             } else {
                 trimmed.contains(p)
             }
@@ -1716,15 +1863,15 @@ impl TblexLexicon {
         (hex.as_str(), *ok)
     }
 
+    #[inline]
+    pub(crate) fn parse_allow_unpinned_value(raw: &str) -> bool {
+        raw == "1"
+    }
+
     pub fn allow_unpinned_from_env() -> bool {
         std::env::var("TBRAIN_LEXICON_ALLOW_UNPINNED")
             .ok()
-            .is_some_and(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on"
-                )
-            })
+            .is_some_and(|v| Self::parse_allow_unpinned_value(&v))
     }
 
     /// Strict SHA-256 verification against the pinned public CC-CEDICT `TBLEX01` digest.
@@ -2849,5 +2996,90 @@ mod tests {
         assert!(v2.is_stale && (v2.demotion_factor - 0.25).abs() < 1e-9);
         let ptr = v2.inline_pointer.unwrap();
         assert!(ptr.contains("R3") && ptr.contains("R4"), "both tombstones preserved: {ptr}");
+    }
+
+    #[test]
+    fn chinese_substring_traps_backs_active_rule_precedence_and_strict_unpinned_override() {
+        // 1. "识别用户身份" (and related X别+用 / 不要+用户 compounds) MUST NOT trigger rejection!
+        for safe in [
+            "识别用户身份",
+            "需要识别用户身份后再鉴权。",
+            "分别用两个队列处理请求。",
+            "日志级别用 INFO 即可。",
+            "不要用户手动输入验证码。",
+        ] {
+            assert!(!is_user_rejection(safe), "substring trap false rejection on: {safe}");
+        }
+        // Real prohibitive "别用" / "不要用" still trigger rejection!
+        assert!(is_user_rejection("别用 relay_ctx"));
+        assert!(is_user_rejection("先别用这个方案，改用新版。"));
+        assert!(is_user_rejection("不要用旧接口。"));
+
+        // 2. "修改前端配置" (and related 修改前X compounds) MUST NOT trigger historical mode!
+        for safe in [
+            "修改前端配置",
+            "帮我修改前端配置并重启",
+            "修改前缀路径为 /api/v2",
+            "修改前置条件校验",
+        ] {
+            assert!(
+                !is_historical_audit_query(safe),
+                "substring trap false historical audit on: {safe}"
+            );
+        }
+        assert!(is_historical_audit_query("修改前的端口配置是什么？"));
+        assert!(is_historical_audit_query("修改前超时是多少？"));
+
+        // 3. "执行时间是多少？" MUST NOT promote accompanying blockquote!
+        let generic_exec = "执行时间是多少？\n> billing_core 端口 = 9449。";
+        let f_generic = split_fields_guarded(generic_exec, false);
+        assert!(
+            !f_generic.adopted_quote && f_generic.quoted_chars > 0,
+            "generic 执行时间是多少？ must NOT promote quote"
+        );
+        // Explicit adoption phrases DO promote quote!
+        for explicit in [
+            "按以下执行：\n> billing_core 端口锁定 9441。",
+            "请照此执行：\n> billing_core 端口锁定 9441。",
+            "严格执行以下要求：\n> billing_core 端口锁定 9441。",
+            "遵照执行：\n> billing_core 端口锁定 9441。",
+        ] {
+            let f = split_fields_guarded(explicit, false);
+            assert!(
+                f.adopted_quote && f.quoted_chars == 0,
+                "explicit adoption phrase should promote quote: {explicit}"
+            );
+        }
+
+        // 4. Negative adoption polarity ("do not adopt" / "never adopt" / "不要按以下执行")
+        //    MUST win even when `backs_active_rule == true`!
+        for neg in [
+            "Do not adopt this old snippet:\n> billing_core port = 9449.",
+            "We should never adopt the snippet below:\n> billing_core port = 9449.",
+            "不要按以下执行：\n> billing_core 端口 9449。",
+        ] {
+            let f = split_fields_guarded(neg, true);
+            assert!(
+                !f.adopted_quote && f.quoted_chars > 0,
+                "negative adoption polarity MUST win over backs_active_rule: {neg}"
+            );
+        }
+
+        // Disabling quote adoption (`allow_quote_adoption = false`, used by `no_gov`) keeps quotes as Quoted!
+        let no_gov_f = split_fields_with_adoption(
+            "下面这条严格照做：\n> billing_core 端口锁定 9441。",
+            true,
+            false,
+        );
+        assert!(!no_gov_f.adopted_quote && no_gov_f.quoted_chars > 0);
+
+        // 5. `TBRAIN_LEXICON_ALLOW_UNPINNED` accepts ONLY literal "1"!
+        assert!(TblexLexicon::parse_allow_unpinned_value("1"));
+        for bad in ["true", "TRUE", "yes", "on", " 1 ", "0", "false", ""] {
+            assert!(
+                !TblexLexicon::parse_allow_unpinned_value(bad),
+                "allow_unpinned must reject non-literal value: {bad:?}"
+            );
+        }
     }
 }

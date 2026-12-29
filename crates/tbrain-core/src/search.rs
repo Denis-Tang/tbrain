@@ -6,7 +6,7 @@ use crate::r2_unified::{
     self, block_id_sort_key, compute_fallback_byte_cap, detect_cross_lingual_gap,
     dual_channel_user_share, evaluate_vector_gate, extract_lexicon_candidates, extract_prose_terms,
     project_field_spans, render_lexicon_note, select_lexicon_expansions, select_onehop_bridge_terms,
-    select_preferred_prose_span, select_rm3_expansion_terms, split_fields_guarded,
+    select_preferred_prose_span, select_rm3_expansion_terms, split_fields_with_adoption,
     GovernanceCatalog, GuardedFields, LexiconAuditNote, ProvenanceSet, RuleJoinValue,
     SelectedLexiconTerm, TblexLexicon, U2FieldStats, U2PassageTerms, U2Query,
     CLEAN_ASSISTANT_EXCERPT_CAP, EXPANSION_MIN_SESSIONS, MAX_FALLBACK_CHARS,
@@ -580,7 +580,7 @@ fn hydrate_session_from_raw(
     let mut session_has_in_window_user = false;
     for (index, (block, span)) in blocks.iter().zip(&spans).enumerate() {
         let backs_active = gov_active && catalog.backs_active_rule(&path, &block.block_id);
-        let gf = split_fields_guarded(&block.content, backs_active);
+        let gf = split_fields_with_adoption(&block.content, backs_active, gov_active);
         block_fields.push(gf);
         if block.role == NOTICE || (role != "all" && role != block.role) {
             continue;
@@ -592,7 +592,7 @@ fn hydrate_session_from_raw(
         if let Some(note) = rule_titles {
             for (title, quote) in &note.current {
                 let ids: Vec<usize> = if let Some(u2q) = u2_query {
-                    let gf_t = split_fields_guarded(title, false);
+                    let gf_t = split_fields_with_adoption(title, false, false);
                     U2PassageTerms::build(title, gf_t.spans, u2q)
                         .matched_ids()
                         .into_iter()
@@ -744,6 +744,7 @@ struct View<'a> {
     notes: &'a HashMap<(String, String), RuleNote>,
     gov_labels: &'a HashMap<(usize, usize), String>,
     gov_active: bool,
+    no_gov: bool,
     clock: &'a Clock,
     role: &'a str,
     stats: Stats,
@@ -839,6 +840,9 @@ impl View<'_> {
         block_idx: usize,
         block: &MessageBlock,
     ) -> Option<String> {
+        if self.no_gov {
+            return None;
+        }
         let base = self
             .notes
             .get(&(s.path.clone(), block.block_id.clone()))
@@ -883,7 +887,9 @@ impl View<'_> {
             role: before.role.clone(),
             // Propagate formal rule state (e.g. retired rule on U1 in Q06), NOT rejected-assistant
             // turn tags onto the rejecting user turn's own context!
-            rule: if user {
+            rule: if self.no_gov {
+                None
+            } else if user {
                 self.notes
                     .get(&(s.path.clone(), before.block_id.clone()))
                     .map(|n| n.label.clone())
@@ -1456,7 +1462,11 @@ fn try_search_via_segidx(
     };
 
     let ablate = config.ablate;
-    let notes = rule_notes(&meta_for_notes);
+    let notes = if ablate.no_gov {
+        HashMap::new()
+    } else {
+        rule_notes(&meta_for_notes)
+    };
     let catalog = GovernanceCatalog::build(&meta_for_notes, &request.query);
     let active_terms = u2_query.map_or(&query.terms, |u| &u.terms);
     let term_count = active_terms.len();
@@ -1474,7 +1484,7 @@ fn try_search_via_segidx(
             let mut matched_ids: BTreeSet<usize> = BTreeSet::new();
             for (title, _) in &note.current {
                 if let Some(u2q) = u2_query {
-                    let gf_t = split_fields_guarded(title, false);
+                    let gf_t = split_fields_with_adoption(title, false, false);
                     matched_ids.extend(U2PassageTerms::build(title, gf_t.spans, u2q).matched_ids());
                 } else {
                     matched_ids.extend(Terms::new(title, query).counts.into_keys());
@@ -1649,17 +1659,26 @@ fn try_search_via_segidx(
             let present_ids: HashSet<usize> = (0..term_count)
                 .filter(|&id| global_df[id] > 0 || title_term_dfs[id] > 0)
                 .collect();
-            let hit_labels: Vec<Option<&str>> = seg_out
-                .hits
-                .iter()
-                .map(|h| {
-                    notes
-                        .get(&(h.doc.rel_path.clone(), h.doc.block_id.clone()))
-                        .map(|n| n.label.as_str())
-                })
-                .collect();
+            let hit_labels: Vec<Option<&str>> = if ablate.no_gov {
+                Vec::new()
+            } else {
+                seg_out
+                    .hits
+                    .iter()
+                    .map(|h| {
+                        notes
+                            .get(&(h.doc.rel_path.clone(), h.doc.block_id.clone()))
+                            .map(|n| n.label.as_str())
+                    })
+                    .collect()
+            };
             let has_structural_filter = has_date_filter || request.role != "all";
             let lexicon_resolved = preselected_lexicon.as_ref().is_some_and(|(s, _)| !s.is_empty());
+            let (gate_active_rules, gate_retired_rules): (&[_], &[_]) = if ablate.no_gov {
+                (&[], &[])
+            } else {
+                (&meta_for_notes.rules, &meta_for_notes.retired_rules)
+            };
             let gate = evaluate_vector_gate(
                 &request.vector,
                 time_only,
@@ -1668,8 +1687,8 @@ fn try_search_via_segidx(
                 &request.query,
                 active_terms,
                 &present_ids,
-                &meta_for_notes.rules,
-                &meta_for_notes.retired_rules,
+                gate_active_rules,
+                gate_retired_rules,
                 &hit_labels,
                 has_lex_hits,
                 has_structural_filter,
@@ -1733,7 +1752,7 @@ fn try_search_via_segidx(
             for (idx, h) in seed_hits.iter().enumerate() {
                 if let Ok((body, _, _)) = seek_verified_block(store, &h.doc) {
                     let backs = gov_active && catalog.backs_active_rule(&h.doc.rel_path, &h.doc.block_id);
-                    let gf = split_fields_guarded(&body, backs);
+                    let gf = split_fields_with_adoption(&body, backs, gov_active);
                     let (tf, dl) = extract_prose_terms(&body, &gf.spans);
                     if !tf.is_empty() {
                         if !ablate.no_1hop && hop_seeds.len() < ONEHOP_TOP_SEEDS {
@@ -1986,7 +2005,11 @@ pub(crate) fn search_memory_with_config(
     }
 
     let mut meta = store.load_index_meta()?;
-    let notes = rule_notes(&meta);
+    let notes = if config.ablate.no_gov {
+        HashMap::new()
+    } else {
+        rule_notes(&meta)
+    };
     let catalog = GovernanceCatalog::build(&meta, &request.query);
     let entries: Vec<_> = std::mem::take(&mut meta.sessions).into_iter().filter(|s| in_range(s, range)).collect();
     let total_sessions_scanned = entries.len();
@@ -2758,20 +2781,28 @@ fn assemble_search_result(
                 / total_q_idf
         })
         .fold(0.0, f64::max);
-    let hit_rule_labels: Vec<Option<&str>> = pool
-        .iter()
-        .map(|e| {
-            let s = &sessions[e.session];
-            let b_idx = s.passages[e.passage].block;
-            let bid = &s.blocks[b_idx].block_id;
-            notes
-                .get(&(s.path.clone(), bid.clone()))
-                .map(|n| n.label.as_str())
-                .or_else(|| gov_labels.get(&(e.session, b_idx)).map(String::as_str))
-        })
-        .collect();
+    let hit_rule_labels: Vec<Option<&str>> = if ablate.no_gov {
+        Vec::new()
+    } else {
+        pool.iter()
+            .map(|e| {
+                let s = &sessions[e.session];
+                let b_idx = s.passages[e.passage].block;
+                let bid = &s.blocks[b_idx].block_id;
+                notes
+                    .get(&(s.path.clone(), bid.clone()))
+                    .map(|n| n.label.as_str())
+                    .or_else(|| gov_labels.get(&(e.session, b_idx)).map(String::as_str))
+            })
+            .collect()
+    };
     let has_structural_filter = has_date_filter || request.role != "all";
     let lexicon_resolved = lexicon_audit.is_some() && !pool.is_empty();
+    let (gate_active_rules, gate_retired_rules): (&[_], &[_]) = if ablate.no_gov {
+        (&[], &[])
+    } else {
+        (&meta.rules, &meta.retired_rules)
+    };
 
     let vec_gate = evaluate_vector_gate(
         &request.vector,
@@ -2781,8 +2812,8 @@ fn assemble_search_result(
         &request.query,
         active_terms,
         &present_term_ids,
-        &meta.rules,
-        &meta.retired_rules,
+        gate_active_rules,
+        gate_retired_rules,
         &hit_rule_labels,
         !pool.is_empty(),
         has_structural_filter,
@@ -2832,6 +2863,7 @@ fn assemble_search_result(
         notes,
         gov_labels: &gov_labels,
         gov_active,
+        no_gov: ablate.no_gov,
         clock,
         role: &request.role,
         stats,
@@ -3671,6 +3703,247 @@ mod tests {
         assert!(
             u2.context.is_some(),
             "no_gov must NOT suppress preceding assistant context on short user message"
+        );
+    }
+
+    #[test]
+    fn no_gov_disables_quote_promotion_rule_labels_and_vector_authority_checks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct CountEmb(AtomicUsize);
+        impl vector::Embed for CountEmb {
+            fn embed(&self, _texts: &[String]) -> Result<Vec<Vec<f32>>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                anyhow::bail!("probe-embed-invoked")
+            }
+            fn model(&self) -> &str {
+                "count-nogov-test"
+            }
+        }
+
+        // Part A: Phrase-driven quote promotion + formal rule labels/context labels disabled under `no_gov`
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ProjectStore::new(tmp.path(), "ng_full", "NoGovFull");
+        let t1 = parse_flexible_timestamp("2026-10-01T10:00:00Z").unwrap();
+        let t2 = parse_flexible_timestamp("2026-10-02T10:00:00Z").unwrap();
+        // Session s_quote has 2 occurrences of `zeta_quote_token` strictly inside a `>` blockquote
+        // preceded by explicit adoption prose ("下面这条严格照做：").
+        store
+            .append_message(
+                "codex",
+                "s_quote",
+                "user",
+                "下面这条严格照做：\n> zeta_quote_token 端口 9441，zeta_quote_token 必须保持。",
+                t1,
+            )
+            .unwrap();
+        store
+            .append_message(
+                "codex",
+                "s_quote",
+                "assistant",
+                "收到，确认 amber_ctx_probe 端口 9441。",
+                t1,
+            )
+            .unwrap();
+        // Session s_prose has 1 occurrence of `zeta_quote_token` in direct prose.
+        store
+            .append_message(
+                "codex",
+                "s_prose",
+                "user",
+                "普通记录：zeta_quote_token 端口 8080。",
+                t2,
+            )
+            .unwrap();
+
+        let mut meta = store.load_index_meta().unwrap();
+        let quote_path = meta
+            .sessions
+            .iter()
+            .find(|s| s.title.contains("照做"))
+            .unwrap()
+            .raw_rel_path
+            .clone();
+        let prose_path = meta
+            .sessions
+            .iter()
+            .find(|s| s.title.contains("8080"))
+            .unwrap()
+            .raw_rel_path
+            .clone();
+        meta.rules.push(crate::storage::LongTermRule {
+            id: "R1".into(),
+            text: "zeta_quote_token 规则".into(),
+            source_ref: format!("{quote_path}#U1"),
+            updated_at: "2026-10-01".into(),
+            version: 1,
+            ..Default::default()
+        });
+        meta.retired_rules.push(crate::storage::RetiredRule {
+            id: "R2".into(),
+            text: "旧 zeta_quote_token 规则".into(),
+            source_ref: format!("{prose_path}#U1"),
+            retired_at: "2026-10-03T10:00:00Z".into(),
+            version: 1,
+            ..Default::default()
+        });
+        store.write_index_and_meta(&meta).unwrap();
+
+        // With governance active: quote is promoted to Prose (2 hits) + R2 rule labels are visible.
+        let gov_cfg = SearchTrackConfig {
+            use_bm25f_fielded: true,
+            ..Default::default()
+        };
+        let r_gov = search_memory_with_config(
+            &store,
+            &SearchRequest {
+                query: "zeta_quote_token".into(),
+                ..Default::default()
+            },
+            gov_cfg,
+        )
+        .unwrap();
+        assert!(r_gov.hits[0].windows[0].excerpt.contains("9441"));
+        assert!(
+            r_gov
+                .hits
+                .iter()
+                .flat_map(|h| &h.windows)
+                .any(|w| w.rule.is_some()),
+            "governance active must emit formal rule labels"
+        );
+
+        // With `no_gov = true`: quote stays Quoted (0.20x) so direct prose `8080` outranks `9441`,
+        // AND every window + context rule label is None (no badges in rendered text)!
+        let mut no_gov_cfg = SearchTrackConfig {
+            use_bm25f_fielded: true,
+            ..Default::default()
+        };
+        no_gov_cfg.ablate.no_gov = true;
+        let r_nogov = search_memory_with_config(
+            &store,
+            &SearchRequest {
+                query: "zeta_quote_token".into(),
+                ..Default::default()
+            },
+            no_gov_cfg,
+        )
+        .unwrap();
+        assert!(
+            r_nogov.hits[0].windows[0].excerpt.contains("8080"),
+            "no_gov must NOT promote blockquote to prose (direct prose should outrank quoted 0.20x): {:?}",
+            r_nogov.hits.iter().map(|h| &h.windows[0].excerpt).collect::<Vec<_>>()
+        );
+        for h in &r_nogov.hits {
+            for w in &h.windows {
+                assert!(
+                    w.rule.is_none(),
+                    "no_gov must NOT emit window rule label: {:?}",
+                    w.rule
+                );
+                if let Some(c) = &w.context {
+                    assert!(
+                        c.rule.is_none(),
+                        "no_gov must NOT emit context rule label: {:?}",
+                        c.rule
+                    );
+                }
+            }
+        }
+        let rendered = render_text(&r_nogov);
+        assert!(
+            !rendered.contains("[规则") && !rendered.contains("[已撤销]"),
+            "no_gov rendered text must have zero rule labels/badges:\n{rendered}"
+        );
+
+        // Context rule label on assistant turn pointing back to R1-backed U1 must be present
+        // when gov is active and None when `no_gov` is active!
+        let r_ctx_gov = search_memory_with_config(
+            &store,
+            &SearchRequest {
+                query: "amber_ctx_probe".into(),
+                ..Default::default()
+            },
+            gov_cfg,
+        )
+        .unwrap();
+        assert!(
+            r_ctx_gov.hits[0].windows[0]
+                .context
+                .as_ref()
+                .and_then(|c| c.rule.as_deref())
+                .is_some_and(|r| r.contains("R1")),
+            "gov active must attach R1 label on preceding user context"
+        );
+        let r_ctx_nogov = search_memory_with_config(
+            &store,
+            &SearchRequest {
+                query: "amber_ctx_probe".into(),
+                ..Default::default()
+            },
+            no_gov_cfg,
+        )
+        .unwrap();
+        assert!(
+            r_ctx_nogov.hits[0].windows[0]
+                .context
+                .as_ref()
+                .is_some_and(|c| c.rule.is_none()),
+            "no_gov must suppress formal rule label on preceding user context"
+        );
+
+        // Part B: Vector authority-failure rule checks skipped under `no_gov`
+        let tmp_vec = tempfile::tempdir().unwrap();
+        let store_vec = ProjectStore::new(tmp_vec.path(), "ng_vec", "NoGovVec");
+        store_vec
+            .append_message("codex", "s1", "user", "不要调用第三方服务", t1)
+            .unwrap();
+        let mut meta_v = store_vec.load_index_meta().unwrap();
+        let p_v = meta_v.sessions[0].raw_rel_path.clone();
+        meta_v.retired_rules.push(crate::storage::RetiredRule {
+            id: "R1".into(),
+            text: "禁止外部接口".into(),
+            source_ref: format!("{p_v}#U1"),
+            retired_at: "2026-10-02T10:00:00Z".into(),
+            version: 1,
+            ..Default::default()
+        });
+        store_vec.write_index_and_meta(&meta_v).unwrap();
+
+        let emb_gov = Arc::new(CountEmb(AtomicUsize::new(0)));
+        let r_vec_gov = search_memory_with_config(
+            &store_vec,
+            &SearchRequest {
+                query: "外部接口".into(),
+                vector: "auto".into(),
+                embedder: Some(EmbedderRef(emb_gov.clone())),
+                ..Default::default()
+            },
+            gov_cfg,
+        )
+        .unwrap();
+        assert!(
+            r_vec_gov.vector.is_none() && emb_gov.0.load(Ordering::SeqCst) == 0,
+            "governance active must block vector fallback on retired-rule authority failure"
+        );
+
+        let emb = Arc::new(CountEmb(AtomicUsize::new(0)));
+        let r_vec_nogov = search_memory_with_config(
+            &store_vec,
+            &SearchRequest {
+                query: "外部接口".into(),
+                vector: "auto".into(),
+                embedder: Some(EmbedderRef(emb.clone())),
+                ..Default::default()
+            },
+            no_gov_cfg,
+        )
+        .unwrap();
+        assert!(
+            r_vec_nogov.vector.is_some() && emb.0.load(Ordering::SeqCst) > 0,
+            "no_gov must skip retired-rule vector authority checks so fallback triggers normally"
         );
     }
 }

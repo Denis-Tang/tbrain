@@ -4,6 +4,7 @@
 
 | 日期 | 研究问题 | 当时的结论 | 数据 |
 |---|---|---|---|
+| 2026-12-29 | [Wave 1：全景诊断实测（W1-A/B/C/D1/D2）](2026-12-29-wave1-diagnostics.md) | 底层持久化 300/300 全绿；暴露 `retire` 静默消失与 120 规则启动词膨胀至 4,429 tokens；LongMemEval_S 500 题 Tbrain 76.2% vs BM25 74.6%（时间题 +10.5 pp 大胜但助手题 -17.9 pp 失血相抵）；外部对齐 102 题下 Mem0 耗 5.61M/Graphiti 耗 17.18M 写入 tokens 且工程精确率与 LME 均不及 Tbrain 零调用写入。 | 冻结 `10d9592` Release + `D:\TbrainBench\arxiv-eval-2026\wave1\` |
 | 2026-12-29 | [Wave 0：真实重文档承压、写入放大与评测门禁基线](2026-12-29-wave0-heavy-stress-and-calibration.md) | 5,000 场重文档（97 MB）带时间搜索达 9.61 s、新会话写放大 40,071×；60 题 A/A 波动 3.33 pp、8 反事实代码世界变异全过，Mem0/Graphiti(Kuzu)/EverOS 就绪。 | 冻结 `10d9592` Release + `D:\TbrainBench\arxiv-eval-2026\wave0\` |
 | 2026-12-29 | [索引、搜索和批量读取耗时对照](2026-12-29-index-read-performance.md) | 32 项批量读取中位数下降约 81%，搜索和重建的中位数变化小于 3%。 | 2,000 场合成会话，Release CLI 配对测试 |
 | 2026-12-26 | [请求不等于执行：Ruler Toolbox 复核与勘误](2026-12-26-ruler-audit.md) | 取代原研究分支结论。时间题增益仅为探索信号，工具效果未被隔离，不默认采用。 | [按对话聚合](../eval/2026-12-26-ruler-audit.json) · [复算](../../bench/audit_ruler.py) |

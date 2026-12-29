@@ -333,6 +333,7 @@ mod tests {
         let mut memory = MemoryRules {
             project,
             rules: vec![],
+            retired_rules: vec![],
             sessions: vec![],
             damage: String::new(),
         };

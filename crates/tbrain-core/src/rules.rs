@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 pub struct MemoryRules {
     pub project: ProjectConfig,
     pub rules: Vec<LongTermRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_rules: Vec<RetiredRule>,
     pub sessions: Vec<SessionIndexEntry>,
     /// Empty unless the index records damage to sessions or decisions.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -24,7 +26,13 @@ pub fn resolve_memory_rules(cfg: &TbrainConfig, project_id: &str) -> Result<Memo
         .ok_or_else(|| anyhow!("未找到项目: {project_id}"))?;
     let store = ProjectStore::new(&cfg.memory_root, &project.id, &project.name);
     let meta = store.load_index_meta()?;
-    Ok(MemoryRules { project: project.clone(), damage: damage_note(&meta), rules: meta.rules, sessions: meta.sessions })
+    Ok(MemoryRules {
+        project: project.clone(),
+        damage: damage_note(&meta),
+        rules: meta.rules,
+        retired_rules: meta.retired_rules,
+        sessions: meta.sessions,
+    })
 }
 
 /// One entry of the rule history. Replaying all decisions in `at` order with
@@ -134,6 +142,20 @@ pub fn render_rules_text(cfg: &TbrainConfig, memory: &MemoryRules) -> String {
             "- {} v{} · {} · {scope}{} · {}\n  原话：「{words}」{}（出处 {}）\n",
             rule.id, rule.version, rule.level.label(), rule.repeat_note(), rule.text, if cut { "（节选）" } else { "" }, rule.source_ref
         ));
+    }
+    if !crate::r1_hooks::R2Ablations::from_env().no_gov {
+        let tombstones = crate::r2_unified::compact_revocation_tombstones(
+            &memory.rules,
+            &memory.retired_rules,
+            crate::r2_unified::MAX_REVOCATION_TOMBSTONES,
+        );
+        if !tombstones.is_empty() {
+            out.push_str("【已撤销墓碑】\n");
+            for line in tombstones {
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
     }
     out
 }

@@ -5,6 +5,7 @@ pub mod hook;
 pub mod hosts;
 pub mod origin;
 pub mod r1_hooks;
+pub mod r2_unified;
 pub mod read;
 pub mod reindex;
 pub mod role;

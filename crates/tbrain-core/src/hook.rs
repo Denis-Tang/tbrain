@@ -1,5 +1,9 @@
 use crate::config::{normalize_path_key, ProjectConfig, TbrainConfig};
 use crate::origin::is_host_notice;
+use crate::r1_hooks::R2Ablations;
+use crate::r2_unified::{
+    compact_revocation_tombstones, compact_startup_footer, MAX_REVOCATION_TOMBSTONES,
+};
 use crate::role::{detect_role, is_antigravity, role_and_caller, AgentRole};
 use crate::ruleops::{evidence_excerpt, EXCERPT_CHARS};
 use crate::storage::{
@@ -437,27 +441,34 @@ fn startup_note(
 ) -> String {
     let command = current_injected_command();
     let id = &project.id;
+    let compact = !R2Ablations::from_env().no_compact_startup;
 
     let mut lines = Vec::new();
-    lines.push(format!(
-        "[Tbrain 项目记忆 · {}] {}",
-        project.name,
-        store.index_path().display()
-    ));
-    lines.push(format!("当前会话 `{session_id}`。"));
-    lines.push(render_rules(store, project, meta, worktree));
-    lines.push(format!(
-        "用户提出、修改或取消长期要求，或纠正你违反了要求时，用 flag 记录（依据是用户原话）：\n\
-         新增 `{command} flag --project \"{id}\" --host-key \"{host_key}\" --op add --level constraint|principle|decision --scope project|worktree --title \"<短标题>\" --quote \"<原话片段>\"`\n\
-         修改或撤销加 `--op supersede|retire --target R<n> --base-version <当前版本>`；只纠正记错的标题、级别或范围时用 `--reuse-evidence` 代替 `--quote`。\n\
-         用户因为你没做到而再次强调或纠正一条已有规则时不要新增，用 `--op repeat --target R<n> --quote \"<原话片段>\"` 记一次；布置任务时顺带提到规则不用记。用户明说要改或取消某条约束时，直接记录，不用再确认；只是这次的要求和硬约束冲突、没说要改约束时，先问用户是否修改或撤销。"
-    ));
+    if compact {
+        lines.push(format!("[Tbrain 项目记忆 · {}] 会话 `{session_id}`", project.name));
+        lines.push(render_rules(store, project, meta, worktree));
+        lines.push(compact_startup_footer(&command, id, host_key));
+    } else {
+        lines.push(format!(
+            "[Tbrain 项目记忆 · {}] {}",
+            project.name,
+            store.index_path().display()
+        ));
+        lines.push(format!("当前会话 `{session_id}`。"));
+        lines.push(render_rules(store, project, meta, worktree));
+        lines.push(format!(
+            "用户提出、修改或取消长期要求，或纠正你违反了要求时，用 flag 记录（依据是用户原话）：\n\
+             新增 `{command} flag --project \"{id}\" --host-key \"{host_key}\" --op add --level constraint|principle|decision --scope project|worktree --title \"<短标题>\" --quote \"<原话片段>\"`\n\
+             修改或撤销加 `--op supersede|retire --target R<n> --base-version <当前版本>`；只纠正记错的标题、级别或范围时用 `--reuse-evidence` 代替 `--quote`。\n\
+             用户因为你没做到而再次强调或纠正一条已有规则时不要新增，用 `--op repeat --target R<n> --quote \"<原话片段>\"` 记一次；布置任务时顺带提到规则不用记。用户明说要改或取消某条约束时，直接记录，不用再确认；只是这次的要求和硬约束冲突、没说要改约束时，先问用户是否修改或撤销。"
+        ));
 
-    lines.push(format!(
-        "查以前说过的话：`{command} search --project \"{id}\" --query \"<关键词>\"`。关键词用记忆原文的语言，几件事分开搜；问题带时间（“上周”“two weeks ago”）就原样写进查询。\n\
-         结果先列用户原话 [USER]，再列助手回复 [ASSISTANT]；助手的估算不能当作用户事实。第一行写明还有多少没显示，需要就加 `--page 2`。算日子以结果给出的日期和天数为准。\n\
-         要细看就先读整场，一次可读多场：`{command} read --project \"{id}\" --target \"<会话路径>\"`；会话很长时才加 `--around-block <消息编号>`。"
-    ));
+        lines.push(format!(
+            "查以前说过的话：`{command} search --project \"{id}\" --query \"<关键词>\"`。关键词用记忆原文的语言，几件事分开搜；问题带时间（“上周”“two weeks ago”）就原样写进查询。\n\
+             结果先列用户原话 [USER]，再列助手回复 [ASSISTANT]；助手的估算不能当作用户事实。第一行写明还有多少没显示，需要就加 `--page 2`。算日子以结果给出的日期和天数为准。\n\
+             要细看就先读整场，一次可读多场：`{command} read --project \"{id}\" --target \"<会话路径>\"`；会话很长时才加 `--around-block <消息编号>`。"
+        ));
+    }
     if command.starts_with('"') {
         lines.push(POWERSHELL_COMMAND_HINT.into());
     }
@@ -467,6 +478,7 @@ fn startup_note(
 
 /// Characters of constraint text shown in full before the rest are listed by title.
 const CONSTRAINT_BUDGET: usize = 3000;
+const COMPACT_CONSTRAINT_BUDGET: usize = 1500;
 
 /// Builds the startup note for `rec` and remembers which rules it showed.
 fn deliver_startup(
@@ -550,14 +562,19 @@ fn brief_rule(rule: &LongTermRule, head: &str) -> String {
 }
 
 fn render_briefs(project: &ProjectConfig, mut entries: Vec<(RuleLevel, String)>) -> String {
-    const BUDGET: usize = 4000;
+    let compact = !R2Ablations::from_env().no_compact_startup;
+    let budget: usize = if compact { 1800 } else { 4000 };
     entries.sort_by_key(|(level, _)| *level == RuleLevel::Decision);
     let mut previous = None;
     let mut used = 0;
     for (level, line) in &mut entries {
         if previous != Some(*level) {
             let heading = if *level == RuleLevel::Decision {
-                "【决定与经验】已定背景，非硬约束。冲突时以用户现在说的为准。\n"
+                if compact {
+                    "【决定与经验】已定背景，以用户现在说的为准。\n"
+                } else {
+                    "【决定与经验】已定背景，非硬约束。冲突时以用户现在说的为准。\n"
+                }
             } else {
                 "【长期原则】\n"
             };
@@ -567,14 +584,14 @@ fn render_briefs(project: &ProjectConfig, mut entries: Vec<(RuleLevel, String)>)
         used += 1 + line.chars().count();
     }
     let mut more = String::new();
-    if used > BUDGET {
+    if used > budget {
         let command = current_injected_command();
         let total = entries.len();
         while let Some((_, line)) = entries.pop() {
             used -= 1 + line.chars().count();
             let hidden = total - entries.len();
             more = format!("\n还有 {hidden} 条原则或决定，用 `{command} rules --project \"{}\"` 查看。", project.id);
-            if used + more.chars().count() <= BUDGET {
+            if used + more.chars().count() <= budget {
                 break;
             }
         }
@@ -589,6 +606,8 @@ fn render_briefs(project: &ProjectConfig, mut entries: Vec<(RuleLevel, String)>)
 
 /// The rules block of the startup note (docs/MEMORY_RULES.md §4).
 pub(crate) fn render_rules(store: &ProjectStore, project: &ProjectConfig, meta: &IndexMeta, worktree: Option<&str>) -> String {
+    let compact = !R2Ablations::from_env().no_compact_startup;
+    let constraint_budget = if compact { COMPACT_CONSTRAINT_BUDGET } else { CONSTRAINT_BUDGET };
     let visible = visible_rules(meta, worktree);
     let often = visible.iter().any(|r| r.repeats.len() >= 2);
     let (constraints, briefs): (Vec<_>, Vec<_>) =
@@ -604,7 +623,7 @@ pub(crate) fn render_rules(store: &ProjectStore, project: &ProjectConfig, meta: 
         // every older one is listed by title so the order stays "newest first".
         let entry = overflow.is_empty().then(|| render_constraint(store, project, rule, ""));
         let len = entry.as_ref().map_or(0, |e| e.chars().count());
-        if let Some(entry) = entry.filter(|_| used == 0 || used + len <= CONSTRAINT_BUDGET) {
+        if let Some(entry) = entry.filter(|_| used == 0 || used + len <= constraint_budget) {
             used += len;
             out.push('\n');
             out.push_str(&entry);
@@ -619,6 +638,20 @@ pub(crate) fn render_rules(store: &ProjectStore, project: &ProjectConfig, meta: 
         out.push_str(&format!("\n另有 {} 条硬约束因篇幅未展开原话，同样必须遵守：\n{}", overflow.len(), overflow.join("\n")));
     }
     out.push_str(&render_briefs(project, briefs.iter().map(|r| (r.level, brief_rule(r, ""))).collect()));
+    if compact {
+        let tombstones = compact_revocation_tombstones(
+            &meta.rules,
+            &meta.retired_rules,
+            MAX_REVOCATION_TOMBSTONES,
+        );
+        if !tombstones.is_empty() {
+            out.push_str("\n【已撤销墓碑】");
+            for line in tombstones {
+                out.push('\n');
+                out.push_str(&line);
+            }
+        }
+    }
     out.push_str(&crate::rules::damage_note(meta));
     if often {
         out.push_str("\n标明“重复纠正”的规则光靠提醒没有管住：动手前先逐条核对；能自动检查的，向用户提议在项目里加测试或检查脚本。");

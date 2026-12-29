@@ -50,7 +50,48 @@ pub enum SegIdxMode {
     ForceRebuild,
 }
 
-/// Crate-wide Round-1 configuration parsed once per request from environment variables.
+/// Leave-one-out component ablation switches parsed from `TBRAIN_R2_ABLATE` (comma-separated).
+/// All R2-Unified components are enabled by default (`false` = component active, `true` = ablated).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct R2Ablations {
+    pub no_fielded: bool,
+    pub no_rm3: bool,
+    pub no_1hop: bool,
+    pub no_gov: bool,
+    pub no_prov_dedup: bool,
+    pub no_lexicon: bool,
+    pub no_intra_chrono: bool,
+    pub no_segidx_buf: bool,
+    pub no_compact_startup: bool,
+}
+
+impl R2Ablations {
+    pub fn from_env() -> Self {
+        let raw = std::env::var("TBRAIN_R2_ABLATE").unwrap_or_default();
+        Self::parse(&raw)
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        let mut out = Self::default();
+        for tok in raw.split([',', ';', ' ']) {
+            match tok.trim().to_ascii_lowercase().as_str() {
+                "no_fielded" => out.no_fielded = true,
+                "no_rm3" => out.no_rm3 = true,
+                "no_1hop" => out.no_1hop = true,
+                "no_gov" => out.no_gov = true,
+                "no_prov_dedup" => out.no_prov_dedup = true,
+                "no_lexicon" => out.no_lexicon = true,
+                "no_intra_chrono" => out.no_intra_chrono = true,
+                "no_segidx_buf" => out.no_segidx_buf = true,
+                "no_compact_startup" => out.no_compact_startup = true,
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// Crate-wide Round-1/Round-2 configuration parsed once per request from environment variables.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SearchTrackConfig {
     pub mode: R1TrackMode,
@@ -59,6 +100,7 @@ pub struct SearchTrackConfig {
     pub t4_cascade: bool,
     pub t5_vector_gate: bool,
     pub use_bm25f_fielded: bool,
+    pub ablate: R2Ablations,
 }
 
 /// Blueprint alias for `SearchTrackConfig`.
@@ -113,18 +155,10 @@ impl SearchTrackConfig {
             })
         };
 
-        let t4_cascade = parse_flag("TBRAIN_R1_T4_CASCADE");
+        let ablate = R2Ablations::from_env();
+        let t4_cascade = false;
         let t5_vector_gate = parse_flag("TBRAIN_R1_T5_GATE");
-        let use_bm25f_fielded = matches!(factorial, R1Factorial::T10 | R1Factorial::T11)
-            || (factorial == R1Factorial::None
-                && matches!(
-                    mode,
-                    R1TrackMode::Track1
-                        | R1TrackMode::Track2
-                        | R1TrackMode::Track3
-                        | R1TrackMode::Track4
-                        | R1TrackMode::Combined
-                ));
+        let use_bm25f_fielded = !ablate.no_fielded && factorial != R1Factorial::T00;
 
         Self {
             mode,
@@ -133,13 +167,14 @@ impl SearchTrackConfig {
             t4_cascade,
             t5_vector_gate,
             use_bm25f_fielded,
+            ablate,
         }
     }
 
-    /// True when running pure foundation baseline (no Track 1–4 ranking overrides).
+    /// True when running pure foundation baseline (only via explicit `TBRAIN_R1_FACTORIAL=T00`).
     #[inline]
     pub fn is_baseline(&self) -> bool {
-        self.mode == R1TrackMode::Baseline && matches!(self.factorial, R1Factorial::None | R1Factorial::T00)
+        self.factorial == R1Factorial::T00
     }
 }
 
@@ -213,10 +248,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_config_is_baseline_and_segidx_auto() {
+    fn default_config_and_r2_ablation_parser() {
         let cfg = SearchTrackConfig::default();
-        assert!(cfg.is_baseline());
         assert_eq!(cfg.segidx, SegIdxMode::Auto);
-        assert!(!cfg.use_bm25f_fielded);
+        assert!(!cfg.is_baseline());
+        assert_eq!(cfg.ablate, R2Ablations::default());
+
+        let ab = R2Ablations::parse(
+            "no_fielded, no_rm3, no_1hop, no_gov, no_prov_dedup, no_lexicon, no_intra_chrono, no_segidx_buf, no_compact_startup",
+        );
+        assert!(ab.no_fielded);
+        assert!(ab.no_rm3);
+        assert!(ab.no_1hop);
+        assert!(ab.no_gov);
+        assert!(ab.no_prov_dedup);
+        assert!(ab.no_lexicon);
+        assert!(ab.no_intra_chrono);
+        assert!(ab.no_segidx_buf);
+        assert!(ab.no_compact_startup);
     }
 }

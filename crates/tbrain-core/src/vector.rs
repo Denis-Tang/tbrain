@@ -201,9 +201,99 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Sliding-window passage chunking (`T5` long-message support > 112 tokens, stride 80).
+
+/// Default sliding-window chunk size in estimated model tokens (fits MiniLM 128-token ceiling).
+pub const CHUNK_MAX_TOKENS: usize = 112;
+/// Default sliding-window stride in estimated model tokens (32-token overlap).
+pub const CHUNK_STRIDE_TOKENS: usize = 80;
+
+/// One UTF-8-safe chunk of a message with its exact byte range inside the original message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextChunk {
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub text: String,
+}
+
+/// Split `text` into overlapping token-bounded chunks (`max_tokens`, `stride`) so long messages
+/// (e.g. 6 KB diffs with buried needles at the tail) are never truncated by 128-token embedders.
+/// Short messages (`<= max_tokens` estimated tokens) return a single unmodified chunk `(0..len)`.
+pub fn sliding_window_chunks(text: &str, max_tokens: usize, stride: usize) -> Vec<TextChunk> {
+    let max_tokens = max_tokens.max(16);
+    let stride = stride.clamp(1, max_tokens);
+    if text.is_empty() {
+        return vec![TextChunk {
+            byte_start: 0,
+            byte_end: 0,
+            text: String::new(),
+        }];
+    }
+
+    let mut tok_spans: Vec<(usize, usize)> = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((idx, c)) = chars.next() {
+        if c.is_whitespace() {
+            continue;
+        }
+        if crate::text::is_cjk(c) {
+            tok_spans.push((idx, idx + c.len_utf8()));
+            continue;
+        }
+        if c.is_ascii_alphanumeric() {
+            let start = idx;
+            let mut end = idx + c.len_utf8();
+            while let Some(&(ni, nc)) = chars.peek() {
+                if nc.is_ascii_alphanumeric() {
+                    end = ni + nc.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            let mut seg_s = start;
+            while seg_s < end {
+                let seg_e = (seg_s + 5).min(end);
+                tok_spans.push((seg_s, seg_e));
+                seg_s = seg_e;
+            }
+            continue;
+        }
+        tok_spans.push((idx, idx + c.len_utf8()));
+    }
+
+    if tok_spans.len() <= max_tokens {
+        return vec![TextChunk {
+            byte_start: 0,
+            byte_end: text.len(),
+            text: text.to_string(),
+        }];
+    }
+
+    let mut chunks = Vec::new();
+    let mut pos = 0usize;
+    while pos < tok_spans.len() {
+        let end_tok = (pos + max_tokens).min(tok_spans.len());
+        let bs = tok_spans[pos].0;
+        let be = tok_spans[end_tok - 1].1;
+        chunks.push(TextChunk {
+            byte_start: bs,
+            byte_end: be,
+            text: text[bs..be].to_string(),
+        });
+        if end_tok == tok_spans.len() {
+            break;
+        }
+        pos += stride;
+    }
+    chunks
+}
+
+// ---------------------------------------------------------------------------------------------
 // Cache: derived, per project and model, outside the memory directory.
 
-const MAGIC: &[u8; 4] = b"TBV1";
+const MAGIC_V1: &[u8; 4] = b"TBV1";
+const MAGIC_V2: &[u8; 4] = b"TBV2";
 
 /// Stable across builds and platforms (unlike `DefaultHasher`).
 fn key(text: &str) -> u64 {
@@ -217,6 +307,7 @@ fn key(text: &str) -> u64 {
 
 pub struct VectorCache {
     path: PathBuf,
+    model_id: String,
     dim: usize,
     vectors: HashMap<u64, Vec<f32>>,
     dirty: bool,
@@ -235,18 +326,58 @@ impl VectorCache {
 
     /// An unreadable or foreign file is treated as empty; it is only a cache.
     pub fn load(path: PathBuf) -> Self {
-        let mut cache = Self { path, dim: 0, vectors: HashMap::new(), dirty: false };
+        Self::load_checked(path, None)
+    }
+
+    /// Load cache and strictly validate embedded `model` identity (prevents cross-model cache
+    /// collisions if files are copied or renamed; legacy/mismatched caches cleanly rebuild).
+    pub fn load_for_model(path: PathBuf, expected_model: &str) -> Self {
+        Self::load_checked(path, Some(expected_model))
+    }
+
+    fn load_checked(path: PathBuf, expected_model: Option<&str>) -> Self {
+        let mut cache = Self {
+            path,
+            model_id: expected_model.unwrap_or_default().to_string(),
+            dim: 0,
+            vectors: HashMap::new(),
+            dirty: false,
+        };
         let Ok(bytes) = std::fs::read(&cache.path) else { return cache };
-        if bytes.len() < 8 || &bytes[..4] != MAGIC {
+        if bytes.len() < 8 {
             return cache;
         }
-        let dim = u32::from_le_bytes(bytes[4..8].try_into().expect("4 bytes")) as usize;
+        let (dim, body) = if &bytes[..4] == MAGIC_V2 {
+            let mlen = u16::from_le_bytes(bytes[4..6].try_into().expect("2 bytes")) as usize;
+            let hdr_end = 6 + mlen + 4;
+            if bytes.len() < hdr_end {
+                return cache;
+            }
+            let Ok(stored_model) = std::str::from_utf8(&bytes[6..6 + mlen]) else {
+                return cache;
+            };
+            if let Some(exp) = expected_model {
+                if !stored_model.is_empty() && stored_model != exp {
+                    return cache;
+                }
+            }
+            if cache.model_id.is_empty() {
+                cache.model_id = stored_model.to_string();
+            }
+            let dim = u32::from_le_bytes(bytes[6 + mlen..hdr_end].try_into().expect("4 bytes")) as usize;
+            (dim, &bytes[hdr_end..])
+        } else if &bytes[..4] == MAGIC_V1 {
+            let dim = u32::from_le_bytes(bytes[4..8].try_into().expect("4 bytes")) as usize;
+            (dim, &bytes[8..])
+        } else {
+            return cache;
+        };
         let record = 8 + dim * 4;
-        if dim == 0 || (bytes.len() - 8) % record != 0 {
+        if dim == 0 || body.len() % record != 0 {
             return cache;
         }
         cache.dim = dim;
-        for chunk in bytes[8..].chunks_exact(record) {
+        for chunk in body.chunks_exact(record) {
             let k = u64::from_le_bytes(chunk[..8].try_into().expect("8 bytes"));
             let v: Vec<f32> = chunk[8..].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().expect("4 bytes"))).collect();
             // A damaged record is dropped and recomputed when next needed.
@@ -349,8 +480,12 @@ impl VectorCache {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let mut bytes = Vec::with_capacity(8 + self.vectors.len() * (8 + self.dim * 4));
-        bytes.extend_from_slice(MAGIC);
+        let mbytes = self.model_id.as_bytes();
+        let mlen = mbytes.len().min(u16::MAX as usize);
+        let mut bytes = Vec::with_capacity(10 + mlen + self.vectors.len() * (8 + self.dim * 4));
+        bytes.extend_from_slice(MAGIC_V2);
+        bytes.extend_from_slice(&(mlen as u16).to_le_bytes());
+        bytes.extend_from_slice(&mbytes[..mlen]);
         bytes.extend_from_slice(&(self.dim as u32).to_le_bytes());
         let mut keys: Vec<_> = self.vectors.keys().copied().collect();
         keys.sort_unstable();
@@ -416,5 +551,41 @@ mod tests {
     fn cache_paths_keep_chinese_projects_apart() {
         assert_ne!(VectorCache::path_for("酒店", "m"), VectorCache::path_for("支付", "m"));
         assert_ne!(VectorCache::path_for("a_b", "m"), VectorCache::path_for("a b", "m"));
+    }
+
+    #[test]
+    fn sliding_window_chunks_preserve_short_and_cover_6kb_tails() {
+        let short = "Short message under 112 tokens.";
+        let sc = sliding_window_chunks(short, CHUNK_MAX_TOKENS, CHUNK_STRIDE_TOKENS);
+        assert_eq!(sc.len(), 1);
+        assert_eq!((sc[0].byte_start, sc[0].byte_end), (0, short.len()));
+
+        let long = format!(
+            "{}NEEDLE_AT_TAIL_9988",
+            "ordinary repeated log sentence with padding tokens. ".repeat(140)
+        );
+        assert!(long.len() > 6_000);
+        let chunks = sliding_window_chunks(&long, CHUNK_MAX_TOKENS, CHUNK_STRIDE_TOKENS);
+        assert!(chunks.len() > 4);
+        assert!(chunks.last().unwrap().text.contains("NEEDLE_AT_TAIL_9988"));
+        for c in &chunks {
+            assert_eq!(&long[c.byte_start..c.byte_end], c.text);
+        }
+    }
+
+    #[test]
+    fn tbv2_cache_rejects_mismatched_model_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("cache.bin");
+        let mut c = VectorCache::load_for_model(path.clone(), "model-a");
+        c.dim = 2;
+        c.vectors.insert(key("hello"), vec![0.6, 0.8]);
+        c.dirty = true;
+        c.save().unwrap();
+
+        let ok = VectorCache::load_for_model(path.clone(), "model-a");
+        assert_eq!(ok.len(), 1);
+        let bad = VectorCache::load_for_model(path, "model-b");
+        assert_eq!(bad.len(), 0);
     }
 }

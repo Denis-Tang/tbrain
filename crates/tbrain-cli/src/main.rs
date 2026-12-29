@@ -171,8 +171,8 @@ enum Commands {
         /// auto：查询里的时间说法（“上周”“two weeks ago”）让那段时间的会话排在前面；off：只按关键词
         #[arg(long, default_value = "auto", value_parser = ["auto", "off"])]
         time: String,
-        /// auto：查询的词在记忆里搜不到时，才用本地向量模型按意思找几条（需 `tbrain vector install`）；off：只按关键词
-        #[arg(long, default_value = "auto", value_parser = ["auto", "off"])]
+        /// off（默认，纯非向量）；auto：查询的词在记忆里搜不到时，才按 R1 门控调用本地向量模型按意思找几条（需 `tbrain vector install`）
+        #[arg(long, default_value = "off", value_parser = ["auto", "off"])]
         vector: String,
         #[arg(long)]
         json: bool,
@@ -567,8 +567,19 @@ fn run() -> Result<()> {
             vector,
             json,
         } => with_usage("search", &project, |cfg, usage, output| {
+            let store = project_store(cfg, &project)?;
+            let worktree = std::env::current_dir().ok().and_then(|cwd| {
+                let cwd_str = cwd.to_string_lossy();
+                let belongs = cfg
+                    .resolve_project_for_cwd(&cwd_str)
+                    .is_some_and(|p| p.id == store.project_id);
+                belongs
+                    .then(|| tbrain_core::gitinfo::worktree_of(&cwd))
+                    .flatten()
+                    .map(|w| tbrain_core::gitinfo::display_path(&w.top))
+            });
             let result = search_memory(
-                &project_store(cfg, &project)?,
+                &store,
                 &SearchRequest {
                     query,
                     mode,
@@ -583,6 +594,7 @@ fn run() -> Result<()> {
                     clock: None,
                     vector,
                     embedder: None,
+                    worktree,
                 },
             )?;
             usage.set_counts(

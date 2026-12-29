@@ -302,6 +302,17 @@ pub fn split_fields_with_spans(body: &str) -> (String, String, String, Vec<Field
             kind,
         });
     }
+    // C1 active-adoption guard: promote explicitly adopted blockquotes into `prose`
+    if !quoted.is_empty() && crate::r2_unified::is_active_adoption_context(&prose) {
+        prose.push('\n');
+        prose.push_str(&quoted);
+        quoted.clear();
+        for sp in &mut spans {
+            if sp.kind == FieldKind::Quoted {
+                sp.kind = FieldKind::Prose;
+            }
+        }
+    }
     (prose, code, quoted, spans)
 }
 
@@ -394,6 +405,26 @@ fn tokenize_fields_tbrain(prose: &str, code: &str, quoted: &str) -> FieldedToken
         let e = map.entry(term).or_insert((0, 0, 0));
         e.2 = e.2.saturating_add(1);
     });
+
+    // Preserve compound identifiers (`snake_case`/`kebab-case`/`dot.path`/`CamelCase`) without
+    // altering `dl_*` norms so `segidx` supports O(1) exact compound-ID lookups.
+    let mut add_compound = |field: &str, slot: usize| {
+        crate::text::extract_compound_ids(field, |term, _| {
+            if !term.bytes().all(|b| b.is_ascii_alphanumeric())
+                || crate::text::english_stem(&term) != term
+            {
+                let e = map.entry(term).or_insert((0, 0, 0));
+                match slot {
+                    0 => e.0 = e.0.saturating_add(1),
+                    1 => e.1 = e.1.saturating_add(1),
+                    _ => e.2 = e.2.saturating_add(1),
+                }
+            }
+        });
+    };
+    add_compound(prose, 0);
+    add_compound(code, 1);
+    add_compound(quoted, 2);
 
     FieldedTokens {
         terms: map.into_iter().map(|(k, (a, b, c))| (k, a, b, c)).collect(),
@@ -1763,7 +1794,11 @@ fn merge_segments_streaming(
 }
 
 // ---------------------------------------------------------------------------
-// SegmentReader
+// SegmentReader (with bounded 64 KiB aligned block-buffer cache; toggleable via
+// `TBRAIN_R2_ABLATE=no_segidx_buf` for apples-to-apples systems ablation)
+
+const SEG_BUF_PAGE_SIZE: usize = 65_536;
+const SEG_BUF_PAGE_SLOTS: usize = 32; // <= 2 MiB bounded cache per open segment
 
 struct StrideItem {
     first_term: String,
@@ -1771,9 +1806,19 @@ struct StrideItem {
     blk_len: u32,
 }
 
+struct PageSlot {
+    page_idx: u64,
+    valid_len: usize,
+    data: Vec<u8>,
+}
+
 struct SegmentReader {
     meta: SegMeta,
     file: File,
+    file_len: u64,
+    buffered: bool,
+    pages: Vec<Option<PageSlot>>,
+    read_ops: u64,
     doc_count: u32,
     sess_count: u32,
     intervals_count: u32,
@@ -1791,7 +1836,13 @@ struct SegmentReader {
 
 impl SegmentReader {
     fn open(path: &Path) -> Result<Self> {
+        let buffered = !crate::r1_hooks::R2Ablations::from_env().no_segidx_buf;
+        Self::open_with_buffering(path, buffered)
+    }
+
+    fn open_with_buffering(path: &Path, buffered: bool) -> Result<Self> {
         let mut file = File::open(path)?;
+        let file_len = file.metadata()?.len();
         let mut hdr = [0u8; 112];
         file.read_exact(&mut hdr)?;
         if &hdr[0..8] != SEG_MAGIC {
@@ -1855,6 +1906,12 @@ impl SegmentReader {
             (0, 0)
         };
 
+        let pages = if buffered {
+            (0..SEG_BUF_PAGE_SLOTS).map(|_| None).collect()
+        } else {
+            Vec::new()
+        };
+
         Ok(Self {
             meta: SegMeta {
                 seg_id,
@@ -1863,6 +1920,10 @@ impl SegmentReader {
                 max_doc_id,
             },
             file,
+            file_len,
+            buffered,
+            pages,
+            read_ops: 2 + if doc_count > 0 { 2 } else { 0 },
             doc_count,
             sess_count,
             intervals_count,
@@ -1877,6 +1938,67 @@ impl SegmentReader {
             norms_cache: None,
             intervals_cache: None,
         })
+    }
+
+    /// Read exact byte slice at `offset` through the 64 KiB aligned page cache when `buffered`
+    /// is enabled, or via direct unbuffered `seek` + `read_exact` when ablated (`no_segidx_buf`).
+    fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(dst.len() as u64)
+            .ok_or_else(|| anyhow!("segment read offset overflow"))?;
+        if end > self.file_len {
+            return Err(anyhow!("segment read out of bounds ({end} > {})", self.file_len));
+        }
+        if !self.buffered || dst.len() > SEG_BUF_PAGE_SIZE {
+            self.file.seek(SeekFrom::Start(offset))?;
+            self.file.read_exact(dst)?;
+            self.read_ops += 1;
+            return Ok(());
+        }
+
+        let mut written = 0usize;
+        while written < dst.len() {
+            let cur_off = offset + written as u64;
+            let page_idx = cur_off / SEG_BUF_PAGE_SIZE as u64;
+            let in_page = (cur_off % SEG_BUF_PAGE_SIZE as u64) as usize;
+            let slot_idx = (page_idx as usize) & (SEG_BUF_PAGE_SLOTS - 1);
+
+            let miss = match self.pages[slot_idx] {
+                Some(ref slot) => slot.page_idx != page_idx,
+                None => true,
+            };
+            if miss {
+                let page_start = page_idx * SEG_BUF_PAGE_SIZE as u64;
+                let to_read = (self.file_len - page_start).min(SEG_BUF_PAGE_SIZE as u64) as usize;
+                let mut buf = match self.pages[slot_idx].take() {
+                    Some(mut old) => {
+                        old.data.resize(to_read, 0);
+                        old.data
+                    }
+                    None => vec![0u8; to_read],
+                };
+                self.file.seek(SeekFrom::Start(page_start))?;
+                self.file.read_exact(&mut buf[..to_read])?;
+                self.read_ops += 1;
+                self.pages[slot_idx] = Some(PageSlot {
+                    page_idx,
+                    valid_len: to_read,
+                    data: buf,
+                });
+            }
+            let slot = self.pages[slot_idx].as_ref().unwrap();
+            let avail = slot.valid_len.saturating_sub(in_page);
+            let take = avail.min(dst.len() - written);
+            if take == 0 {
+                return Err(anyhow!("unexpected short buffered segment read"));
+            }
+            dst[written..written + take].copy_from_slice(&slot.data[in_page..in_page + take]);
+            written += take;
+        }
+        Ok(())
     }
 
     fn verify_crc32c(path: &Path) -> Result<()> {
@@ -1949,9 +2071,10 @@ impl SegmentReader {
             Err(i) => i - 1,
         };
         let item = &self.stride[idx];
-        self.file.seek(SeekFrom::Start(self.dict_off + item.blk_off))?;
-        let mut buf = vec![0u8; item.blk_len as usize];
-        self.file.read_exact(&mut buf)?;
+        let item_off = self.dict_off + item.blk_off;
+        let item_len = item.blk_len as usize;
+        let mut buf = vec![0u8; item_len];
+        self.read_at(item_off, &mut buf)?;
         let count = u16::from_le_bytes(buf[0..2].try_into()?) as usize;
         let mut p = 2usize;
         for _ in 0..count {
@@ -1982,10 +2105,8 @@ impl SegmentReader {
         if post_len < 4 {
             return Err(anyhow!("posting section too short"));
         }
-        self.file
-            .seek(SeekFrom::Start(self.postings_off + post_off))?;
         let mut raw = vec![0u8; post_len as usize];
-        self.file.read_exact(&mut raw)?;
+        self.read_at(self.postings_off + post_off, &mut raw)?;
         let blk_cnt = u32::from_le_bytes(raw[0..4].try_into()?) as usize;
         if blk_cnt == 0 {
             let data = raw[4..].to_vec();
@@ -2058,9 +2179,8 @@ impl SegmentReader {
             return Ok(c[local_doc as usize]);
         }
         let off = self.doc_norms_off + local_doc as u64 * DOC_NORM_BYTES as u64;
-        self.file.seek(SeekFrom::Start(off))?;
         let mut b = [0u8; DOC_NORM_BYTES];
-        self.file.read_exact(&mut b)?;
+        self.read_at(off, &mut b)?;
         Ok(DocNorm::decode(&b))
     }
 
@@ -2088,10 +2208,8 @@ impl SegmentReader {
             let s = start as usize;
             return Ok(intervals_overlap(&ivs[s..s + count as usize], lo, hi));
         }
-        self.file
-            .seek(SeekFrom::Start(self.intervals_off + start as u64 * 8))?;
         let mut buf = vec![0u8; count as usize * 8];
-        self.file.read_exact(&mut buf)?;
+        self.read_at(self.intervals_off + start as u64 * 8, &mut buf)?;
         for i in 0..count as usize {
             let s = i32::from_le_bytes(buf[i * 8..i * 8 + 4].try_into().unwrap());
             let e = i32::from_le_bytes(buf[i * 8 + 4..i * 8 + 8].try_into().unwrap());
@@ -2104,39 +2222,34 @@ impl SegmentReader {
 
     fn read_full_doc(&mut self, local_doc: u32) -> Result<DocRecord> {
         let off = self.doc_fixed_off + local_doc as u64 * SEG_DOC_FIXED_BYTES as u64;
-        self.file.seek(SeekFrom::Start(off))?;
         let mut b = [0u8; SEG_DOC_FIXED_BYTES];
-        self.file.read_exact(&mut b)?;
+        self.read_at(off, &mut b)?;
         let f = SegDocFixed::decode(&b);
 
-        self.file
-            .seek(SeekFrom::Start(self.str_pool_off + f.sess_idx as u64 * 4))?;
         let mut soff_b = [0u8; 4];
-        self.file.read_exact(&mut soff_b)?;
+        self.read_at(self.str_pool_off + f.sess_idx as u64 * 4, &mut soff_b)?;
         let soff = u32::from_le_bytes(soff_b) as u64;
-        self.file
-            .seek(SeekFrom::Start(self.str_pool_data_off + soff))?;
+        let mut p = self.str_pool_data_off + soff;
         let mut len_b = [0u8; 2];
-        self.file.read_exact(&mut len_b)?;
+        self.read_at(p, &mut len_b)?;
+        p += 2;
         let slen = u16::from_le_bytes(len_b) as usize;
         let mut sb = vec![0u8; slen];
-        self.file.read_exact(&mut sb)?;
-        self.file.read_exact(&mut len_b)?;
+        self.read_at(p, &mut sb)?;
+        p += slen as u64;
+        self.read_at(p, &mut len_b)?;
+        p += 2;
         let rlen = u16::from_le_bytes(len_b) as usize;
         let mut rb = vec![0u8; rlen];
-        self.file.read_exact(&mut rb)?;
+        self.read_at(p, &mut rb)?;
 
-        self.file
-            .seek(SeekFrom::Start(self.str_pool_data_off + f.block_id_off as u64))?;
         let mut bid_b = vec![0u8; f.block_id_len as usize];
-        self.file.read_exact(&mut bid_b)?;
+        self.read_at(self.str_pool_data_off + f.block_id_off as u64, &mut bid_b)?;
 
         let mut intervals = Vec::with_capacity(f.interval_count as usize);
         if f.interval_count > 0 {
-            self.file
-                .seek(SeekFrom::Start(self.intervals_off + f.interval_start as u64 * 8))?;
             let mut ibuf = vec![0u8; f.interval_count as usize * 8];
-            self.file.read_exact(&mut ibuf)?;
+            self.read_at(self.intervals_off + f.interval_start as u64 * 8, &mut ibuf)?;
             for i in 0..f.interval_count as usize {
                 let s = i32::from_le_bytes(ibuf[i * 8..i * 8 + 4].try_into().unwrap());
                 let e = i32::from_le_bytes(ibuf[i * 8 + 4..i * 8 + 8].try_into().unwrap());
@@ -4202,19 +4315,26 @@ impl SegIdxEngine {
         for si in 0..self.segments.len() {
             let mut cursors: Vec<(usize, BmwCursor)> = Vec::new();
             let mut seg_postings = 0u64;
+            // Sort term posting reads by on-disk `post_off` so nearby sections coalesce inside 64 KiB pages.
+            let mut term_order: Vec<(u64, usize, u32, u32)> = Vec::new();
             for (ti, &idf) in idfs.iter().enumerate() {
                 if let Some((df, po, pl)) = seg_lookups[si][ti] {
                     if idf > 0.0 {
                         seg_postings += df as u64;
-                        let (hdrs, data) = match preloaded_sections[si][ti].take() {
-                            Some(pair) => pair,
-                            None => self.segments[si].read_posting_section(po, pl)?,
-                        };
-                        let cur = BmwCursor::new(mode, idf, hdrs, data, &stats)?;
-                        if cur.cur_doc != u32::MAX {
-                            cursors.push((ti, cur));
-                        }
+                        term_order.push((po, ti, df, pl));
                     }
+                }
+            }
+            term_order.sort_unstable_by_key(|&(po, _, _, _)| po);
+            for (po, ti, _, pl) in term_order {
+                let idf = idfs[ti];
+                let (hdrs, data) = match preloaded_sections[si][ti].take() {
+                    Some(pair) => pair,
+                    None => self.segments[si].read_posting_section(po, pl)?,
+                };
+                let cur = BmwCursor::new(mode, idf, hdrs, data, &stats)?;
+                if cur.cur_doc != u32::MAX {
+                    cursors.push((ti, cur));
                 }
             }
             if cursors.is_empty() {
@@ -4514,8 +4634,14 @@ impl SegIdxEngine {
             top_cands.len()
         };
 
-        let mut hits = Vec::with_capacity(fetch_n);
-        for c in top_cands.into_iter().take(fetch_n) {
+        let mut to_fetch: Vec<TopCand> = top_cands.into_iter().take(fetch_n).collect();
+        // Sort segment doc fetches sequentially by `(seg_idx, local_doc)` to maximize 64 KiB page hits!
+        to_fetch.sort_by_key(|c| match c.loc {
+            CandLoc::Seg(si, ldoc) => (0u8, si, ldoc),
+            CandLoc::Wal(did) => (1u8, 0, did),
+        });
+        let mut hits = Vec::with_capacity(to_fetch.len());
+        for c in to_fetch {
             let rec = match c.loc {
                 CandLoc::Seg(si, ldoc) => self.segments[si].read_full_doc(ldoc)?,
                 CandLoc::Wal(did) => self.wal_docs[&did].clone(),
@@ -4542,6 +4668,53 @@ impl SegIdxEngine {
             total_cand_postings,
             pruned,
         })
+    }
+
+    /// Fast O(segments) dictionary DF probe without decoding any posting list.
+    pub fn term_df(&mut self, term: &str) -> Result<u64> {
+        let mut df = 0u64;
+        if let Some(plist) = self.wal_postings.get(term) {
+            for &(did, _, _, _) in plist {
+                if !self.tombstones.contains(&did) {
+                    df += 1;
+                }
+            }
+        }
+        for seg in &mut self.segments {
+            if let Some((seg_df, _, _)) = seg.lookup_term(term)? {
+                df = df.saturating_add(seg_df as u64);
+            }
+        }
+        Ok(df)
+    }
+
+    /// Bounded expansion lookup for RM3 / 1-hop / lexicon terms (`df <= max_df`).
+    pub fn search_expansion_terms(
+        &mut self,
+        terms: &[String],
+        role_filter: &str,
+        max_df: u64,
+        limit: usize,
+        scoring_mode: ScoringMode,
+    ) -> Result<Vec<CandidateHit>> {
+        let mut kept: Vec<String> = Vec::new();
+        for t in terms {
+            let df = self.term_df(t)?;
+            if df >= 1 && df <= max_df && !kept.contains(t) {
+                kept.push(t.clone());
+            }
+        }
+        if kept.is_empty() {
+            return Ok(Vec::new());
+        }
+        let out = self.search_candidates(&kept, role_filter, None, limit, scoring_mode, false)?;
+        Ok(out.hits)
+    }
+
+    /// Total low-level segment file read operations performed by open `SegmentReader`s (diagnostic).
+    #[cfg(test)]
+    fn total_segment_read_ops(&self) -> u64 {
+        self.segments.iter().map(|s| s.read_ops).sum()
     }
 }
 
@@ -4766,5 +4939,50 @@ mod tests {
         assert!(healed1, "offset shift should trigger canonical self-healing");
         assert_eq!(body1, body0);
         assert!(line1 > rec.line_number as usize, "{line1} vs {}", rec.line_number);
+    }
+
+    #[test]
+    fn buffered_segment_reads_slash_read_ops_with_bit_exact_search_parity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ProjectStore::new(tmp.path(), "buf", "Buf");
+        let base = parse_flexible_timestamp("2026-07-01T10:00:00Z").unwrap();
+        // Create 200 identical-score high-DF docs matching "兼容" to trigger tie-storm doc reads!
+        for i in 0..200u32 {
+            let at = base + chrono::Duration::minutes(i as i64);
+            let msg = format!("标准模板消息：兼容旧协议版本配置，模块编号 m{i:03}。");
+            store.append_message("codex", &format!("s{i:03}"), "user", &msg, at).unwrap();
+        }
+        let (_, _, live) = SegIdxEngine::rebuild_store(&store).unwrap();
+        assert_eq!(live, 200);
+
+        let dir = store.segidx_dir();
+        let (manifest, _) = Manifest::load_dual_slot(&dir).unwrap();
+        let seg_p = SegIdxEngine::seg_path(&dir, manifest.segments[0].seg_id);
+
+        let mut eng_buf = SegIdxEngine::open(&dir).unwrap();
+        eng_buf.segments = vec![SegmentReader::open_with_buffering(&seg_p, true).unwrap()];
+        let mut eng_raw = SegIdxEngine::open(&dir).unwrap();
+        eng_raw.segments = vec![SegmentReader::open_with_buffering(&seg_p, false).unwrap()];
+
+        let q = vec!["兼容".to_string()];
+        let out_buf = eng_buf
+            .search_candidates(&q, "all", None, 48, ScoringMode::FieldedBm25f, false)
+            .unwrap();
+        let out_raw = eng_raw
+            .search_candidates(&q, "all", None, 48, ScoringMode::FieldedBm25f, false)
+            .unwrap();
+
+        assert_eq!(out_buf.hits.len(), out_raw.hits.len());
+        assert_eq!(out_buf.hits.len(), 48);
+        for (a, b) in out_buf.hits.iter().zip(&out_raw.hits) {
+            assert_eq!((&a.doc.session_id, &a.doc.block_id), (&b.doc.session_id, &b.doc.block_id));
+            assert!((a.score - b.score).abs() < 1e-12);
+        }
+        let ops_buf = eng_buf.total_segment_read_ops();
+        let ops_raw = eng_raw.total_segment_read_ops();
+        assert!(
+            ops_buf * 10 < ops_raw,
+            "buffered reads ({ops_buf}) must be >10x fewer ReadOps than unbuffered ({ops_raw})"
+        );
     }
 }

@@ -1,5 +1,5 @@
 //! Locating the evidence for `tbrain flag`: the flagging session and one of its user blocks.
-use crate::storage::{collapse_whitespace, read_and_parse_session, ActiveSessionRecord, MessageBlock, ProjectStore};
+use crate::storage::{collapse_whitespace, read_and_parse_session_light, ActiveSessionRecord, MessageBlock, ProjectStore};
 use anyhow::{anyhow, bail, Result};
 
 /// Finds the session recorded for `host_key`.
@@ -27,7 +27,7 @@ pub(crate) fn quoted_user_block(
     if let Some(id) = block.map(str::trim) {
         store.cited_user_block(&format!("{relative}#{id}"))?;
     }
-    let session = read_and_parse_session(&store.resolve_memory_file(&relative)?)?;
+    let session = read_and_parse_session_light(&store.resolve_memory_file(&relative)?)?;
     let said: Vec<_> = session.blocks.into_iter().filter(|b| b.role == "user").collect();
     let (count, last) = (said.len(), said.last().map(|b| b.block_id.clone()));
     let holding: Vec<_> = said.into_iter()

@@ -8,6 +8,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
+
+/// Threshold in bytes of `state/index_meta.json` above which session appends use the O(1)
+/// incremental `pending_sessions.jrn` delta journal instead of rewriting full `INDEX.md` +
+/// `index_meta.json` on every new session (`BUG-6`). Small projects (`<= ~50` sessions) stay
+/// eagerly materialized on disk.
+const INDEX_LAZY_BYTES_THRESHOLD: u64 = 16 * 1024;
 
 /// How prominently a rule is shown: constraints in full at the top, principles by title,
 /// decisions only through search. See docs/MEMORY_RULES.md.
@@ -227,6 +234,8 @@ pub struct ProjectStore {
     pub project_id: String,
     pub project_name: String,
     pub root: PathBuf,
+    canonical_root: OnceLock<PathBuf>,
+    safe_dirs: RwLock<HashSet<PathBuf>>,
 }
 
 impl ProjectStore {
@@ -235,6 +244,8 @@ impl ProjectStore {
             project_id: project_id.to_string(),
             project_name: project_name.to_string(),
             root: memory_root.join(project_id),
+            canonical_root: OnceLock::new(),
+            safe_dirs: RwLock::new(HashSet::new()),
         }
     }
 
@@ -248,6 +259,19 @@ impl ProjectStore {
 
     pub fn index_meta_path(&self) -> PathBuf {
         self.root.join("state").join("index_meta.json")
+    }
+
+    pub fn segidx_dir(&self) -> PathBuf {
+        self.root.join("state").join("segidx")
+    }
+
+    fn canonical_root(&self) -> Result<&PathBuf> {
+        if let Some(root) = self.canonical_root.get() {
+            return Ok(root);
+        }
+        let canon = self.root.canonicalize()?;
+        let _ = self.canonical_root.set(canon);
+        Ok(self.canonical_root.get().expect("canonical_root initialized"))
     }
 
     pub fn lock(&self) -> Result<File> {
@@ -285,6 +309,17 @@ impl ProjectStore {
 
     fn refresh_index(&self) -> Result<()> {
         let stale = self.stale_path().try_exists()?;
+        // O(1) fast path for large already-initialized projects whose directories & index_meta
+        // have not been modified externally (`BUG-6`).
+        if !stale && self.index_path().is_file() {
+            if let Ok((sz, _)) = crate::segidx::file_stat(&self.index_meta_path()) {
+                if sz > INDEX_LAZY_BYTES_THRESHOLD
+                    && crate::segidx::load_valid_rules_snapshot(self).is_some()
+                {
+                    return Ok(());
+                }
+            }
+        }
         let (meta, complete) = self.index_meta_or_rebuilt(stale)?;
         if self.index_path().is_file() && complete {
             return Ok(());
@@ -333,16 +368,39 @@ impl ProjectStore {
         Ok((crate::reindex::rebuild(self, meta)?, false))
     }
 
-    /// The index file as stored; `None` when it is missing or not an index. Every version has
-    /// written these two lists, so `{}` is damage, not an empty project.
+    /// The index file as stored (with matching pending incremental sessions overlaid);
+    /// `None` when it is missing or not an index. Every version has written these two lists,
+    /// so `{}` is damage, not an empty project.
     fn stored_index_meta(&self) -> Result<Option<IndexMeta>> {
-        match fs::read(self.index_meta_path()) {
-            Ok(raw) => Ok(serde_json::from_slice::<serde_json::Value>(&raw).ok()
-                .filter(|v| ["rules", "sessions"].iter().all(|key| v[key].is_array()))
-                .and_then(|v| serde_json::from_value(v).ok())),
+        let path = self.index_meta_path();
+        match fs::read(&path) {
+            Ok(raw) => {
+                let parsed: Option<IndexMeta> = serde_json::from_slice::<serde_json::Value>(&raw)
+                    .ok()
+                    .filter(|v| ["rules", "sessions"].iter().all(|key| v[key].is_array()))
+                    .and_then(|v| serde_json::from_value(v).ok());
+                if let Some(mut meta) = parsed {
+                    if let Ok((sz, mt)) = crate::segidx::file_stat(&path) {
+                        crate::segidx::overlay_pending_sessions(self, &mut meta, sz, mt);
+                    }
+                    Ok(Some(meta))
+                } else {
+                    Ok(None)
+                }
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err.into()),
         }
+    }
+
+    /// True when `index_meta.json` is large enough to use the O(1) pending session journal
+    /// rather than rewriting multi-MiB `INDEX.md` + `index_meta.json` on every session append.
+    fn lazy_index_base(&self) -> Option<(u64, u64)> {
+        if self.stale_path().try_exists().ok().unwrap_or(true) || !self.index_path().is_file() {
+            return None;
+        }
+        let (sz, mt) = crate::segidx::file_stat(&self.index_meta_path()).ok()?;
+        (sz > INDEX_LAZY_BYTES_THRESHOLD).then_some((sz, mt))
     }
 
     pub fn write_index_and_meta(&self, meta: &IndexMeta) -> Result<()> {
@@ -355,10 +413,15 @@ impl ProjectStore {
         atomic_write(&self.index_path(), md.as_bytes())?;
         #[cfg(test)]
         crate::config::fault::check()?;
-        match fs::remove_file(self.stale_path()) {
+        let res = match fs::remove_file(self.stale_path()) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
+        };
+        if res.is_ok() {
+            crate::segidx::clear_pending_sessions(self);
+            let _ = crate::segidx::save_rules_snapshot(self, &meta);
         }
+        res
     }
 
     pub fn load_active_state(&self) -> Result<ActiveSessionsState> {
@@ -426,25 +489,70 @@ impl ProjectStore {
         Ok(rec)
     }
 
-    fn find_or_create_session(
+    /// Look up an existing unindexed/orphaned session for `(host, host_session_id)` using O(1)
+    /// `segidx` journal lookup first (`BUG-6`), scanning only session files unknown to `segidx`.
+    fn find_existing_untracked_session(
+        &self,
+        host: &str,
+        host_session_id: &str,
+        state: &ActiveSessionsState,
+    ) -> Result<Option<ActiveSessionRecord>> {
+        let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
+        let segidx_lookup =
+            crate::segidx::SegIdxEngine::lookup_host_key_and_known_paths(&self.segidx_dir(), &host_key);
+        if let Some((Some(rel), _)) = &segidx_lookup {
+            let p = self.root.join(rel);
+            if p.is_file() {
+                if let Ok(session) = read_and_parse_session_light(&p) {
+                    if session.host.eq_ignore_ascii_case(host)
+                        && session.host_session_id == host_session_id
+                    {
+                        return Ok(Some(self.active_record(&session, rel.clone())));
+                    }
+                }
+            }
+        }
+        let known_in_segidx: HashSet<String> =
+            segidx_lookup.map(|(_, k)| k).unwrap_or_default();
+        let registered: HashSet<_> = state
+            .by_host_key
+            .values()
+            .map(|r| self.root.join(&r.session_rel_path))
+            .collect();
+        for path in crate::reindex::session_files(self, true)? {
+            if registered.contains(&path) {
+                continue;
+            }
+            if let Ok(rel) = path.strip_prefix(&self.root) {
+                let rel_norm = rel.to_string_lossy().replace('\\', "/");
+                if known_in_segidx.contains(&rel_norm) {
+                    continue;
+                }
+            }
+            let Ok(session) = read_and_parse_session_light(&path) else {
+                continue;
+            };
+            if session.host.eq_ignore_ascii_case(host) && session.host_session_id == host_session_id
+            {
+                let rel = path
+                    .strip_prefix(&self.root)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                return Ok(Some(self.active_record(&session, rel)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn create_session_file(
         &self,
         host: &str,
         host_session_id: &str,
         now: DateTime<Utc>,
         origin: Option<&Worktree>,
-        state: &ActiveSessionsState,
+        initial_title: Option<String>,
+        initial_block: Option<MessageBlock>,
     ) -> Result<ActiveSessionRecord> {
-        // A crash may have left the Markdown without a corresponding active record.
-        let registered: HashSet<_> = state.by_host_key.values().map(|r| self.root.join(&r.session_rel_path)).collect();
-        for path in crate::reindex::session_files(self, true)? {
-            if registered.contains(&path) { continue; }
-            let Ok(session) = read_and_parse_session(&path) else { continue };
-            if session.host.eq_ignore_ascii_case(host) && session.host_session_id == host_session_id {
-                let rel = path.strip_prefix(&self.root)?.to_string_lossy().replace('\\', "/");
-                return Ok(self.active_record(&session, rel));
-            }
-        }
-
         let month = now.format("%Y-%m").to_string();
         let short_id = &uuid::Uuid::new_v4().simple().to_string()[..6];
         let session_id = format!("{}_{}", now.format("%Y-%m-%d_%H%M%S"), short_id);
@@ -454,6 +562,10 @@ impl ProjectStore {
             fs::create_dir_all(parent)?;
         }
 
+        let title = initial_title
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| format!("{} 会话 ({})", host, now.format("%m-%d %H:%M")));
+        let blocks = initial_block.into_iter().collect();
         let parsed = ParsedSession {
             session_id,
             host: host.to_string(),
@@ -461,21 +573,47 @@ impl ProjectStore {
             started_at: now.to_rfc3339(),
             worktree: origin.map(|w| display_path(&w.top)).unwrap_or_default(),
             branch: origin.and_then(|w| w.head.clone()).unwrap_or_default(),
-            title: format!("{} 会话 ({})", host, now.format("%m-%d %H:%M")),
+            title,
             change_lines: Vec::new(),
-            blocks: Vec::new(),
+            blocks,
             original: None,
         };
-        let meta = self.index_for_update();
-        let _ = self.mark_index_stale();
-        write_session(&abs_path, render_session_markdown(&parsed).as_bytes())?;
-        if let Ok(mut meta) = meta {
-            let mut entry = parsed.index_entry(rel_path.clone());
-            entry.recorded_at = Some(Utc::now().to_rfc3339());
+        let lazy_base = self.lazy_index_base();
+        let eager_meta = if lazy_base.is_none() {
+            let meta = self.index_for_update();
+            let _ = self.mark_index_stale();
+            meta.ok()
+        } else {
+            None
+        };
+        let rendered = render_session_markdown(&parsed);
+        write_session(&abs_path, rendered.as_bytes())?;
+
+        // Post-commit derived metadata updates (best-effort after durable Markdown commit!)
+        let mut entry = parsed.index_entry(rel_path.clone());
+        entry.recorded_at = Some(Utc::now().to_rfc3339());
+        if let Some((sz, mt)) = lazy_base {
+            let _ = crate::segidx::append_pending_session(self, sz, mt, &entry);
+        } else if let Some(mut meta) = eager_meta {
             meta.sessions.insert(0, entry);
             let _ = self.write_index_and_meta(&meta);
         }
+        let _ = crate::segidx::SegIdxEngine::on_session_written(self, &abs_path);
         Ok(self.active_record(&parsed, rel_path))
+    }
+
+    fn find_or_create_session(
+        &self,
+        host: &str,
+        host_session_id: &str,
+        now: DateTime<Utc>,
+        origin: Option<&Worktree>,
+        state: &ActiveSessionsState,
+    ) -> Result<ActiveSessionRecord> {
+        if let Some(found) = self.find_existing_untracked_session(host, host_session_id, state)? {
+            return Ok(found);
+        }
+        self.create_session_file(host, host_session_id, now, origin, None, None)
     }
 
     fn active_record(&self, parsed: &ParsedSession, rel_path: String) -> ActiveSessionRecord {
@@ -547,10 +685,62 @@ impl ProjectStore {
         if trimmed.is_empty() {
             return Ok(None);
         }
-        let mut rec = self.open_session(host, host_session_id, timestamp, origin)?;
+        self.ensure_initialized()?;
+        let mut state_opt = self.load_active_state().ok();
+        let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
+        let existing_rec = state_opt
+            .as_ref()
+            .and_then(|st| st.by_host_key.get(&host_key))
+            .filter(|r| self.root.join(&r.session_rel_path).is_file())
+            .cloned();
+
+        // Single-write fast path (`BUG-6`): when creating a brand-new session directly from a
+        // message, write the session file, index entry, active state, and segidx ONCE (eliminates
+        // the double session write + double INDEX.md/index_meta.json rewrite!).
+        let mut rec = if let Some(rec) = existing_rec {
+            rec
+        } else {
+            let fallback_state = ActiveSessionsState::default();
+            let st_ref = state_opt.as_ref().unwrap_or(&fallback_state);
+            if let Some(found) = self.find_existing_untracked_session(host, host_session_id, st_ref)?
+            {
+                found
+            } else {
+                let (round, block_id) = if role == "user" {
+                    (1, "U1".to_string())
+                } else {
+                    (1, "A1".to_string())
+                };
+                let block = MessageBlock {
+                    block_id,
+                    role: role.to_string(),
+                    round,
+                    timestamp: timestamp.to_rfc3339(),
+                    content: content.to_string(),
+                };
+                let initial_title = (role == "user")
+                    .then(|| derive_auto_title(content, 48))
+                    .filter(|t| !t.is_empty());
+                let new_rec = self.create_session_file(
+                    host,
+                    host_session_id,
+                    timestamp,
+                    origin,
+                    initial_title,
+                    Some(block.clone()),
+                )?;
+                if let Some(ref mut st) = state_opt {
+                    st.by_host_key.insert(host_key.clone(), new_rec);
+                    st.latest_host_key = Some(host_key);
+                    let _ = self.save_active_state(st);
+                }
+                return Ok(Some(block));
+            }
+        };
+
         let abs_path = self.root.join(&rec.session_rel_path);
         let mut raw = fs::read_to_string(&abs_path)?;
-        let parsed = parse_session_markdown(&raw)?;
+        let (parsed, _) = parse_session_with_spans_light(&raw);
 
         // Idempotent dedup: skip if exact same role + content was just recorded.
         if let Some(last) = parsed.blocks.last() {
@@ -604,33 +794,60 @@ impl ProjectStore {
             }
             raw.push('\n');
         }
+        let header_line_number = raw.matches('\n').count() + 1;
+        let block_header = format!("### {} [{}]\n", block.block_id, block.timestamp);
+        let raw_body_start = (raw.len() + block_header.len()) as u64;
         write_message_block(&mut raw, &block);
-        let meta = new_title.as_ref().and_then(|_| self.index_for_update().ok());
-        if new_title.is_some() {
-            let _ = self.mark_index_stale();
-        }
-        write_session(&abs_path, raw.as_bytes())?;
-        if let (Some(mut meta), Some(title)) = (meta, new_title) {
-            if let Some(entry) = meta.sessions.iter_mut().find(|s| s.session_id == rec.session_id) {
-                if is_default_session_title(&entry.title) {
-                    entry.title = title;
-                }
-            }
-            let _ = self.write_index_and_meta(&meta);
-        }
+        let raw_body_len = (raw.len() as u64).saturating_sub(raw_body_start) as u32;
 
-        // Update active state
-        let Ok(mut state) = self.load_active_state() else { return Ok(Some(block)) };
-        let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
-        if role == "user" {
-            rec.last_round = round;
-            rec.last_user_block_id = Some(block_id);
-            rec.last_user_timestamp = Some(timestamp.to_rfc3339());
+        let lazy_base = new_title.as_ref().and_then(|_| self.lazy_index_base());
+        let eager_meta = if new_title.is_some() && lazy_base.is_none() {
+            let m = self.index_for_update().ok();
+            let _ = self.mark_index_stale();
+            m
+        } else {
+            None
+        };
+        write_session(&abs_path, raw.as_bytes())?;
+
+        // Post-commit derived metadata updates (best-effort after durable Markdown commit!)
+        if let Some(title) = &new_title {
+            if let Some((sz, mt)) = lazy_base {
+                let _ = crate::segidx::append_pending_title(self, sz, mt, &rec.session_id, title);
+            } else if let Some(mut meta) = eager_meta {
+                if let Some(entry) = meta.sessions.iter_mut().find(|s| s.session_id == rec.session_id)
+                {
+                    if is_default_session_title(&entry.title) {
+                        entry.title = title.clone();
+                    }
+                }
+                let _ = self.write_index_and_meta(&meta);
+            }
         }
-        rec.last_activity_at = Utc::now().to_rfc3339();
-        state.by_host_key.insert(host_key.clone(), rec);
-        state.latest_host_key = Some(host_key);
-        let _ = self.save_active_state(&state);
+        let _ = crate::segidx::SegIdxEngine::on_block_appended(
+            self,
+            &rec.session_id,
+            &rec.session_rel_path,
+            &block,
+            raw_body_start,
+            raw_body_len,
+            header_line_number as u32,
+            new_title.as_deref(),
+            &abs_path,
+        );
+
+        // Update active state ONCE
+        if let Some(mut state) = state_opt.or_else(|| self.load_active_state().ok()) {
+            if role == "user" {
+                rec.last_round = round;
+                rec.last_user_block_id = Some(block_id);
+                rec.last_user_timestamp = Some(timestamp.to_rfc3339());
+            }
+            rec.last_activity_at = Utc::now().to_rfc3339();
+            state.by_host_key.insert(host_key.clone(), rec);
+            state.latest_host_key = Some(host_key);
+            let _ = self.save_active_state(&state);
+        }
 
         Ok(Some(block))
     }
@@ -655,7 +872,7 @@ impl ProjectStore {
     /// The user message a rule cites as `sessions/….md#U3`.
     pub fn cited_user_block(&self, source_ref: &str) -> Result<MessageBlock> {
         let (path, id) = parse_source_ref(source_ref).ok_or_else(|| anyhow!("无效的会话来源: {source_ref}"))?;
-        let session = read_and_parse_session(&self.resolve_memory_file(&path)?)?;
+        let session = read_and_parse_session_light(&self.resolve_memory_file(&path)?)?;
         let block = session.blocks.into_iter().find(|b| b.block_id == id)
             .ok_or_else(|| anyhow!("来源块不存在: {source_ref}"))?;
         if block.role != "user" {
@@ -664,30 +881,66 @@ impl ProjectStore {
         Ok(block)
     }
 
+    /// Resolve a safe relative memory path without `2N` `canonicalize()` syscalls (`BUG-5`),
+    /// preserving full path-traversal and symlink-escape protection.
     pub(crate) fn resolve_memory_file(&self, relative: &str) -> Result<PathBuf> {
         if !is_safe_relative_path(relative) {
             return Err(anyhow!("无效的记忆路径: {relative}"));
         }
-        let root = self.root.canonicalize()?;
+        let root = self.canonical_root()?;
         let base = match relative.split_once('/') {
             Some(("sessions", _)) => root.join("sessions"),
-            None if relative == "INDEX.md" => root,
+            None if relative == "INDEX.md" => root.clone(),
             _ => return Err(anyhow!("无效的记忆路径: {relative}")),
         };
-        let mut path = self.root.join(relative);
-        if !path.is_file() {
-            // Moved in an editor: older references still name the previous folder.
-            let mut files = crate::reindex::session_files(self, true)?;
-            files.retain(|p| p.file_name() == path.file_name());
-            if files.len() == 1 {
-                path = files.remove(0);
-            }
+        // Build path component-by-component so native Windows separators are used with `\\?\` root.
+        let mut path = root.clone();
+        for part in relative.split('/') {
+            path.push(part);
         }
-        let path = path.canonicalize().with_context(|| format!("记忆文件不存在: {relative}"))?;
-        if !path.starts_with(base) || !path.is_file() {
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if !meta.file_type().is_symlink() && meta.is_file() {
+                if let Some(parent) = path.parent() {
+                    let parent_ok = self
+                        .safe_dirs
+                        .read()
+                        .is_ok_and(|s| s.contains(parent))
+                        || parent.canonicalize().is_ok_and(|cp| {
+                            let ok = cp == parent && (cp == base || cp.starts_with(&base));
+                            if ok {
+                                if let Ok(mut s) = self.safe_dirs.write() {
+                                    s.insert(cp);
+                                }
+                            }
+                            ok
+                        });
+                    if parent_ok {
+                        return Ok(path);
+                    }
+                }
+            }
+            let canon = path
+                .canonicalize()
+                .with_context(|| format!("记忆文件不存在: {relative}"))?;
+            if !canon.starts_with(&base) || !canon.is_file() {
+                return Err(anyhow!("无效的记忆文件: {relative}"));
+            }
+            return Ok(canon);
+        }
+        // Moved in an editor: older references still name the previous folder.
+        let mut candidate = self.root.join(relative);
+        let mut files = crate::reindex::session_files(self, true)?;
+        files.retain(|p| p.file_name() == candidate.file_name());
+        if files.len() == 1 {
+            candidate = files.remove(0);
+        }
+        let canon = candidate
+            .canonicalize()
+            .with_context(|| format!("记忆文件不存在: {relative}"))?;
+        if !canon.starts_with(&base) || !canon.is_file() {
             return Err(anyhow!("无效的记忆文件: {relative}"));
         }
-        Ok(path)
+        Ok(canon)
     }
 }
 
@@ -788,6 +1041,10 @@ fn unescape_body(body: &str) -> String {
         .collect()
 }
 
+pub(crate) fn unescape_body_pub(body: &str) -> String {
+    unescape_body(body)
+}
+
 /// A message header, possibly already escaped any number of times.
 fn is_header_text(line: &str) -> bool {
     line.trim_end_matches(['\r', '\n'])
@@ -840,11 +1097,27 @@ pub fn read_and_parse_session(path: &Path) -> Result<ParsedSession> {
     parse_session_markdown(&raw)
 }
 
+/// Read and parse a session without cloning `original` (`BUG-7`), for read-only consumers.
+pub(crate) fn read_and_parse_session_light(path: &Path) -> Result<ParsedSession> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("读取会话文档失败: {}", path.display()))?;
+    Ok(parse_session_with_spans_light(&raw).0)
+}
+
 pub fn parse_session_markdown(raw: &str) -> Result<ParsedSession> {
     Ok(parse_session_with_spans(raw).0)
 }
 
 pub(crate) fn parse_session_with_spans(raw: &str) -> (ParsedSession, Vec<BlockSpan<'_>>) {
+    parse_session_with_spans_impl(raw, true)
+}
+
+/// Zero-clone session parser skipping `original: Some(raw.to_string())` when not editing (`BUG-7`).
+pub(crate) fn parse_session_with_spans_light(raw: &str) -> (ParsedSession, Vec<BlockSpan<'_>>) {
+    parse_session_with_spans_impl(raw, false)
+}
+
+fn parse_session_with_spans_impl(raw: &str, keep_original: bool) -> (ParsedSession, Vec<BlockSpan<'_>>) {
     let mut title = String::new();
     let mut session_id = String::new();
     let mut host = String::new();
@@ -920,7 +1193,7 @@ pub(crate) fn parse_session_with_spans(raw: &str) -> (ParsedSession, Vec<BlockSp
         title,
         change_lines,
         blocks,
-        original: Some(raw.to_string()),
+        original: keep_original.then(|| raw.to_string()),
     };
     (parsed, layout)
 }

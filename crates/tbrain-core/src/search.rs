@@ -1,9 +1,14 @@
 //! docs/SEARCH.md: finding the user's words, the unit being a message. No model is called except
 //! the optional local embedder of docs/VECTOR.md, and only when words find nothing.
 use crate::origin::NOTICE;
+use crate::r1_hooks::{CandidateExt, NoopTrackHook, SearchTrackConfig, SearchTrackHook, SegIdxMode};
 use crate::read::{date_range, in_range, read_file, session_path, validate_role};
+use crate::segidx::{
+    bm25_idf, file_stat, load_valid_rules_snapshot, naive_date_to_day, non_code_text, CorpusStats,
+    ScoringMode, SegIdxEngine,
+};
 use crate::storage::{
-    collapse_whitespace, parse_flexible_timestamp, parse_session_markdown, parse_session_with_spans, parse_source_ref,
+    collapse_whitespace, parse_flexible_timestamp, parse_session_with_spans_light, parse_source_ref,
     IndexMeta, MessageBlock, ProjectStore, SessionIndexEntry,
 };
 use crate::temporal::{self, Mention, Span, Zone};
@@ -12,7 +17,7 @@ use crate::vector::{self, EmbedderRef, VectorCache};
 use anyhow::{bail, Result};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Bytes of compact JSON one page may use.
 pub const SEARCH_JSON_BUDGET: usize = 14_400;
@@ -328,7 +333,8 @@ fn word_end(text: &str, end: usize) -> usize {
     next.filter(|_| text[..end].ends_with(is_cjk)).map_or(end, |c| end + c.len_utf8())
 }
 
-/// Word statistics over the passages of one speaker.
+/// Unified corpus-wide word statistics across all speakers (`BUG-3`: speaker-role authority
+/// stays separate from IDF/avgdl, and rule `title_terms` are counted in `df`).
 #[derive(Default)]
 struct Stats {
     idf: Vec<f64>,
@@ -336,19 +342,43 @@ struct Stats {
 }
 
 impl Stats {
-    fn new<'a>(passages: impl Iterator<Item = &'a Passage>, terms: usize) -> Self {
+    fn new_unified<'a>(passages: impl Iterator<Item = &'a Passage>, terms: usize) -> Self {
         let (mut df, mut count, mut length) = (vec![0usize; terms], 0usize, 0usize);
+        let mut seen_ids: Vec<usize> = Vec::new();
         for p in passages {
             count += 1;
             length += p.terms.length;
-            for &id in p.terms.counts.keys() {
+            seen_ids.clear();
+            seen_ids.extend(p.terms.counts.keys().copied());
+            seen_ids.extend(p.title_terms.iter().copied());
+            seen_ids.sort_unstable();
+            seen_ids.dedup();
+            for &id in &seen_ids {
                 df[id] += 1;
             }
         }
-        let idf = df.into_iter()
+        let idf = df
+            .into_iter()
             .map(|n| (1.0 + (count as f64 - n as f64 + 0.5) / (n as f64 + 0.5)).ln())
             .collect();
-        Self { idf, average: (length as f64 / count.max(1) as f64).max(1.0) }
+        Self {
+            idf,
+            average: (length as f64 / count.max(1) as f64).max(1.0),
+        }
+    }
+
+    /// Construct corpus-wide unified `Stats` directly from `segidx` global DF + average length.
+    fn from_segidx(corpus: CorpusStats, global_df: &[u64], title_df: &[u64]) -> Self {
+        let n = corpus.live_docs.max(1);
+        let idf = global_df
+            .iter()
+            .zip(title_df)
+            .map(|(&df, &tdf)| bm25_idf(n, df.saturating_add(tdf).min(n)))
+            .collect();
+        Self {
+            idf,
+            average: corpus.avgdl_total().max(1.0),
+        }
     }
 
     /// BM25, plus how many of the query's words are there and whether it holds the whole phrase.
@@ -357,7 +387,8 @@ impl Stats {
         let mut ids: Vec<usize> = p.terms.counts.keys().chain(&p.title_terms).copied().collect();
         ids.sort_unstable();
         ids.dedup();
-        let bm25: f64 = ids.iter()
+        let bm25: f64 = ids
+            .iter()
             .map(|id| {
                 let tf = p.terms.counts.get(id).copied().unwrap_or(1) as f64;
                 self.idf[*id] * tf * 2.5 / (tf + norm)
@@ -385,17 +416,32 @@ impl Clock {
         (self.today - date).num_days()
     }
 
-    /// Said inside a window, or (user messages) tells of an event inside one. Events coarser than
-    /// a month ("this year") would match almost any window and are ignored.
-    fn in_window(&self, block: &MessageBlock, text: &str) -> bool {
-        let Some(said) = self.date_of(&block.timestamp).filter(|_| !self.windows.is_empty()) else {
+    /// Whether the message itself was spoken inside a query time window (O(1), zero regex).
+    fn said_in_window(&self, block: &MessageBlock) -> Option<(NaiveDate, bool)> {
+        if self.windows.is_empty() {
+            return None;
+        }
+        let said = self.date_of(&block.timestamp)?;
+        let inside = self.windows.iter().any(|w| w.contains(said));
+        Some((said, inside))
+    }
+
+    /// Passage-local `TimeMatch` (`BUG-1`): checks ONLY this passage's prose/quoted spans
+    /// (never bleeding across a 64 KiB block or scanning fenced logs/code).
+    fn passage_in_window(&self, block: &MessageBlock, said_info: Option<(NaiveDate, bool)>, passage_text: &str) -> bool {
+        let Some((said, said_inside)) = said_info else {
             return false;
         };
-        self.windows.iter().any(|w| w.contains(said))
-            || block.role == "user"
-                && temporal::mentions(text, said).iter().any(|m| {
-                    (m.span.end - m.span.start).num_days() <= 31 && self.windows.iter().any(|w| w.overlaps(&m.span))
-                })
+        if said_inside {
+            return true;
+        }
+        if block.role != "user" {
+            return false;
+        }
+        let prose = non_code_text(passage_text);
+        temporal::mentions(&prose, said).iter().any(|m| {
+            (m.span.end - m.span.start).num_days() <= 31 && self.windows.iter().any(|w| w.overlaps(&m.span))
+        })
     }
 
     fn note(&self, m: &Mention) -> DateNote {
@@ -480,6 +526,7 @@ fn rule_notes(meta: &IndexMeta) -> HashMap<(String, String), RuleNote> {
     notes
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_sessions(
     store: &ProjectStore,
     entries: Vec<SessionIndexEntry>,
@@ -488,28 +535,69 @@ fn load_sessions(
     piece_chars: usize,
     notes: &HashMap<(String, String), RuleNote>,
     clock: &Clock,
+    time_only: bool,
+    strict: bool,
+    limit: usize,
 ) -> Result<Vec<Session>> {
     let mut sessions = Vec::with_capacity(entries.len());
+    let mut time_only_non_lexical_sessions = 0usize;
     for entry in entries {
         let path = session_path(&entry);
         let raw = read_file(store, &path)?;
-        let (parsed, spans) = parse_session_with_spans(&raw);
+        let (parsed, spans) = parse_session_with_spans_light(&raw);
         let blocks = parsed.blocks;
         let mut passages = Vec::new();
+        let mut session_has_lexical = false;
+        let mut session_has_in_window_user = false;
+        // Skip scanning non-lexical sessions for `by_time` when strict mode ignores them or
+        // more than `limit` non-lexical in-window sessions are already known (`listed_by_time_only == 0`).
+        let need_non_lexical_window =
+            time_only || (!strict && time_only_non_lexical_sessions <= limit);
         for (index, (block, span)) in blocks.iter().zip(&spans).enumerate() {
             if block.role == NOTICE || (role != "all" && role != block.role) {
                 continue;
             }
             let first = passages.len();
-            let in_window = clock.in_window(block, &block.content);
+            let said_info = clock.said_in_window(block);
+            let rule_titles = notes.get(&(path.clone(), block.block_id.clone()));
+            let mut block_title_ids: Vec<(Vec<usize>, &str)> = Vec::new();
+            if let Some(note) = rule_titles {
+                for (title, quote) in &note.current {
+                    let ids: Vec<usize> = Terms::new(title, query).counts.into_keys().collect();
+                    if !ids.is_empty() {
+                        block_title_ids.push((ids, quote.as_str()));
+                    }
+                }
+            }
             for (range, lines) in pieces(&block.content, piece_chars) {
                 // Unpunctuated Chinese can only be cut inside a word; that word counts for the first piece.
                 let text = &block.content[range.0..word_end(&block.content, range.1)];
+                let terms = if time_only {
+                    Terms::default()
+                } else {
+                    Terms::new(text, query)
+                };
+                if !terms.counts.is_empty() {
+                    session_has_lexical = true;
+                }
+                let need_check = !clock.windows.is_empty()
+                    && (!terms.counts.is_empty()
+                        || !block_title_ids.is_empty()
+                        || said_info.is_some_and(|(_, inside)| inside)
+                        || (need_non_lexical_window && (time_only || !session_has_in_window_user)));
+                let in_window = if need_check {
+                    clock.passage_in_window(block, said_info, text)
+                } else {
+                    false
+                };
+                if in_window && block.role == "user" {
+                    session_has_in_window_user = true;
+                }
                 passages.push(Passage {
                     block: index,
                     range,
                     line: span.line + 1 + lines,
-                    terms: Terms::new(text, query),
+                    terms,
                     title_terms: HashSet::new(),
                     in_window,
                 });
@@ -517,16 +605,29 @@ fn load_sessions(
             if passages.len() == first {
                 continue; // An empty message has nothing to show.
             }
-            for (title, quote) in notes.get(&(path.clone(), block.block_id.clone())).iter().flat_map(|n| &n.current) {
-                let ids = Terms::new(title, query).counts.into_keys();
+            for (ids, quote) in block_title_ids {
+                session_has_lexical = true;
                 let holds_quote = |p: &Passage| {
-                    collapse_whitespace(&block.content[p.range.0..p.range.1]).contains(quote.as_str())
+                    collapse_whitespace(&block.content[p.range.0..p.range.1]).contains(quote)
                 };
                 let at = passages[first..].iter().position(holds_quote).unwrap_or(0) + first;
                 passages[at].title_terms.extend(ids);
+                if !clock.windows.is_empty() && !passages[at].in_window {
+                    let pr = passages[at].range;
+                    let text = &block.content[pr.0..word_end(&block.content, pr.1)];
+                    passages[at].in_window = clock.passage_in_window(block, said_info, text);
+                }
             }
         }
-        sessions.push(Session { entry, path, blocks, passages });
+        if !session_has_lexical && passages.iter().any(|p| p.in_window) {
+            time_only_non_lexical_sessions += 1;
+        }
+        sessions.push(Session {
+            entry,
+            path,
+            blocks,
+            passages,
+        });
     }
     Ok(sessions)
 }
@@ -549,8 +650,7 @@ struct View<'a> {
     notes: &'a HashMap<(String, String), RuleNote>,
     clock: &'a Clock,
     role: &'a str,
-    user: Stats,
-    assistant: Stats,
+    stats: Stats,
 }
 
 impl View<'_> {
@@ -558,9 +658,15 @@ impl View<'_> {
         let s = &self.sessions[session];
         let p = &s.passages[passage];
         let block = &s.blocks[p.block];
-        let stats = if block.role == "user" { &self.user } else { &self.assistant };
         let text = &block.content[p.range.0..word_end(&block.content, p.range.1)];
-        let start = excerpt_start(text, &p.terms.hits, &stats.idf, cap);
+        let start = excerpt_start_preserving_time(
+            text,
+            &p.terms.hits,
+            &self.stats.idf,
+            cap,
+            self.clock,
+            &block.timestamp,
+        );
         let from = text.char_indices().nth(start).map_or(text.len(), |(b, _)| b);
         let excerpt: String = text[from..].chars().take(cap).collect();
         let truncated = excerpt.len() < block.content.len();
@@ -614,6 +720,25 @@ impl View<'_> {
     }
 }
 
+fn score_window_hits(start: usize, cap: usize, hits: &[(usize, usize)], idf: &[f64]) -> (f64, usize) {
+    let end = start + cap;
+    let mut inside = vec![0usize; idf.len()];
+    for &(id, at) in hits {
+        if at >= start && at < end {
+            inside[id] += 1;
+        }
+    }
+    let mut val = 0.0;
+    let mut distinct = 0usize;
+    for (n, &w) in inside.iter().zip(idf) {
+        if *n > 0 {
+            distinct += 1;
+            val += w.max(0.05) * (1.0 + 0.08 * (*n - 1) as f64);
+        }
+    }
+    (val, distinct)
+}
+
 /// Where a `cap`-character excerpt starts so that it holds the best group of query words.
 fn excerpt_start(text: &str, hits: &[(usize, usize)], idf: &[f64], cap: usize) -> usize {
     let total = text.chars().count();
@@ -642,6 +767,91 @@ fn excerpt_start(text: &str, hits: &[(usize, usize)], idf: &[f64], cap: usize) -
         }
     }
     best.1
+}
+
+/// Temporal-anchor-preserving `excerpt_start` (`BUG-2`): shifts the lexical window ONLY when a
+/// nearby temporal expression can be included WITHOUT dropping any distinct matched query term
+/// (and keeping >=95% of lexical IDF mass), preventing `dates_in(&excerpt)` from losing anchors.
+fn excerpt_start_preserving_time(
+    text: &str,
+    hits: &[(usize, usize)],
+    idf: &[f64],
+    cap: usize,
+    clock: &Clock,
+    timestamp: &str,
+) -> usize {
+    let lex_start = excerpt_start(text, hits, idf, cap);
+    let total = text.chars().count();
+    if !clock.annotate || total <= cap || hits.is_empty() {
+        return lex_start;
+    }
+    let Some(said) = clock.date_of(timestamp) else {
+        return lex_start;
+    };
+    let mentions = temporal::mentions(text, said);
+    if mentions.is_empty() {
+        return lex_start;
+    }
+
+    // Convert mention byte ranges into character indices once.
+    let mut m_chars: Vec<(usize, usize, bool)> = Vec::with_capacity(mentions.len());
+    for m in &mentions {
+        let cs = text[..m.range.0].chars().count();
+        let ce = cs + text[m.range.0..m.range.1].chars().count();
+        if ce.saturating_sub(cs) <= cap {
+            let in_qwin = !clock.windows.is_empty()
+                && (m.span.end - m.span.start).num_days() <= 31
+                && clock.windows.iter().any(|w| w.overlaps(&m.span));
+            m_chars.push((cs, ce, in_qwin));
+        }
+    }
+    if m_chars.is_empty() {
+        return lex_start;
+    }
+
+    let count_mentions = |start: usize| -> (usize, usize) {
+        let end = start + cap;
+        let mut qwin_hits = 0usize;
+        let mut any_hits = 0usize;
+        for &(cs, ce, in_qwin) in &m_chars {
+            if cs >= start && ce <= end {
+                any_hits += 1;
+                if in_qwin {
+                    qwin_hits += 1;
+                }
+            }
+        }
+        (qwin_hits, any_hits)
+    };
+
+    let (base_val, base_distinct) = score_window_hits(lex_start, cap, hits, idf);
+    let mut best_start = lex_start;
+    let mut best_rank = (count_mentions(lex_start), base_val);
+
+    let max_start = total - cap;
+    let mut candidates = Vec::with_capacity(m_chars.len() * 3);
+    for &(cs, ce, _) in &m_chars {
+        // Place mention near start (left edge) or near end (right edge)
+        candidates.push(cs.min(max_start));
+        candidates.push(ce.saturating_sub(cap).min(max_start));
+        // Also try keeping mention slightly inset from left edge when nearby hits sit to the right
+        candidates.push(cs.saturating_sub(16).min(max_start));
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+
+    for cand in candidates {
+        let m_rank = count_mentions(cand);
+        if m_rank <= best_rank.0 {
+            continue;
+        }
+        let (val, distinct) = score_window_hits(cand, cap, hits, idf);
+        if distinct >= base_distinct && val >= base_val * 0.95 {
+            best_start = cand;
+            best_rank = (m_rank, val);
+        }
+    }
+    best_start
 }
 
 fn json_len(value: &impl Serialize) -> usize {
@@ -728,7 +938,7 @@ fn fill_page(page: &mut Page, pool: &mut [Evidence], seen: &HashSet<usize>, limi
         // The last place belongs to the newest word on the subject when none of the others is newer.
         let newest = firsts[..limit].iter().filter_map(|&i| pool[i].at).max();
         let strong = |i: usize| {
-            pool[i].terms.len() >= 2 || pool[i].terms.iter().any(|&t| page.view.user.idf[t] >= 1.0)
+            pool[i].terms.len() >= 2 || pool[i].terms.iter().any(|&t| page.view.stats.idf[t] >= 1.0)
         };
         let later = firsts[limit..].iter().copied()
             .filter(|&i| strong(i) && pool[i].at > newest && !seen.contains(&pool[i].session))
@@ -782,7 +992,14 @@ pub fn warm_vectors(store: &ProjectStore, embedder: &EmbedderRef) -> Result<(usi
     let mut contents = Vec::new();
     for entry in &store.load_index_meta()?.sessions {
         let raw = read_file(store, &session_path(entry))?;
-        contents.extend(parse_session_markdown(&raw)?.blocks.into_iter().filter(|b| b.role != NOTICE).map(|b| b.content));
+        contents.extend(
+            parse_session_with_spans_light(&raw)
+                .0
+                .blocks
+                .into_iter()
+                .filter(|b| b.role != NOTICE)
+                .map(|b| b.content),
+        );
     }
     let mut cache = VectorCache::load(VectorCache::path_for(&store.project_id, embedder.0.model()));
     let before = cache.len();
@@ -849,6 +1066,413 @@ fn by_meaning(store: &ProjectStore, request: &SearchRequest, reason: &str, sessi
     (note, close.into_iter().map(|(_, place)| place).collect())
 }
 
+/// Fast indexed search path using `state/segidx/` (`S1_v2` Block-Max WAND + discrete interval sidecar).
+/// Returns `Ok(None)` to transparently fall back to canonical scan whenever `segidx` is absent,
+/// stale, corrupted, externally edited, or vector fallback must run across the full corpus.
+#[allow(clippy::too_many_arguments)]
+fn try_search_via_segidx(
+    store: &ProjectStore,
+    request: &SearchRequest,
+    config: &SearchTrackConfig,
+    query: &Query,
+    clock: &Clock,
+    time_words: &[Mention],
+    time_only: bool,
+    words: &str,
+    strict: bool,
+    range: (Option<NaiveDate>, Option<NaiveDate>),
+    limit: usize,
+    snippet: usize,
+    per_session: usize,
+) -> Result<Option<SearchResult>> {
+    if config.segidx == SegIdxMode::Off {
+        return Ok(None);
+    }
+    if store.stale_path().try_exists().unwrap_or(true) {
+        return Ok(None);
+    }
+    let segidx_dir = store.segidx_dir();
+    if config.segidx == SegIdxMode::ForceRebuild {
+        let _ = SegIdxEngine::rebuild_store(store);
+    }
+    if !segidx_dir.join("manifest_a.bin").exists() && !segidx_dir.join("manifest_b.bin").exists() {
+        return Ok(None);
+    }
+
+    let mut eng = match SegIdxEngine::open(&segidx_dir) {
+        Ok(e) => e,
+        Err(_) => return Ok(None),
+    };
+
+    // Fast O(1)-metadata path for large stores (`> 256` sessions, no date filter):
+    // skips BOTH multi-MiB `index_meta.json` AND `journal.jrn` deserialization!
+    let has_date_filter = range.0.is_some() || range.1.is_some();
+    let fast_snap = load_valid_rules_snapshot(store).filter(|s| s.session_count > 256);
+
+    let (meta_for_notes, entries_by_sid, total_sessions_scanned): (
+        IndexMeta,
+        Option<HashMap<String, SessionIndexEntry>>,
+        usize,
+    ) = if let Some(snap) = fast_snap {
+        let meta = IndexMeta {
+            rules: snap.rules,
+            sessions: Vec::new(),
+            retired_rules: snap.retired_rules,
+            damaged: snap.damaged,
+        };
+        if has_date_filter {
+            let Ok(sessions_map) = eng.load_sessions_map() else {
+                return Ok(None);
+            };
+            let map: HashMap<String, SessionIndexEntry> = sessions_map
+                .iter()
+                .map(|(sid, e)| (sid.clone(), e.to_index_entry()))
+                .collect();
+            let scanned = map.values().filter(|e| in_range(e, range)).count();
+            (meta, Some(map), scanned)
+        } else {
+            (meta, None, snap.session_count)
+        }
+    } else {
+        let Ok(sessions_map) = eng.load_sessions_map() else {
+            return Ok(None);
+        };
+        let meta = store.load_index_meta()?;
+        if sessions_map.len() != meta.sessions.len() {
+            return Ok(None);
+        }
+        let mut map = HashMap::with_capacity(meta.sessions.len());
+        for s in &meta.sessions {
+            let Some(je) = sessions_map.get(&s.session_id) else {
+                return Ok(None);
+            };
+            let rel = session_path(s);
+            if je.rel_path != rel {
+                return Ok(None);
+            }
+            let abs = store.root.join(&rel);
+            let Ok((sz, mt)) = file_stat(&abs) else {
+                return Ok(None);
+            };
+            if sz != je.file_size || mt != je.file_mtime_ns {
+                return Ok(None);
+            }
+            map.insert(s.session_id.clone(), s.clone());
+        }
+        let scanned = map.values().filter(|e| in_range(e, range)).count();
+        (meta, Some(map), scanned)
+    };
+
+    let notes = rule_notes(&meta_for_notes);
+    let term_count = query.terms.len();
+
+    // Build ordered term list matching `query.terms` IDs (`0..term_count`)
+    let mut term_list = vec![String::new(); term_count];
+    for (term, &id) in &query.terms {
+        term_list[id] = term.clone();
+    }
+
+    // Match active rule titles against query (O(rules), handles dynamic `q06` title hits!)
+    let mut title_hit_paths: BTreeSet<String> = BTreeSet::new();
+    let mut title_term_dfs = vec![0u64; term_count];
+    if !meta_for_notes.rules.is_empty() && !time_only {
+        for ((rpath, _), note) in &notes {
+            let mut matched_ids: BTreeSet<usize> = BTreeSet::new();
+            for (title, _) in &note.current {
+                matched_ids.extend(Terms::new(title, query).counts.into_keys());
+            }
+            if !matched_ids.is_empty() {
+                title_hit_paths.insert(rpath.clone());
+                for id in matched_ids {
+                    title_term_dfs[id] += 1;
+                }
+            }
+        }
+    }
+
+    // Compute timezone-safe (±1 day) pre-filter interval for `segidx`
+    let prefilter_window: Option<(i32, i32)> = if !clock.windows.is_empty() {
+        let lo = clock
+            .windows
+            .iter()
+            .map(|w| naive_date_to_day(w.start))
+            .min()
+            .unwrap()
+            .saturating_sub(1);
+        let hi = clock
+            .windows
+            .iter()
+            .map(|w| naive_date_to_day(w.end))
+            .max()
+            .unwrap()
+            .saturating_add(1);
+        Some((lo, hi))
+    } else {
+        None
+    };
+
+    let page_number = request.page.max(1);
+    // Map `rel_path -> Option<SessionIndexEntry>` for candidate hydration
+    let mut candidate_paths: BTreeMap<String, Option<SessionIndexEntry>> = BTreeMap::new();
+    let mut add_candidate = |sid: &str, rel_path: &str| {
+        if let Some(ref map) = entries_by_sid {
+            if let Some(e) = map.get(sid) {
+                if in_range(e, range) {
+                    candidate_paths
+                        .entry(session_path(e))
+                        .or_insert_with(|| Some(e.clone()));
+                }
+            }
+        } else {
+            candidate_paths.entry(rel_path.to_string()).or_insert(None);
+        }
+    };
+
+    let mut pruned = false;
+    let mut global_df = vec![0u64; term_count];
+    let corpus_stats = eng.stats();
+
+    if time_only {
+        if let Some((wlo, whi)) = prefilter_window {
+            let max_docs = ((page_number * limit + MAX_UNEXPANDED) * 6).max(256);
+            let wdocs = eng.find_docs_in_window(wlo, whi, &request.role, max_docs)?;
+            for d in wdocs {
+                add_candidate(&d.session_id, &d.rel_path);
+            }
+        }
+    } else {
+        let scoring_mode = if config.use_bm25f_fielded {
+            ScoringMode::FieldedBm25f
+        } else {
+            ScoringMode::UnifiedBm25
+        };
+        let initial_k = if strict || page_number > 1 {
+            ((page_number * limit + MAX_UNEXPANDED) * 4).max(128)
+        } else if total_sessions_scanned > 512 {
+            ((limit + MAX_UNEXPANDED) * 2).max(48)
+        } else {
+            ((limit + MAX_UNEXPANDED) * 4).max(128)
+        };
+        let mut seg_out = eng.search_candidates(
+            &term_list,
+            &request.role,
+            prefilter_window,
+            initial_k,
+            scoring_mode,
+            false,
+        )?;
+        // For small/medium corpora (`<= 512` sessions & `<= 4,096` postings), hydrate exact
+        // matching set so `matched`, `total_matching_sessions`, `mode=all`, and pagination are bit-exact!
+        if seg_out.pruned && total_sessions_scanned <= 512 && seg_out.total_cand_postings <= 4096 {
+            seg_out = eng.search_candidates(
+                &term_list,
+                &request.role,
+                prefilter_window,
+                4096,
+                scoring_mode,
+                true,
+            )?;
+        }
+        pruned = seg_out.pruned;
+        global_df = seg_out.global_df;
+
+        // If `vector == "auto"` would trigger (`no_match` or `cross_language`), fall back to
+        // canonical scan so `by_meaning` can inspect the full corpus cleanly.
+        if request.vector == "auto" && !strict {
+            let no_match = seg_out.hits.is_empty() && title_hit_paths.is_empty();
+            let chinese_ids: Vec<usize> = query
+                .terms
+                .iter()
+                .filter(|(t, _)| t.chars().count() > 1 && t.chars().all(is_cjk))
+                .map(|(_, &id)| id)
+                .collect();
+            let cross_lang = !chinese_ids.is_empty()
+                && chinese_ids
+                    .iter()
+                    .all(|&id| global_df[id] == 0 && title_term_dfs[id] == 0);
+            if no_match || cross_lang {
+                return Ok(None);
+            }
+        }
+
+        let mut user_covered_terms: HashSet<usize> = HashSet::new();
+        for h in &seg_out.hits {
+            add_candidate(&h.doc.session_id, &h.doc.rel_path);
+            if h.doc.role == 1 {
+                user_covered_terms.extend(&h.matched_term_indices);
+            }
+        }
+
+        // Ensure assistant gap-fill terms (`Q03`) survive BMW pruning when role == "all"
+        if pruned && request.role == "all" {
+            for (ti, term) in term_list.iter().enumerate() {
+                if global_df[ti] > 0 && !user_covered_terms.contains(&ti) {
+                    let gap_out = eng.search_candidates(
+                        std::slice::from_ref(term),
+                        "assistant",
+                        prefilter_window,
+                        4,
+                        scoring_mode,
+                        false,
+                    )?;
+                    for h in gap_out.hits {
+                        add_candidate(&h.doc.session_id, &h.doc.rel_path);
+                    }
+                }
+            }
+        }
+
+        // Also pull in-window sessions for `by_time` (`listed_by_time_only`) if query had time words
+        if let Some((wlo, whi)) = prefilter_window {
+            if !strict {
+                let wdocs = eng.find_docs_in_window(wlo, whi, &request.role, (limit + 2) * 6)?;
+                for d in wdocs {
+                    add_candidate(&d.session_id, &d.rel_path);
+                }
+            }
+        }
+
+        drop(add_candidate);
+        for rpath in title_hit_paths {
+            if let Some(ref map) = entries_by_sid {
+                if let Some(e) = map.values().find(|e| session_path(e) == rpath) {
+                    if in_range(e, range) {
+                        candidate_paths.entry(rpath).or_insert_with(|| Some(e.clone()));
+                    }
+                }
+            } else {
+                candidate_paths.entry(rpath).or_insert(None);
+            }
+        }
+    }
+
+    // Hydrate ONLY candidate `.md` files (deriving `SessionIndexEntry` straight from header when journal skipped)
+    let mut sessions = Vec::with_capacity(candidate_paths.len());
+    let mut time_only_non_lexical_sessions = 0usize;
+    let piece_chars = snippet.max(PIECE);
+    for (path, known_entry) in candidate_paths {
+        let Ok(raw) = read_file(store, &path) else {
+            continue;
+        };
+        let (parsed, spans) = parse_session_with_spans_light(&raw);
+        let entry = known_entry.unwrap_or_else(|| parsed.index_entry(path.clone()));
+        if !in_range(&entry, range) {
+            continue;
+        }
+        let blocks = parsed.blocks;
+        let mut passages = Vec::new();
+        let mut session_has_lexical = false;
+        let mut session_has_in_window_user = false;
+        let need_non_lexical_window =
+            time_only || (!strict && time_only_non_lexical_sessions <= limit);
+        for (index, (block, span)) in blocks.iter().zip(&spans).enumerate() {
+            if block.role == NOTICE || (request.role != "all" && request.role != block.role) {
+                continue;
+            }
+            let first = passages.len();
+            let said_info = clock.said_in_window(block);
+            let rule_titles = notes.get(&(path.clone(), block.block_id.clone()));
+            let mut block_title_ids: Vec<(Vec<usize>, &str)> = Vec::new();
+            if let Some(note) = rule_titles {
+                for (title, quote) in &note.current {
+                    let ids: Vec<usize> = Terms::new(title, query).counts.into_keys().collect();
+                    if !ids.is_empty() {
+                        block_title_ids.push((ids, quote.as_str()));
+                    }
+                }
+            }
+            for (prange, lines) in pieces(&block.content, piece_chars) {
+                let text = &block.content[prange.0..word_end(&block.content, prange.1)];
+                let terms = if time_only {
+                    Terms::default()
+                } else {
+                    Terms::new(text, query)
+                };
+                if !terms.counts.is_empty() {
+                    session_has_lexical = true;
+                }
+                let need_check = !clock.windows.is_empty()
+                    && (!terms.counts.is_empty()
+                        || !block_title_ids.is_empty()
+                        || said_info.is_some_and(|(_, inside)| inside)
+                        || (need_non_lexical_window && (time_only || !session_has_in_window_user)));
+                let in_window = if need_check {
+                    clock.passage_in_window(block, said_info, text)
+                } else {
+                    false
+                };
+                if in_window && block.role == "user" {
+                    session_has_in_window_user = true;
+                }
+                passages.push(Passage {
+                    block: index,
+                    range: prange,
+                    line: span.line + 1 + lines,
+                    terms,
+                    title_terms: HashSet::new(),
+                    in_window,
+                });
+            }
+            if passages.len() == first {
+                continue;
+            }
+            for (ids, quote) in block_title_ids {
+                session_has_lexical = true;
+                let holds_quote = |p: &Passage| {
+                    collapse_whitespace(&block.content[p.range.0..p.range.1]).contains(quote)
+                };
+                let at = passages[first..].iter().position(holds_quote).unwrap_or(0) + first;
+                passages[at].title_terms.extend(ids);
+                if !clock.windows.is_empty() && !passages[at].in_window {
+                    let pr = passages[at].range;
+                    let text = &block.content[pr.0..word_end(&block.content, pr.1)];
+                    passages[at].in_window = clock.passage_in_window(block, said_info, text);
+                }
+            }
+        }
+        if !session_has_lexical && passages.iter().any(|p| p.in_window) {
+            time_only_non_lexical_sessions += 1;
+        }
+        sessions.push(Session {
+            entry,
+            path,
+            blocks,
+            passages,
+        });
+    }
+    sessions.sort_by_cached_key(|s| std::cmp::Reverse((s.entry.event_time(), s.entry.session_id.clone())));
+
+    let stats = if !time_only && corpus_stats.live_docs > 0 {
+        Stats::from_segidx(corpus_stats, &global_df, &title_term_dfs)
+    } else {
+        Stats::new_unified(sessions.iter().flat_map(|s| s.passages.iter()), term_count)
+    };
+
+    let mut res = assemble_search_result(
+        store,
+        request,
+        config,
+        query,
+        clock,
+        time_words,
+        time_only,
+        words,
+        strict,
+        limit,
+        snippet,
+        per_session,
+        &sessions,
+        &notes,
+        stats,
+        total_sessions_scanned,
+        pruned,
+    )?;
+    if pruned {
+        res.has_more = true;
+    }
+    Ok(Some(res))
+}
+
 pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<SearchResult> {
     validate_role(&request.role)?;
     for (name, value, allowed) in [
@@ -860,6 +1484,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
             bail!("无效的检索 {name}: {value}");
         }
     }
+    let config = SearchTrackConfig::from_env();
     let (now, tz) = request.clock.unwrap_or_else(|| (temporal::now(), temporal::zone()));
     let today = temporal::local_date(now, tz);
     let time_words = if request.time == "auto" { temporal::mentions(&request.query, today) } else { Vec::new() };
@@ -881,22 +1506,109 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
     let snippet = request.snippet_chars.clamp(1, 60_000);
     let per_session = request.max_windows.clamp(1, 20);
 
+    // Indexed fast path (`state/segidx/`): automatically falls back to canonical scan if absent,
+    // corrupted, stale, externally modified, or `TBRAIN_SEGIDX=off`.
+    if let Ok(Some(indexed_result)) = try_search_via_segidx(
+        store,
+        request,
+        &config,
+        &query,
+        &clock,
+        &time_words,
+        time_only,
+        words,
+        strict,
+        range,
+        limit,
+        snippet,
+        per_session,
+    ) {
+        return Ok(indexed_result);
+    }
+
     let mut meta = store.load_index_meta()?;
     let notes = rule_notes(&meta);
     let entries: Vec<_> = std::mem::take(&mut meta.sessions).into_iter().filter(|s| in_range(s, range)).collect();
-    let sessions = load_sessions(store, entries, &query, &request.role, snippet.max(PIECE), &notes, &clock)?;
-    let of = |user: bool| {
-        let speaker = sessions.iter().flat_map(move |s| {
-            s.passages.iter().filter(move |p| (s.blocks[p.block].role == "user") == user)
-        });
-        Stats::new(speaker, term_count)
+    let total_sessions_scanned = entries.len();
+    let sessions = load_sessions(
+        store,
+        entries,
+        &query,
+        &request.role,
+        snippet.max(PIECE),
+        &notes,
+        &clock,
+        time_only,
+        strict,
+        limit,
+    )?;
+    let stats = Stats::new_unified(sessions.iter().flat_map(|s| s.passages.iter()), term_count);
+    assemble_search_result(
+        store,
+        request,
+        &config,
+        &query,
+        &clock,
+        &time_words,
+        time_only,
+        words,
+        strict,
+        limit,
+        snippet,
+        per_session,
+        &sessions,
+        &notes,
+        stats,
+        total_sessions_scanned,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_search_result(
+    store: &ProjectStore,
+    request: &SearchRequest,
+    config: &SearchTrackConfig,
+    query: &Query,
+    clock: &Clock,
+    time_words: &[Mention],
+    time_only: bool,
+    words: &str,
+    strict: bool,
+    limit: usize,
+    snippet: usize,
+    per_session: usize,
+    sessions: &[Session],
+    notes: &HashMap<(String, String), RuleNote>,
+    stats: Stats,
+    total_sessions_scanned: usize,
+    _pruned: bool,
+) -> Result<SearchResult> {
+    let term_count = query.terms.len();
+    let hook = NoopTrackHook;
+    let view = View {
+        sessions,
+        notes,
+        clock,
+        role: &request.role,
+        stats,
     };
-    let view = View { sessions: &sessions, notes: &notes, clock: &clock, role: &request.role, user: of(true), assistant: of(false) };
 
     // Everything that matches the words.
-    let evidence = |session: usize, passage: usize, score: f64, terms: Vec<usize>| {
+    let evidence = |session: usize, passage: usize, mut score: f64, terms: Vec<usize>| {
         let s = &sessions[session];
         let block = &s.blocks[s.passages[passage].block];
+        if !config.is_baseline() {
+            let mut ext = CandidateExt::new();
+            hook.adjust_candidate(
+                config,
+                &s.entry.session_id,
+                &block.block_id,
+                &block.role,
+                &mut score,
+                &mut ext,
+            );
+        }
         Evidence {
             session,
             passage,
@@ -913,8 +1625,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         for (p, passage) in session.passages.iter().enumerate() {
             let terms: BTreeSet<usize> = passage.terms.counts.keys().chain(&passage.title_terms).copied().collect();
             if !terms.is_empty() {
-                let stats = if session.blocks[passage.block].role == "user" { &view.user } else { &view.assistant };
-                pool.push(evidence(s, p, stats.score(passage), terms.into_iter().collect()));
+                pool.push(evidence(s, p, view.stats.score(passage), terms.into_iter().collect()));
             }
         }
     }
@@ -958,7 +1669,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
     };
     let (mut vector, meaning) = match reason {
         Some(reason) => {
-            let (note, places) = by_meaning(store, request, reason, &sessions, &pool.iter().map(message).collect());
+            let (note, places) = by_meaning(store, request, reason, sessions, &pool.iter().map(message).collect());
             (Some(note), places)
         }
         None => (None, Vec::new()),
@@ -983,7 +1694,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         pool.extend(by_time);
     }
     let time_window = (!time_words.is_empty()).then(|| TimeWindow {
-        today: today.to_string(),
+        today: today_str(clock),
         mentions: time_words.iter().take(MAX_TIME_WORDS).map(|m| clock.note(m)).collect(),
         searched: clock.windows.iter().map(Span::label).collect(),
         sessions_in_window: pool.iter().filter(|e| !e.terms.is_empty() && e.in_window).map(|e| e.session).collect::<HashSet<_>>().len(),
@@ -1036,7 +1747,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
     };
     let (user_messages, assistant_messages) = (count(true), count(false));
     let has_more = !partial && pool.iter().any(|e| !e.shown);
-    let unexpanded_sessions = unexpanded(&pool, &seen, &sessions, &query, words);
+    let unexpanded_sessions = unexpanded(&pool, &seen, sessions, query, words);
     let coverage_summary = coverage(&pool, user_messages, assistant_messages, request, page_number, has_more, partial, time_only, term_count);
     let (hits, partial_hits) = if partial { (Vec::new(), hits) } else { (hits, Vec::new()) };
     let mut result = SearchResult {
@@ -1045,7 +1756,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         has_more,
         user_messages: if partial { Count::default() } else { user_messages },
         assistant_messages: if partial { Count::default() } else { assistant_messages },
-        total_sessions_scanned: sessions.len(),
+        total_sessions_scanned,
         total_matching_sessions: if partial { 0 } else { matching.len() },
         match_mode: if partial { "partial_fallback" } else { "exact" }.into(),
         hits,
@@ -1056,6 +1767,10 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
     };
     while json_len(&result) > budget && result.unexpanded_sessions.pop().is_some() {}
     Ok(result)
+}
+
+fn today_str(clock: &Clock) -> String {
+    clock.today.to_string()
 }
 
 /// Matching sessions no page has shown yet, best first.
@@ -1209,5 +1924,140 @@ mod tests {
         assert!(cut.iter().all(|((a, b), _)| text[*a..*b].chars().count() <= 40), "{cut:?}");
         assert_eq!((cut[0].1, cut[1].1), (0, 1));
         assert_eq!(pieces("短", 40), [((0, 3), 0)]);
+    }
+
+    #[test]
+    fn bug1_passage_local_time_match_prevents_64kib_block_bleed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ProjectStore::new(tmp.path(), "b1", "B1");
+        let spoken = parse_flexible_timestamp("2026-04-01T10:00:00Z").unwrap();
+        // Passage 1 mentions March 19th; Passage 3 (after >2,400 chars filler) discusses "zebra_token" with no date.
+        let msg = format!(
+            "On March 19th we met with the design team.\n{}\nUnrelated later topic: zebra_token configuration.",
+            "Ordinary background notes without dates or targets. ".repeat(60)
+        );
+        store.append_message("codex", "s1", "user", &msg, spoken).unwrap();
+        let clock = Some((
+            parse_flexible_timestamp("2026-04-02T10:00:00Z").unwrap(),
+            temporal::Zone::Fixed(chrono::FixedOffset::east_opt(0).unwrap()),
+        ));
+        // Search for zebra_token on March 19th: the passage matching zebra_token has NO March 19th mention!
+        let r = search_memory(
+            &store,
+            &SearchRequest {
+                query: "zebra_token March 19th".into(),
+                clock,
+                vector: "off".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let tw = r.time_window.as_ref().unwrap();
+        assert_eq!(
+            tw.sessions_in_window, 0,
+            "March 19th in passage 1 must not bleed in_window onto passage 3"
+        );
+    }
+
+    #[test]
+    fn bug2_anchor_preserving_excerpt_keeps_nearby_date_before_dates_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ProjectStore::new(tmp.path(), "b2", "B2");
+        let spoken = parse_flexible_timestamp("2026-03-26T10:00:00Z").unwrap();
+        // Mention "yesterday" sits 210 chars before lexical hit "quantum_valve" inside a 900-char block,
+        // and snippet_chars = 350. Naive centering on quantum_valve (start = hit - 175) would clip "yesterday"!
+        let prefix = "intro filler text padding ".repeat(15);
+        let between = "technical detail sentence ".repeat(8);
+        let suffix = "trailing commentary lines ".repeat(15);
+        let msg = format!("{prefix}yesterday we calibrated {between}quantum_valve pressure.{suffix}");
+        store.append_message("codex", "s1", "user", &msg, spoken).unwrap();
+        let clock = Some((
+            parse_flexible_timestamp("2026-03-28T10:00:00Z").unwrap(),
+            temporal::Zone::Fixed(chrono::FixedOffset::east_opt(0).unwrap()),
+        ));
+        let r = search_memory(
+            &store,
+            &SearchRequest {
+                query: "quantum_valve".into(),
+                snippet_chars: 350,
+                clock,
+                vector: "off".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let w = &r.hits[0].windows[0];
+        assert!(w.excerpt.contains("quantum_valve"), "{}", w.excerpt);
+        assert!(
+            w.dates.iter().any(|d| d.text == "yesterday" && d.date == "2026-03-25"),
+            "BUG-2: relative-time anchor must be preserved in excerpt dates, got: {:?}",
+            w.dates
+        );
+    }
+
+    #[test]
+    fn bug3_unified_stats_gives_commensurable_scores_and_counts_title_terms_in_df() {
+        let q = Query::new("alpha beta").unwrap();
+        let p_user = Passage {
+            block: 0,
+            range: (0, 5),
+            line: 1,
+            terms: Terms::new("alpha", &q),
+            title_terms: HashSet::new(),
+            in_window: false,
+        };
+        let mut title_terms = HashSet::new();
+        title_terms.insert(*q.terms.get("beta").unwrap());
+        let p_asst = Passage {
+            block: 1,
+            range: (0, 5),
+            line: 2,
+            terms: Terms::new("alpha", &q),
+            title_terms,
+            in_window: false,
+        };
+        let stats = Stats::new_unified([&p_user, &p_asst].into_iter(), q.terms.len());
+        let id_alpha = q.terms["alpha"];
+        let id_beta = q.terms["beta"];
+        // Both passages contain alpha (df=2); title_terms beta has df=1 (not df=0!).
+        let expected_beta_idf = (1.0 + (2.0 - 1.0 + 0.5) / (1.0 + 0.5f64)).ln();
+        assert!((stats.idf[id_beta] - expected_beta_idf).abs() < 1e-12);
+        assert!(stats.idf[id_beta] > stats.idf[id_alpha]);
+    }
+
+    #[test]
+    fn segidx_corrupt_and_missing_fall_back_cleanly_without_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ProjectStore::new(tmp.path(), "fb", "FB");
+        let at = parse_flexible_timestamp("2026-05-01T10:00:00Z").unwrap();
+        store.append_message("codex", "s1", "user", "fallback_needle_7788 stays searchable", at).unwrap();
+        let ok1 = search_memory(
+            &store,
+            &SearchRequest { query: "fallback_needle_7788".into(), vector: "off".into(), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(ok1.hits.len(), 1);
+
+        // Corrupt both manifest slots -> search MUST cleanly fall back to canonical Markdown!
+        let sdir = store.segidx_dir();
+        std::fs::write(sdir.join("manifest_a.bin"), b"BROKEN").unwrap();
+        std::fs::write(sdir.join("manifest_b.bin"), b"BROKEN").unwrap();
+        let ok2 = search_memory(
+            &store,
+            &SearchRequest { query: "fallback_needle_7788".into(), vector: "off".into(), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(ok2.hits.len(), 1);
+        assert_eq!(ok2.hits[0].windows[0].excerpt, ok1.hits[0].windows[0].excerpt);
+
+        // Delete state/segidx/ entirely -> search MUST still return exact same result!
+        std::fs::remove_dir_all(&sdir).unwrap();
+        let ok3 = search_memory(
+            &store,
+            &SearchRequest { query: "fallback_needle_7788".into(), vector: "off".into(), ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(ok3.hits.len(), 1);
+        assert_eq!(ok3.hits[0].windows[0].excerpt, ok1.hits[0].windows[0].excerpt);
     }
 }

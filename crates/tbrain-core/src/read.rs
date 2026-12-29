@@ -1,6 +1,6 @@
 //! Listing sessions and reading their words as stored.
 use crate::storage::{
-    is_safe_relative_path, parse_session_markdown, parse_session_with_spans, IndexMeta,
+    is_safe_relative_path, parse_session_with_spans_light, render_index_markdown, IndexMeta,
     ProjectStore, SessionIndexEntry,
 };
 use anyhow::{bail, Result};
@@ -135,7 +135,7 @@ pub fn list_sessions(store: &ProjectStore, request: &ListRequest) -> Result<List
         .into_iter()
         .map(|s| {
             let raw = read_file(store, &s.raw_rel_path.replace('\\', "/"))?;
-            let parsed = parse_session_markdown(&raw)?;
+            let (parsed, _) = parse_session_with_spans_light(&raw);
             let users: Vec<_> = parsed.blocks.iter().filter(|b| b.role == "user").collect();
             let user_preview = request.with_preview.then(|| {
                 users
@@ -264,7 +264,15 @@ fn read_memory_with_snapshot(
 ) -> Result<ReadResult> {
     validate_role(&request.role)?;
     let (path, entry) = resolve_target(store, &request.target.replace('\\', "/"), snapshot)?;
-    let raw = read_file(store, &path)?;
+    let raw = if path == "INDEX.md" && crate::segidx::has_pending_sessions(store) {
+        let meta = snapshot
+            .get_or_init(|| store.load_index_meta())
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+        render_index_markdown(&store.project_name, meta)
+    } else {
+        read_file(store, &path)?
+    };
     let mut block_line = None;
     let mut header_lines = Vec::new();
     let (title, session_date, rendered) = if path == "INDEX.md" {
@@ -278,7 +286,7 @@ fn read_memory_with_snapshot(
             raw,
         )
     } else {
-        let (parsed, spans) = parse_session_with_spans(&raw);
+        let (parsed, spans) = parse_session_with_spans_light(&raw);
         let mut rendered = String::new();
         if request.role != "all" {
             rendered.push_str(&format!(

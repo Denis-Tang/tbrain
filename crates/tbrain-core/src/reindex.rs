@@ -1,6 +1,6 @@
 //! Recover missing sessions and replay rule decisions from Markdown.
 use crate::rules::{apply_decision, Decision, RuleAction};
-use crate::storage::{is_default_session_title, read_and_parse_session, Damage, IndexMeta, ProjectStore};
+use crate::storage::{is_default_session_title, read_and_parse_session_light, Damage, IndexMeta, ProjectStore};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use serde::Serialize;
@@ -93,7 +93,7 @@ fn scan(store: &ProjectStore, meta: &mut IndexMeta, report: &mut Report, lenient
         .map(|(i, s)| (s.session_id.clone(), (s.raw_rel_path.replace('\\', "/"), i))).collect();
     for path in session_files(store, lenient)? {
         let file = path.strip_prefix(&store.root)?.to_string_lossy().replace('\\', "/");
-        let session = match read_and_parse_session(&path) {
+        let session = match read_and_parse_session_light(&path) {
             Err(_) if lenient => {
                 damaged.push(Damage { file, rules: Vec::new(), whole_file: true });
                 continue;
@@ -229,8 +229,14 @@ pub fn reindex(store: &ProjectStore, mode: Mode) -> Result<Report> {
     let _guard = if mode == Mode::Write { Some(store.lock()?) } else { None };
     let mut report = Report { mode, decisions: vec![], differences: vec![], backups: vec![] };
     // An unreadable index is replaced on the next write; here it is reported.
-    let mut meta: IndexMeta = if store.index_meta_path().try_exists()? {
-        serde_json::from_slice(&fs::read(store.index_meta_path())?).context("index_meta.json")?
+    let meta_path = store.index_meta_path();
+    let mut meta: IndexMeta = if meta_path.try_exists()? {
+        let mut loaded: IndexMeta =
+            serde_json::from_slice(&fs::read(&meta_path)?).context("index_meta.json")?;
+        if let Ok((sz, mt)) = crate::segidx::file_stat(&meta_path) {
+            crate::segidx::overlay_pending_sessions(store, &mut loaded, sz, mt);
+        }
+        loaded
     } else {
         IndexMeta::default()
     };
@@ -240,15 +246,34 @@ pub fn reindex(store: &ProjectStore, mode: Mode) -> Result<Report> {
     if store.stale_path().try_exists()? {
         report.differences.push("索引更新未完成".into());
     }
+    let segidx_dir = store.segidx_dir();
+    let segidx_exists = segidx_dir.join("manifest_a.bin").exists()
+        || segidx_dir.join("manifest_b.bin").exists();
+    let segidx_corrupt =
+        segidx_exists && crate::segidx::SegIdxEngine::verify_integrity(&segidx_dir).is_err();
+    if segidx_corrupt {
+        report.differences.push("段索引校验失败".into());
+    }
     let missing = !store.index_path().try_exists()? || !store.index_meta_path().try_exists()?;
+    let pending = crate::segidx::has_pending_sessions(store);
     let can_rebuild = !decisions.is_empty() || !meta.sessions.is_empty();
-    if mode == Mode::Write && (!report.differences.is_empty() || missing && can_rebuild) {
+    if mode == Mode::Write && (!report.differences.is_empty() || pending || (missing && can_rebuild))
+    {
         for path in ["INDEX.md", "state/index_meta.json"] {
             if store.root.join(path).try_exists()? {
                 backup(store, path, &mut report)?;
             }
         }
         store.write_index_and_meta(&meta)?;
+        if !meta.sessions.is_empty() {
+            let _ = crate::segidx::SegIdxEngine::rebuild_store(store);
+            let _ = crate::segidx::save_rules_snapshot(store, &meta);
+        }
+    } else if mode == Mode::Write && (!segidx_exists || segidx_corrupt) && !meta.sessions.is_empty()
+    {
+        // Build or repair derived `state/segidx/` cleanly without rewriting unchanged INDEX.md.
+        let _ = crate::segidx::SegIdxEngine::rebuild_store(store);
+        let _ = crate::segidx::save_rules_snapshot(store, &meta);
     }
     Ok(report)
 }

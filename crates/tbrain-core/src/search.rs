@@ -7,8 +7,8 @@ use crate::r2_unified::{
     dual_channel_user_share, evaluate_vector_gate, extract_lexicon_candidates, extract_prose_terms,
     project_field_spans, render_lexicon_note, select_lexicon_expansions, select_onehop_bridge_terms,
     select_preferred_prose_span, select_rm3_expansion_terms, split_fields_guarded,
-    GovernanceCatalog, GuardedFields, LexiconAuditNote, ProvenanceSet, SelectedLexiconTerm,
-    StructuredRuleState, TblexLexicon, U2FieldStats, U2PassageTerms, U2Query,
+    GovernanceCatalog, GuardedFields, LexiconAuditNote, ProvenanceSet, RuleJoinValue,
+    SelectedLexiconTerm, TblexLexicon, U2FieldStats, U2PassageTerms, U2Query,
     CLEAN_ASSISTANT_EXCERPT_CAP, EXPANSION_MIN_SESSIONS, MAX_FALLBACK_CHARS,
     MAX_FALLBACK_SESSIONS, ONEHOP_MAX_POSTINGS_PER_TERM, ONEHOP_TOP_SEEDS, RM3_MAX_DF_ABS,
     RM3_TOP_SEEDS,
@@ -54,7 +54,7 @@ pub struct SearchRequest {
     /// Fixed "now" and zone for tests; otherwise `TBRAIN_NOW` / `TBRAIN_TZ` or the system clock.
     #[serde(skip)]
     pub clock: Option<(DateTime<Utc>, Zone)>,
-    /// "auto": a local embedding model answers when words find nothing (docs/VECTOR.md).
+    /// "off" (default, pure non-vector); "auto": a local embedding model answers when words find nothing (docs/VECTOR.md).
     pub vector: String,
     /// Injected embedder for tests; otherwise the installed `tbrain-embed` helper.
     #[serde(skip)]
@@ -87,7 +87,7 @@ impl Default for SearchRequest {
             page: 1,
             time: "auto".into(),
             clock: None,
-            vector: "auto".into(),
+            vector: "off".into(),
             embedder: None,
             worktree: None,
         }
@@ -331,7 +331,6 @@ struct Session {
     entry: SessionIndexEntry,
     path: String,
     worktree: String,
-    branch: String,
     blocks: Vec<MessageBlock>,
     block_fields: Vec<GuardedFields>,
     passages: Vec<Passage>,
@@ -567,20 +566,20 @@ fn hydrate_session_from_raw(
     piece_chars: usize,
     notes: &HashMap<(String, String), RuleNote>,
     catalog: &GovernanceCatalog,
+    gov_active: bool,
     clock: &Clock,
     time_only: bool,
     need_non_lexical_window: bool,
 ) -> (Session, bool) {
     let (parsed, spans) = parse_session_with_spans_light(raw);
     let worktree = parsed.worktree;
-    let branch = parsed.branch;
     let blocks = parsed.blocks;
     let mut block_fields = Vec::with_capacity(blocks.len());
     let mut passages = Vec::new();
     let mut session_has_lexical = false;
     let mut session_has_in_window_user = false;
     for (index, (block, span)) in blocks.iter().zip(&spans).enumerate() {
-        let backs_active = catalog.backs_active_rule(&path, &block.block_id);
+        let backs_active = gov_active && catalog.backs_active_rule(&path, &block.block_id);
         let gf = split_fields_guarded(&block.content, backs_active);
         block_fields.push(gf);
         if block.role == NOTICE || (role != "all" && role != block.role) {
@@ -672,7 +671,6 @@ fn hydrate_session_from_raw(
             entry,
             path,
             worktree,
-            branch,
             blocks,
             block_fields,
             passages,
@@ -691,6 +689,7 @@ fn load_sessions(
     piece_chars: usize,
     notes: &HashMap<(String, String), RuleNote>,
     catalog: &GovernanceCatalog,
+    gov_active: bool,
     clock: &Clock,
     time_only: bool,
     strict: bool,
@@ -713,6 +712,7 @@ fn load_sessions(
             piece_chars,
             notes,
             catalog,
+            gov_active,
             clock,
             time_only,
             need_non_lexical_window,
@@ -743,6 +743,7 @@ struct View<'a> {
     sessions: &'a [Session],
     notes: &'a HashMap<(String, String), RuleNote>,
     gov_labels: &'a HashMap<(usize, usize), String>,
+    gov_active: bool,
     clock: &'a Clock,
     role: &'a str,
     stats: Stats,
@@ -864,8 +865,9 @@ impl View<'_> {
             .find(|(_, b)| b.role != NOTICE)
             .filter(|(_, b)| (b.role == "user") != user)
             .map(|(i, _)| i)?;
-        // Never re-quote a user-rejected assistant proposal raw inside the rejecting user's own turn!
-        if user && r2_unified::is_user_rejection(&own.content) {
+        // Never re-quote a user-rejected assistant proposal raw inside the rejecting user's own turn
+        // (strictly gated on `self.gov_active` so `no_gov` has ZERO residual governance effect!).
+        if self.gov_active && user && r2_unified::is_user_rejection(&own.content) {
             return None;
         }
         let before = &s.blocks[before_idx];
@@ -1571,7 +1573,8 @@ fn try_search_via_segidx(
         pruned = seg_out.pruned;
         global_df = seg_out.global_df;
 
-        // 1. Public `TBLEX01` CC-CEDICT Bilingual Bridge (lazy-loaded ONLY on unmatched terms/gap!)
+        // 1. Public `TBLEX01` CC-CEDICT Bilingual Bridge (explicit `TBRAIN_LEXICON_PATH` ONLY,
+        //    strict pinned SHA-256 verification, lazy-loaded ONLY on unmatched terms/gap!)
         if !ablate.no_lexicon && !strict {
             let (cross_lingual_gap, unmatched_frac) =
                 detect_cross_lingual_gap(&request.query, active_terms, |t| {
@@ -1583,52 +1586,54 @@ fn try_search_via_segidx(
                 || unmatched_frac >= 0.20
                 || (seg_out.hits.is_empty() && title_hit_paths.is_empty());
             if need_lex {
-                if let Some(lex_path) = TblexLexicon::resolve_path(&store.root) {
+                if let Some(lex_path) = TblexLexicon::resolve_path() {
                     if let Ok(lex) = TblexLexicon::load_cached(&lex_path) {
-                        let raw_cands = extract_lexicon_candidates(
-                            &lex,
-                            &request.query,
-                            active_terms,
-                            |t| {
-                                active_terms
-                                    .get(t)
-                                    .map_or(0, |&id| global_df[id].saturating_add(title_term_dfs[id]))
-                            },
-                            cross_lingual_gap,
-                        );
-                        if !raw_cands.is_empty() {
-                            for c in &raw_cands {
-                                if !segidx_exp_dfs.contains_key(&c.target_term) {
-                                    let d = eng.term_df(&c.target_term).unwrap_or(0);
-                                    segidx_exp_dfs.insert(c.target_term.clone(), d);
-                                }
-                            }
-                            let verified = lex.matches_pinned_header() || lex.sha256_and_verified().1;
-                            let (selected, audit_note) = select_lexicon_expansions(
-                                &raw_cands,
-                                corpus_stats.live_docs.max(1),
-                                |t| segidx_exp_dfs.get(t).copied().unwrap_or(0),
-                                verified,
+                        let (verified, permitted) = lex.verify_for_expansion();
+                        if permitted {
+                            let raw_cands = extract_lexicon_candidates(
+                                &lex,
+                                &request.query,
+                                active_terms,
+                                |t| {
+                                    active_terms.get(t).map_or(0, |&id| {
+                                        global_df[id].saturating_add(title_term_dfs[id])
+                                    })
+                                },
+                                cross_lingual_gap,
                             );
-                            if !selected.is_empty() {
-                                let lex_terms: Vec<String> =
-                                    selected.iter().map(|s| s.term.clone()).collect();
-                                let max_df = ((r2_unified::MAX_EXPANSION_DF_FRAC
-                                    * corpus_stats.live_docs.max(1) as f64)
-                                    .floor() as u64)
-                                    .max(1);
-                                if let Ok(lex_hits) = eng.search_expansion_terms(
-                                    &lex_terms,
-                                    &request.role,
-                                    max_df,
-                                    (limit * 3).max(36),
-                                    scoring_mode,
-                                ) {
-                                    for h in &lex_hits {
-                                        add_candidate(&h.doc.session_id, &h.doc.rel_path);
+                            if !raw_cands.is_empty() {
+                                for c in &raw_cands {
+                                    if !segidx_exp_dfs.contains_key(&c.target_term) {
+                                        let d = eng.term_df(&c.target_term).unwrap_or(0);
+                                        segidx_exp_dfs.insert(c.target_term.clone(), d);
                                     }
                                 }
-                                preselected_lexicon = Some((selected, audit_note));
+                                let (selected, audit_note) = select_lexicon_expansions(
+                                    &raw_cands,
+                                    corpus_stats.live_docs.max(1),
+                                    |t| segidx_exp_dfs.get(t).copied().unwrap_or(0),
+                                    verified,
+                                );
+                                if !selected.is_empty() {
+                                    let lex_terms: Vec<String> =
+                                        selected.iter().map(|s| s.term.clone()).collect();
+                                    let max_df = ((r2_unified::MAX_EXPANSION_DF_FRAC
+                                        * corpus_stats.live_docs.max(1) as f64)
+                                        .floor() as u64)
+                                        .max(1);
+                                    if let Ok(lex_hits) = eng.search_expansion_terms(
+                                        &lex_terms,
+                                        &request.role,
+                                        max_df,
+                                        (limit * 3).max(36),
+                                        scoring_mode,
+                                    ) {
+                                        for h in &lex_hits {
+                                            add_candidate(&h.doc.session_id, &h.doc.rel_path);
+                                        }
+                                    }
+                                    preselected_lexicon = Some((selected, audit_note));
+                                }
                             }
                         }
                     }
@@ -1692,24 +1697,20 @@ fn try_search_via_segidx(
             && total_sessions_scanned >= EXPANSION_MIN_SESSIONS
             && !seg_out.hits.is_empty()
         {
+            let gov_active = !ablate.no_gov && !config.is_baseline();
             let is_known_stale = |rel_path: &str, block_id: &str| -> bool {
-                !ablate.no_gov
+                gov_active
                     && !catalog.historical_audit
                     && catalog
                         .block_states
                         .get(&(rel_path.to_string(), block_id.to_string()))
-                        .is_some_and(|st| {
-                            matches!(
-                                st,
-                                StructuredRuleState::Superseded { .. }
-                                    | StructuredRuleState::Retired { .. }
-                            )
-                        })
+                        .is_some_and(|sum| sum.join_value() == RuleJoinValue::NEGATED)
             };
             let has_clean_seg_seed = seg_out
                 .hits
                 .iter()
                 .any(|h| !is_known_stale(&h.doc.rel_path, &h.doc.block_id));
+            let seed_cap = RM3_TOP_SEEDS.max(ONEHOP_TOP_SEEDS);
             let mut seed_hits: Vec<_> = seg_out
                 .hits
                 .iter()
@@ -1717,28 +1718,28 @@ fn try_search_via_segidx(
                     h.doc.role == 1
                         && (!has_clean_seg_seed || !is_known_stale(&h.doc.rel_path, &h.doc.block_id))
                 })
-                .take(RM3_TOP_SEEDS)
+                .take(seed_cap)
                 .collect();
             if seed_hits.is_empty() {
                 seed_hits = seg_out
                     .hits
                     .iter()
                     .filter(|h| !has_clean_seg_seed || !is_known_stale(&h.doc.rel_path, &h.doc.block_id))
-                    .take(RM3_TOP_SEEDS)
+                    .take(seed_cap)
                     .collect();
             }
             let mut rm3_seeds = Vec::with_capacity(seed_hits.len());
             let mut hop_seeds = Vec::with_capacity(seed_hits.len());
             for (idx, h) in seed_hits.iter().enumerate() {
                 if let Ok((body, _, _)) = seek_verified_block(store, &h.doc) {
-                    let backs = catalog.backs_active_rule(&h.doc.rel_path, &h.doc.block_id);
+                    let backs = gov_active && catalog.backs_active_rule(&h.doc.rel_path, &h.doc.block_id);
                     let gf = split_fields_guarded(&body, backs);
                     let (tf, dl) = extract_prose_terms(&body, &gf.spans);
                     if !tf.is_empty() {
-                        if !ablate.no_1hop && idx < ONEHOP_TOP_SEEDS {
+                        if !ablate.no_1hop && hop_seeds.len() < ONEHOP_TOP_SEEDS {
                             hop_seeds.push((idx, h.score, tf.clone()));
                         }
-                        if !ablate.no_rm3 {
+                        if !ablate.no_rm3 && rm3_seeds.len() < RM3_TOP_SEEDS {
                             rm3_seeds.push((h.score, tf, dl));
                         }
                     }
@@ -1862,6 +1863,7 @@ fn try_search_via_segidx(
         }
         let need_non_lexical_window =
             time_only || (!strict && time_only_non_lexical_sessions <= limit);
+        let gov_active = !ablate.no_gov && !config.is_baseline();
         let (session, non_lex_in_window) = hydrate_session_from_raw(
             entry,
             path,
@@ -1872,6 +1874,7 @@ fn try_search_via_segidx(
             piece_chars,
             &notes,
             &catalog,
+            gov_active,
             clock,
             time_only,
             need_non_lexical_window,
@@ -1922,6 +1925,14 @@ fn try_search_via_segidx(
 }
 
 pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<SearchResult> {
+    search_memory_with_config(store, request, SearchTrackConfig::from_env())
+}
+
+pub(crate) fn search_memory_with_config(
+    store: &ProjectStore,
+    request: &SearchRequest,
+    config: SearchTrackConfig,
+) -> Result<SearchResult> {
     validate_role(&request.role)?;
     for (name, value, allowed) in [
         ("mode", &request.mode, ["any", "all"]),
@@ -1932,7 +1943,6 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
             bail!("无效的检索 {name}: {value}");
         }
     }
-    let config = SearchTrackConfig::from_env();
     let (now, tz) = request.clock.unwrap_or_else(|| (temporal::now(), temporal::zone()));
     let today = temporal::local_date(now, tz);
     let time_words = if request.time == "auto" { temporal::mentions(&request.query, today) } else { Vec::new() };
@@ -1980,6 +1990,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
     let catalog = GovernanceCatalog::build(&meta, &request.query);
     let entries: Vec<_> = std::mem::take(&mut meta.sessions).into_iter().filter(|s| in_range(s, range)).collect();
     let total_sessions_scanned = entries.len();
+    let gov_active = !config.ablate.no_gov && !config.is_baseline();
     let sessions = load_sessions(
         store,
         entries,
@@ -1989,6 +2000,7 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
         snippet.max(PIECE),
         &notes,
         &catalog,
+        gov_active,
         &clock,
         time_only,
         strict,
@@ -2216,24 +2228,9 @@ fn assemble_search_result(
     }
 
     // 3. Pure Structural Formal Governance (`!ablate.no_gov`) — run BEFORE PRF expansion
-    //    so superseded/retired/rejected/other-worktree/quoted records are demoted first
+    //    so superseded/retired/rejected/explicit-other-worktree/quoted records are demoted first
     //    and never amplify stale content through RM3 / 1-hop pseudo-relevance feedback!
     let gov_active = !ablate.no_gov && !config.is_baseline();
-    let corpus_has_multi_wt_with_main = if gov_active {
-        let mut distinct_worktrees: HashSet<String> = HashSet::new();
-        let mut has_main_branch = false;
-        for s in sessions {
-            if !s.worktree.trim().is_empty() {
-                distinct_worktrees.insert(crate::config::normalize_path_key(&s.worktree));
-            }
-            if matches!(s.branch.trim().to_ascii_lowercase().as_str(), "main" | "master") {
-                has_main_branch = true;
-            }
-        }
-        distinct_worktrees.len() >= 2 && has_main_branch
-    } else {
-        false
-    };
     let mut gov_labels: HashMap<(usize, usize), String> = HashMap::new();
     let mut evaluated_blocks: HashMap<(usize, usize), f64> = HashMap::new();
     let eval_gov_block = |s_idx: usize,
@@ -2249,13 +2246,10 @@ fn assemble_search_result(
             let verdict = catalog.evaluate_block(
                 &s.path,
                 &s.worktree,
-                &s.branch,
                 &s.blocks,
                 b_idx,
                 &s.block_fields[b_idx],
                 request.worktree.as_deref(),
-                corpus_has_multi_wt_with_main,
-                &request.query,
                 has_clean_prose_hit,
             );
             let mut parts = Vec::new();
@@ -2280,13 +2274,14 @@ fn assemble_search_result(
         }
     }
 
-    // 4. Public `TBLEX01` CC-CEDICT Bilingual Bridge (fielded prose/code weighting!)
+    // 4. Public `TBLEX01` CC-CEDICT Bilingual Bridge (explicit `TBRAIN_LEXICON_PATH` ONLY,
+    //    strict pinned SHA-256 verification, fielded prose/code weighting!)
     let mut lexicon_audit: Option<LexiconAuditNote> = None;
     if !ablate.no_lexicon && !time_only && !strict {
         let selected_pair: Option<(Vec<SelectedLexiconTerm>, Option<LexiconAuditNote>)> =
             if let Some(pre) = preselected_lexicon {
                 Some(pre)
-            } else if let Some(lex_path) = TblexLexicon::resolve_path(&store.root) {
+            } else if let Some(lex_path) = TblexLexicon::resolve_path() {
                 let mut term_df_local = vec![0u64; term_count];
                 for e in &pool {
                     for &tid in &e.terms {
@@ -2301,23 +2296,27 @@ fn assemble_search_result(
                     });
                 if gap || unmatched_frac >= 0.20 || pool.is_empty() {
                     if let Ok(lex) = TblexLexicon::load_cached(&lex_path) {
-                        let raw_cands = extract_lexicon_candidates(
-                            &lex,
-                            &request.query,
-                            active_terms,
-                            |t| active_terms.get(t).map_or(0, |&id| term_df_local[id]),
-                            gap,
-                        );
-                        if !raw_cands.is_empty() {
-                            let df_map = local_df_cache.get_or_insert_with(|| build_local_df(sessions));
-                            let verified =
-                                lex.matches_pinned_header() || lex.sha256_and_verified().1;
-                            Some(select_lexicon_expansions(
-                                &raw_cands,
-                                live_docs,
-                                |t| df_map.get(t).copied().unwrap_or(0),
-                                verified,
-                            ))
+                        let (verified, permitted) = lex.verify_for_expansion();
+                        if permitted {
+                            let raw_cands = extract_lexicon_candidates(
+                                &lex,
+                                &request.query,
+                                active_terms,
+                                |t| active_terms.get(t).map_or(0, |&id| term_df_local[id]),
+                                gap,
+                            );
+                            if !raw_cands.is_empty() {
+                                let df_map =
+                                    local_df_cache.get_or_insert_with(|| build_local_df(sessions));
+                                Some(select_lexicon_expansions(
+                                    &raw_cands,
+                                    live_docs,
+                                    |t| df_map.get(t).copied().unwrap_or(0),
+                                    verified,
+                                ))
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
@@ -2482,35 +2481,59 @@ fn assemble_search_result(
                 .clone()
         };
 
-        let mut rm3_seeds = Vec::new();
-        let mut hop_seeds = Vec::new();
-        let mut seen_seed_blocks: HashSet<(usize, usize)> = HashSet::new();
-        for &idx in &seed_order {
-            if filter_stale_seeds && seed_demotion(idx) < 0.99 {
-                continue;
+        // Component-independent authority-clean seed extraction:
+        // prefer user prose seeds; fall back to assistant prose seeds ONLY when no user seed has prose.
+        // Selecting seeds once BEFORE slicing `rm3_seeds` and `hop_seeds` guarantees `no_rm3` and
+        // `no_1hop` ablations are 100% independent!
+        let seed_cap = RM3_TOP_SEEDS.max(ONEHOP_TOP_SEEDS);
+        let mut collect_seeds = |user_only: bool| -> Vec<(usize, f64, HashMap<String, usize>, usize)> {
+            let mut out = Vec::with_capacity(seed_cap);
+            let mut seen_blocks: HashSet<(usize, usize)> = HashSet::new();
+            for &idx in &seed_order {
+                if filter_stale_seeds && seed_demotion(idx) < 0.99 {
+                    continue;
+                }
+                let e = &pool[idx];
+                if user_only && !e.user {
+                    continue;
+                }
+                let bkey = (e.session, sessions[e.session].passages[e.passage].block);
+                if !seen_blocks.insert(bkey) {
+                    continue;
+                }
+                let (tf, dl) = get_prose(e.session, e.passage);
+                if tf.is_empty() {
+                    continue;
+                }
+                out.push((e.session, e.score, tf, dl));
+                if out.len() >= seed_cap {
+                    break;
+                }
             }
-            let e = &pool[idx];
-            let bkey = (e.session, sessions[e.session].passages[e.passage].block);
-            if !seen_seed_blocks.insert(bkey) {
-                continue;
-            }
-            if !e.user && !rm3_seeds.is_empty() {
-                continue;
-            }
-            let (tf, dl) = get_prose(e.session, e.passage);
-            if tf.is_empty() {
-                continue;
-            }
-            if !ablate.no_1hop && hop_seeds.len() < ONEHOP_TOP_SEEDS {
-                hop_seeds.push((e.session, e.score, tf.clone()));
-            }
-            if !ablate.no_rm3 && rm3_seeds.len() < RM3_TOP_SEEDS {
-                rm3_seeds.push((e.score, tf, dl));
-            }
-            if rm3_seeds.len() >= RM3_TOP_SEEDS && hop_seeds.len() >= ONEHOP_TOP_SEEDS {
-                break;
-            }
+            out
+        };
+        let mut feedback_seeds = collect_seeds(true);
+        if feedback_seeds.is_empty() {
+            feedback_seeds = collect_seeds(false);
         }
+        let rm3_seeds: Vec<(f64, HashMap<String, usize>, usize)> = if !ablate.no_rm3 {
+            feedback_seeds
+                .iter()
+                .take(RM3_TOP_SEEDS)
+                .map(|(_, sc, tf, dl)| (*sc, tf.clone(), *dl))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let hop_seeds: Vec<(usize, f64, HashMap<String, usize>)> = if !ablate.no_1hop {
+            feedback_seeds
+                .iter()
+                .take(ONEHOP_TOP_SEEDS)
+                .map(|(s, sc, tf, _)| (*s, *sc, tf.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         if !rm3_seeds.is_empty() || !hop_seeds.is_empty() {
             if segidx_exp_dfs.is_none() {
@@ -2653,27 +2676,39 @@ fn assemble_search_result(
     }
 
     // 6. Deterministic Canonical Source-ID Provenance Deduplication (`X_w^2 = X_w`, `!no_prov_dedup`)
+    //    Unions matched term IDs across pieces of the same canonical `(session_id, block_id)` root
+    //    so strict `mode=all` term coverage never drops distributed terms within one block!
     if !ablate.no_prov_dedup && !config.is_baseline() && pool.len() > 1 {
         let mut best_by_root: HashMap<(String, String), usize> = HashMap::new();
+        let mut merged_terms: HashMap<(String, String), BTreeSet<usize>> = HashMap::new();
+        let mut seen_roots = ProvenanceSet::default();
         let mut keep = vec![false; pool.len()];
-        let mut prov_union = ProvenanceSet::default();
         for (idx, e) in pool.iter().enumerate() {
             let s = &sessions[e.session];
             let bid = &s.blocks[s.passages[e.passage].block].block_id;
             let root = (s.entry.session_id.clone(), bid.clone());
-            prov_union = prov_union.join(&ProvenanceSet::singleton(root.0.clone(), root.1.clone()));
-            match best_by_root.get(&root).copied() {
-                None => {
-                    best_by_root.insert(root, idx);
+            merged_terms
+                .entry(root.clone())
+                .or_default()
+                .extend(e.terms.iter().copied());
+            if !seen_roots.contains(&root.0, &root.1) {
+                seen_roots = seen_roots.join(&ProvenanceSet::singleton(root.0.clone(), root.1.clone()));
+                best_by_root.insert(root, idx);
+                keep[idx] = true;
+            } else if let Some(prev_idx) = best_by_root.get(&root).copied() {
+                if pool[idx].score > pool[prev_idx].score
+                    || (pool[idx].score == pool[prev_idx].score
+                        && pool[idx].passage < pool[prev_idx].passage)
+                {
+                    keep[prev_idx] = false;
                     keep[idx] = true;
+                    best_by_root.insert(root, idx);
                 }
-                Some(prev_idx) => {
-                    if pool[idx].score > pool[prev_idx].score {
-                        keep[prev_idx] = false;
-                        keep[idx] = true;
-                        best_by_root.insert(root, idx);
-                    }
-                }
+            }
+        }
+        for (root, keep_idx) in best_by_root {
+            if let Some(tset) = merged_terms.remove(&root) {
+                pool[keep_idx].terms = tset.into_iter().collect();
             }
         }
         let mut i = 0usize;
@@ -2727,8 +2762,12 @@ fn assemble_search_result(
         .iter()
         .map(|e| {
             let s = &sessions[e.session];
-            let bid = &s.blocks[s.passages[e.passage].block].block_id;
-            notes.get(&(s.path.clone(), bid.clone())).map(|n| n.label.as_str())
+            let b_idx = s.passages[e.passage].block;
+            let bid = &s.blocks[b_idx].block_id;
+            notes
+                .get(&(s.path.clone(), bid.clone()))
+                .map(|n| n.label.as_str())
+                .or_else(|| gov_labels.get(&(e.session, b_idx)).map(String::as_str))
         })
         .collect();
     let has_structural_filter = has_date_filter || request.role != "all";
@@ -2792,6 +2831,7 @@ fn assemble_search_result(
         sessions,
         notes,
         gov_labels: &gov_labels,
+        gov_active,
         clock,
         role: &request.role,
         stats,
@@ -2799,8 +2839,9 @@ fn assemble_search_result(
     };
 
     // 8. Dual-Channel Page Packing (`75/25`, adaptive `60/40`, strict `<= 25%` / `<= 4,000`-char `T5` cap)
+    //    Hard `14,400`-byte serialized JSON ceiling (`SEARCH_JSON_BUDGET`) — never expanded by `snippet_chars`!
     let matching: HashSet<usize> = pool.iter().map(|e| e.session).collect();
-    let budget = SEARCH_JSON_BUDGET.max(if snippet > 1_500 { snippet + 2_000 } else { 0 });
+    let budget = SEARCH_JSON_BUDGET;
     let waiting = matching.len().saturating_sub(limit).min(3);
     let envelope = 420
         + 170 * waiting
@@ -2924,7 +2965,52 @@ fn assemble_search_result(
         vector,
         lexicon: lexicon_audit,
     };
-    while json_len(&result) > budget && result.unexpanded_sessions.pop().is_some() {}
+    let serialized_len = |res: &SearchResult| serde_json::to_vec(res).map_or(0, |v| v.len());
+    while serialized_len(&result) > budget && result.unexpanded_sessions.pop().is_some() {}
+    // Unconditional final serialized `SEARCH_JSON_BUDGET` (`14,400`-byte) ceiling guarantee:
+    let mut trimmed_any = false;
+    loop {
+        let cur_bytes = serialized_len(&result);
+        if cur_bytes <= budget {
+            break;
+        }
+        let target = if !result.partial_hits.is_empty() {
+            &mut result.partial_hits
+        } else if !result.hits.is_empty() {
+            &mut result.hits
+        } else {
+            break;
+        };
+        if target.len() > 1 || target.last().is_some_and(|h| h.windows.len() > 1) {
+            if let Some(last_hit) = target.last_mut() {
+                last_hit.windows.pop();
+                if last_hit.windows.is_empty() {
+                    target.pop();
+                }
+                trimmed_any = true;
+            }
+        } else if let Some(only_hit) = target.first_mut() {
+            if let Some(only_win) = only_hit.windows.first_mut() {
+                let chars = only_win.excerpt.chars().count();
+                if chars <= 32 {
+                    break;
+                }
+                let over = cur_bytes.saturating_sub(budget);
+                let cut = (over / 2).max(16);
+                let keep = chars.saturating_sub(cut).max(32);
+                only_win.excerpt = only_win.excerpt.chars().take(keep).collect();
+                only_win.truncated = true;
+                trimmed_any = true;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    if trimmed_any && !partial {
+        result.has_more = true;
+    }
     Ok(result)
 }
 
@@ -3032,9 +3118,11 @@ pub fn render_text(result: &SearchResult) -> String {
         let what = if v.used { format!("另按意思找到 {} 条（标 [按意思]，不含查询词）", v.added) } else { "没有按意思补充".into() };
         out.push_str(&format!("{what}{}\n", v.note.as_deref().map(|n| format!("：{n}")).unwrap_or_default()));
     }
+    let gov_badges = !crate::r1_hooks::R2Ablations::from_env().no_gov;
     let speaker = |role: &str| if role == "user" { "[USER]" } else { "[ASSISTANT]" };
     for hit in result.hits.iter().chain(&result.partial_hits) {
-        let header_badge = (!hit.windows.is_empty()
+        let header_badge = (gov_badges
+            && !hit.windows.is_empty()
             && hit.windows.iter().all(|w| {
                 w.rule
                     .as_deref()
@@ -3417,5 +3505,172 @@ mod tests {
         // from the superseded R1 v1 seed into unrelated noise logs!
         assert_eq!(res.hits.len(), 2, "unexpected noise hits: {:?}", res.hits.iter().map(|h| &h.title).collect::<Vec<_>>());
         assert!(res.hits[0].windows[0].excerpt.contains("150"));
+    }
+
+    #[test]
+    fn hard_14400_byte_ceiling_holds_even_with_large_snippet_chars() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ProjectStore::new(tmp.path(), "cap", "Cap");
+        let t = parse_flexible_timestamp("2026-08-01T10:00:00Z").unwrap();
+        let huge = format!("needle_budget_cap {}", "payload chunk repeated text ".repeat(700));
+        for i in 0..4 {
+            store
+                .append_message("codex", &format!("s{i}"), "user", &huge, t)
+                .unwrap();
+        }
+        let r = search_memory(
+            &store,
+            &SearchRequest {
+                query: "needle_budget_cap".into(),
+                snippet_chars: 12_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let bytes = serde_json::to_vec(&r).unwrap().len();
+        assert!(
+            bytes <= SEARCH_JSON_BUDGET,
+            "serialized result ({bytes} B) exceeded hard {SEARCH_JSON_BUDGET}-B ceiling"
+        );
+        assert!(!r.hits.is_empty());
+    }
+
+    #[test]
+    fn no_rm3_is_independent_of_onehop_seed_selection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ProjectStore::new(tmp.path(), "indep", "Indep");
+        // Seed 6 background sessions so EXPANSION_MIN_SESSIONS is met
+        for i in 0..6 {
+            let ts = parse_flexible_timestamp(&format!("2026-09-0{}T10:00:00Z", i + 1)).unwrap();
+            store
+                .append_message(
+                    "codex",
+                    &format!("bg_{i}"),
+                    "user",
+                    &format!("Routine status update number {i} without special keywords."),
+                    ts,
+                )
+                .unwrap();
+        }
+        // Session s_user has BOTH query term `anchor_topic` AND rare bridge term `zephyr_user_xyz`
+        let t1 = parse_flexible_timestamp("2026-09-10T10:00:00Z").unwrap();
+        store
+            .append_message(
+                "codex",
+                "s_user",
+                "user",
+                "anchor_topic depends on zephyr_user_xyz configuration.",
+                t1,
+            )
+            .unwrap();
+        // Session s_asst has an assistant reply with `anchor_topic` AND disjoint rare assistant-only term `quartz_asst_qqq`
+        let t2 = parse_flexible_timestamp("2026-09-11T10:00:00Z").unwrap();
+        store
+            .append_message("codex", "s_asst", "user", "Let us check.", t2)
+            .unwrap();
+        store
+            .append_message(
+                "codex",
+                "s_asst",
+                "assistant",
+                "anchor_topic anchor_topic anchor_topic mentions quartz_asst_qqq.",
+                t2,
+            )
+            .unwrap();
+        // Two neighbor sessions: one linked to `zephyr_user_xyz`, one linked to `quartz_asst_qqq`
+        let t3 = parse_flexible_timestamp("2026-09-12T10:00:00Z").unwrap();
+        store
+            .append_message(
+                "codex",
+                "s_hop_user",
+                "user",
+                "Details for zephyr_user_xyz: final port is 7741.",
+                t3,
+            )
+            .unwrap();
+        let t4 = parse_flexible_timestamp("2026-09-13T10:00:00Z").unwrap();
+        store
+            .append_message(
+                "codex",
+                "s_hop_asst",
+                "user",
+                "Details for quartz_asst_qqq: noise port 9999.",
+                t4,
+            )
+            .unwrap();
+
+        // Run with `no_rm3` ONLY (1-hop active): assistant seed MUST NOT sneak into hop_seeds
+        // just because `rm3_seeds` is empty!
+        let mut cfg = SearchTrackConfig {
+            segidx: SegIdxMode::Off,
+            use_bm25f_fielded: true,
+            ..Default::default()
+        };
+        cfg.ablate.no_rm3 = true;
+        let r = search_memory_with_config(
+            &store,
+            &SearchRequest {
+                query: "anchor_topic".into(),
+                ..Default::default()
+            },
+            cfg,
+        )
+        .unwrap();
+
+        let all_excerpts: Vec<&str> = r
+            .hits
+            .iter()
+            .flat_map(|h| h.windows.iter().map(|w| w.excerpt.as_str()))
+            .collect();
+        assert!(
+            all_excerpts.iter().any(|e| e.contains("7741")),
+            "1-hop from user seed should retrieve bridge_user_xyz neighbor: {all_excerpts:?}"
+        );
+        assert!(
+            !all_excerpts.iter().any(|e| e.contains("9999")),
+            "no_rm3 must NOT admit assistant seed into 1-hop when clean user seeds exist: {all_excerpts:?}"
+        );
+    }
+
+    #[test]
+    fn no_gov_preserves_assistant_context_on_short_user_rejection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ProjectStore::new(tmp.path(), "nogov", "NoGov");
+        let t = parse_flexible_timestamp("2026-09-20T10:00:00Z").unwrap();
+        store
+            .append_message("codex", "s1", "user", "Give me a port suggestion.", t)
+            .unwrap();
+        store
+            .append_message("codex", "s1", "assistant", "How about port 8888 for relay_ctx?", t)
+            .unwrap();
+        store
+            .append_message("codex", "s1", "user", "别用 relay_ctx", t)
+            .unwrap();
+
+        let mut cfg = SearchTrackConfig {
+            use_bm25f_fielded: true,
+            ..Default::default()
+        };
+        cfg.ablate.no_gov = true;
+        let r = search_memory_with_config(
+            &store,
+            &SearchRequest {
+                query: "relay_ctx".into(),
+                ..Default::default()
+            },
+            cfg,
+        )
+        .unwrap();
+
+        let u2 = r
+            .hits
+            .iter()
+            .flat_map(|h| &h.windows)
+            .find(|w| w.block_id == "U2")
+            .expect("U2 present");
+        assert!(
+            u2.context.is_some(),
+            "no_gov must NOT suppress preceding assistant context on short user message"
+        );
     }
 }

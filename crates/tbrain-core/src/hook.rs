@@ -478,7 +478,6 @@ fn startup_note(
 
 /// Characters of constraint text shown in full before the rest are listed by title.
 const CONSTRAINT_BUDGET: usize = 3000;
-const COMPACT_CONSTRAINT_BUDGET: usize = 1500;
 
 /// Builds the startup note for `rec` and remembers which rules it showed.
 fn deliver_startup(
@@ -563,7 +562,7 @@ fn brief_rule(rule: &LongTermRule, head: &str) -> String {
 
 fn render_briefs(project: &ProjectConfig, mut entries: Vec<(RuleLevel, String)>) -> String {
     let compact = !R2Ablations::from_env().no_compact_startup;
-    let budget: usize = if compact { 1800 } else { 4000 };
+    let budget: usize = 4000;
     entries.sort_by_key(|(level, _)| *level == RuleLevel::Decision);
     let mut previous = None;
     let mut used = 0;
@@ -606,8 +605,8 @@ fn render_briefs(project: &ProjectConfig, mut entries: Vec<(RuleLevel, String)>)
 
 /// The rules block of the startup note (docs/MEMORY_RULES.md §4).
 pub(crate) fn render_rules(store: &ProjectStore, project: &ProjectConfig, meta: &IndexMeta, worktree: Option<&str>) -> String {
-    let compact = !R2Ablations::from_env().no_compact_startup;
-    let constraint_budget = if compact { COMPACT_CONSTRAINT_BUDGET } else { CONSTRAINT_BUDGET };
+    let ablate = R2Ablations::from_env();
+    let compact = !ablate.no_compact_startup;
     let visible = visible_rules(meta, worktree);
     let often = visible.iter().any(|r| r.repeats.len() >= 2);
     let (constraints, briefs): (Vec<_>, Vec<_>) =
@@ -623,7 +622,7 @@ pub(crate) fn render_rules(store: &ProjectStore, project: &ProjectConfig, meta: 
         // every older one is listed by title so the order stays "newest first".
         let entry = overflow.is_empty().then(|| render_constraint(store, project, rule, ""));
         let len = entry.as_ref().map_or(0, |e| e.chars().count());
-        if let Some(entry) = entry.filter(|_| used == 0 || used + len <= constraint_budget) {
+        if let Some(entry) = entry.filter(|_| used == 0 || used + len <= CONSTRAINT_BUDGET) {
             used += len;
             out.push('\n');
             out.push_str(&entry);
@@ -638,7 +637,7 @@ pub(crate) fn render_rules(store: &ProjectStore, project: &ProjectConfig, meta: 
         out.push_str(&format!("\n另有 {} 条硬约束因篇幅未展开原话，同样必须遵守：\n{}", overflow.len(), overflow.join("\n")));
     }
     out.push_str(&render_briefs(project, briefs.iter().map(|r| (r.level, brief_rule(r, ""))).collect()));
-    if compact {
+    if compact && !ablate.no_gov {
         let tombstones = compact_revocation_tombstones(
             &meta.rules,
             &meta.retired_rules,

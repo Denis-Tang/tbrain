@@ -292,7 +292,6 @@ pub fn sliding_window_chunks(text: &str, max_tokens: usize, stride: usize) -> Ve
 // ---------------------------------------------------------------------------------------------
 // Cache: derived, per project and model, outside the memory directory.
 
-const MAGIC_V1: &[u8; 4] = b"TBV1";
 const MAGIC_V2: &[u8; 4] = b"TBV2";
 
 /// Stable across builds and platforms (unlike `DefaultHasher`).
@@ -344,34 +343,31 @@ impl VectorCache {
             dirty: false,
         };
         let Ok(bytes) = std::fs::read(&cache.path) else { return cache };
-        if bytes.len() < 8 {
+        if bytes.len() < 10 || &bytes[..4] != MAGIC_V2 {
+            // Reject legacy TBV1 or foreign headers so TBV2 caches always carry verified model identity.
             return cache;
         }
-        let (dim, body) = if &bytes[..4] == MAGIC_V2 {
-            let mlen = u16::from_le_bytes(bytes[4..6].try_into().expect("2 bytes")) as usize;
-            let hdr_end = 6 + mlen + 4;
-            if bytes.len() < hdr_end {
-                return cache;
-            }
-            let Ok(stored_model) = std::str::from_utf8(&bytes[6..6 + mlen]) else {
-                return cache;
-            };
-            if let Some(exp) = expected_model {
-                if !stored_model.is_empty() && stored_model != exp {
-                    return cache;
-                }
-            }
-            if cache.model_id.is_empty() {
-                cache.model_id = stored_model.to_string();
-            }
-            let dim = u32::from_le_bytes(bytes[6 + mlen..hdr_end].try_into().expect("4 bytes")) as usize;
-            (dim, &bytes[hdr_end..])
-        } else if &bytes[..4] == MAGIC_V1 {
-            let dim = u32::from_le_bytes(bytes[4..8].try_into().expect("4 bytes")) as usize;
-            (dim, &bytes[8..])
-        } else {
+        let mlen = u16::from_le_bytes(bytes[4..6].try_into().expect("2 bytes")) as usize;
+        let hdr_end = 6 + mlen + 4;
+        if mlen == 0 || bytes.len() < hdr_end {
+            return cache;
+        }
+        let Ok(stored_model) = std::str::from_utf8(&bytes[6..6 + mlen]) else {
             return cache;
         };
+        if stored_model.trim().is_empty() {
+            return cache;
+        }
+        if let Some(exp) = expected_model {
+            if exp.trim().is_empty() || stored_model != exp {
+                return cache;
+            }
+        }
+        if cache.model_id.is_empty() {
+            cache.model_id = stored_model.to_string();
+        }
+        let dim = u32::from_le_bytes(bytes[6 + mlen..hdr_end].try_into().expect("4 bytes")) as usize;
+        let body = &bytes[hdr_end..];
         let record = 8 + dim * 4;
         if dim == 0 || body.len() % record != 0 {
             return cache;
@@ -474,7 +470,7 @@ impl VectorCache {
 
     /// Atomic replace; a concurrent writer can only make the other's additions recomputed later.
     pub fn save(&mut self) -> Result<()> {
-        if !self.dirty {
+        if !self.dirty || self.model_id.trim().is_empty() {
             return Ok(());
         }
         if let Some(dir) = self.path.parent() {
@@ -574,7 +570,7 @@ mod tests {
     }
 
     #[test]
-    fn tbv2_cache_rejects_mismatched_model_identity() {
+    fn tbv2_cache_rejects_mismatched_empty_and_legacy_tbv1() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("cache.bin");
         let mut c = VectorCache::load_for_model(path.clone(), "model-a");
@@ -585,7 +581,32 @@ mod tests {
 
         let ok = VectorCache::load_for_model(path.clone(), "model-a");
         assert_eq!(ok.len(), 1);
-        let bad = VectorCache::load_for_model(path, "model-b");
-        assert_eq!(bad.len(), 0);
+        assert_eq!(VectorCache::load_for_model(path.clone(), "model-b").len(), 0);
+        assert_eq!(VectorCache::load_for_model(path.clone(), "").len(), 0);
+
+        // Empty stored model ID inside TBV2 header MUST be rejected
+        let empty_model_path = tmp.path().join("empty_model.bin");
+        let mut raw_empty = Vec::new();
+        raw_empty.extend_from_slice(MAGIC_V2);
+        raw_empty.extend_from_slice(&0u16.to_le_bytes());
+        raw_empty.extend_from_slice(&2u32.to_le_bytes());
+        raw_empty.extend_from_slice(&key("hello").to_le_bytes());
+        raw_empty.extend_from_slice(&0.6f32.to_le_bytes());
+        raw_empty.extend_from_slice(&0.8f32.to_le_bytes());
+        std::fs::write(&empty_model_path, &raw_empty).unwrap();
+        assert_eq!(VectorCache::load_for_model(empty_model_path.clone(), "model-a").len(), 0);
+        assert_eq!(VectorCache::load(empty_model_path).len(), 0);
+
+        // Legacy TBV1 cache MUST be rejected cleanly so it rebuilds as TBV2
+        let v1_path = tmp.path().join("legacy_v1.bin");
+        let mut raw_v1 = Vec::new();
+        raw_v1.extend_from_slice(b"TBV1");
+        raw_v1.extend_from_slice(&2u32.to_le_bytes());
+        raw_v1.extend_from_slice(&key("hello").to_le_bytes());
+        raw_v1.extend_from_slice(&0.6f32.to_le_bytes());
+        raw_v1.extend_from_slice(&0.8f32.to_le_bytes());
+        std::fs::write(&v1_path, &raw_v1).unwrap();
+        assert_eq!(VectorCache::load_for_model(v1_path.clone(), "model-a").len(), 0);
+        assert_eq!(VectorCache::load(v1_path).len(), 0);
     }
 }

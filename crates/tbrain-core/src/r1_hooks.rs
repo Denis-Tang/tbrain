@@ -97,7 +97,6 @@ pub struct SearchTrackConfig {
     pub mode: R1TrackMode,
     pub factorial: R1Factorial,
     pub segidx: SegIdxMode,
-    pub t4_cascade: bool,
     pub t5_vector_gate: bool,
     pub use_bm25f_fielded: bool,
     pub ablate: R2Ablations,
@@ -156,7 +155,6 @@ impl SearchTrackConfig {
         };
 
         let ablate = R2Ablations::from_env();
-        let t4_cascade = false;
         let t5_vector_gate = parse_flag("TBRAIN_R1_T5_GATE");
         let use_bm25f_fielded = !ablate.no_fielded && factorial != R1Factorial::T00;
 
@@ -164,7 +162,6 @@ impl SearchTrackConfig {
             mode,
             factorial,
             segidx,
-            t4_cascade,
             t5_vector_gate,
             use_bm25f_fielded,
             ablate,

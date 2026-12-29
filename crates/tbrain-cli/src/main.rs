@@ -174,6 +174,9 @@ enum Commands {
         /// off（默认，纯非向量）；auto：查询的词在记忆里搜不到时，才按 R1 门控调用本地向量模型按意思找几条（需 `tbrain vector install`）
         #[arg(long, default_value = "off", value_parser = ["auto", "off"])]
         vector: String,
+        /// 显式指定当前工作树根路径（默认从当前目录自动识别），用于正式工作树作用域隔离
+        #[arg(long)]
+        worktree: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -565,19 +568,26 @@ fn run() -> Result<()> {
             snippet_chars,
             time,
             vector,
+            worktree,
             json,
         } => with_usage("search", &project, |cfg, usage, output| {
             let store = project_store(cfg, &project)?;
-            let worktree = std::env::current_dir().ok().and_then(|cwd| {
-                let cwd_str = cwd.to_string_lossy();
-                let belongs = cfg
-                    .resolve_project_for_cwd(&cwd_str)
-                    .is_some_and(|p| p.id == store.project_id);
-                belongs
-                    .then(|| tbrain_core::gitinfo::worktree_of(&cwd))
-                    .flatten()
-                    .map(|w| tbrain_core::gitinfo::display_path(&w.top))
-            });
+            let worktree = match worktree {
+                Some(explicit) => {
+                    let trimmed = explicit.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                }
+                None => std::env::current_dir().ok().and_then(|cwd| {
+                    let cwd_str = cwd.to_string_lossy();
+                    let belongs = cfg
+                        .resolve_project_for_cwd(&cwd_str)
+                        .is_some_and(|p| p.id == store.project_id);
+                    belongs
+                        .then(|| tbrain_core::gitinfo::worktree_of(&cwd))
+                        .flatten()
+                        .map(|w| tbrain_core::gitinfo::display_path(&w.top))
+                }),
+            };
             let result = search_memory(
                 &store,
                 &SearchRequest {
@@ -722,7 +732,7 @@ fn run() -> Result<()> {
                     let dir = vector::model_dir();
                     let caches: Vec<Value> = cfg.projects.iter().map(|p| {
                         let path = vector::VectorCache::path_for(&p.id, vector::MODEL_NAME);
-                        serde_json::json!({ "project": p.id, "vectors": vector::VectorCache::load(path.clone()).len(), "path": path })
+                        serde_json::json!({ "project": p.id, "vectors": vector::VectorCache::load_for_model(path.clone(), vector::MODEL_NAME).len(), "path": path })
                     }).collect();
                     println!("{}", serde_json::to_string_pretty(&serde_json::json!({
                         "helper": vector::helper_exe(),

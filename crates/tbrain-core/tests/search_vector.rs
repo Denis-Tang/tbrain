@@ -10,6 +10,7 @@ fn isolated_home() {
     static HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
     let dir = HOME.get_or_init(|| tempfile::tempdir().unwrap());
     std::env::set_var("TBRAIN_HOME", dir.path());
+    std::env::remove_var("TBRAIN_LEXICON_PATH");
 }
 
 /// Bilingual concept counts: 登录 and login land on the same axis.
@@ -155,9 +156,11 @@ fn chinese_words_the_memory_already_has_do_not_trigger() {
 fn off_and_strict_mode_never_use_vectors() {
     let (_tmp, store) = english_memory("off");
     let (calls, e) = embedder(false);
+    // Default SearchRequest matches CLI (`vector = "off"`).
+    assert_eq!(SearchRequest::default().vector, "off");
     assert!(search(&store, "登录 超时", Some(e.clone()), "off").vector.is_none());
     let strict = search_memory(&store, &SearchRequest {
-        query: "登录 超时".into(), mode: "all".into(), embedder: Some(e), ..Default::default()
+        query: "登录 超时".into(), mode: "all".into(), vector: "auto".into(), embedder: Some(e), ..Default::default()
     }).unwrap();
     assert!(strict.vector.is_none());
     assert_eq!(calls.calls.load(Ordering::SeqCst), 0);
@@ -194,6 +197,7 @@ fn sessions_in_a_wide_time_window_are_ranked_by_meaning_and_open_on_the_match() 
     let r = search_memory(&store, &SearchRequest {
         query: "上周 登录 超时".into(),
         limit: 5,
+        vector: "auto".into(),
         embedder: Some(e),
         clock: Some((day(28), Zone::Fixed(FixedOffset::east_opt(0).unwrap()))),
         ..Default::default()
@@ -216,7 +220,7 @@ fn a_message_found_by_meaning_is_not_repeated_on_a_later_page() {
     let mut seen = Vec::new();
     for page in 1..=3 {
         let r = search_memory(&store, &SearchRequest {
-            query: "登录 超时 Miso".into(), limit: 1, max_windows: 1, page, embedder: Some(e.clone()), ..Default::default()
+            query: "登录 超时 Miso".into(), limit: 1, max_windows: 1, page, vector: "auto".into(), embedder: Some(e.clone()), ..Default::default()
         }).unwrap();
         if page == 1 {
             assert!(r.has_more);

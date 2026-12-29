@@ -302,17 +302,6 @@ pub fn split_fields_with_spans(body: &str) -> (String, String, String, Vec<Field
             kind,
         });
     }
-    // C1 active-adoption guard: promote explicitly adopted blockquotes into `prose`
-    if !quoted.is_empty() && crate::r2_unified::is_active_adoption_context(&prose) {
-        prose.push('\n');
-        prose.push_str(&quoted);
-        quoted.clear();
-        for sp in &mut spans {
-            if sp.kind == FieldKind::Quoted {
-                sp.kind = FieldKind::Prose;
-            }
-        }
-    }
     (prose, code, quoted, spans)
 }
 

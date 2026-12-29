@@ -9,13 +9,15 @@
 //! 2. Pure Structural Formal Governance + Idempotent Canonical Provenance (`X_w^2 = X_w`):
 //!    unbounded sorted `BTreeSet<(String, String)>` canonical `(session_id, block_id)` roots,
 //!    formal 4-valued structured rule state (`Active`, `Superseded(successor_ref)`, `Retired(tombstone)`,
-//!    `Conflicting`) backed by `rules.rs` replay, genuine ranking demotions (`0.25x` superseded/retired,
-//!    `0.20x` dead-rule secondary assistant echo, `0.30x` other-worktree via strict `normalize_path_key`,
-//!    `0.20x` legacy `>` blockquote / archived diff, `0.25x` user-rejected assistant turn with
-//!    rejection-before-approval & `C3` preservative negation guard), and explicit `C4` Historical Audit Mode.
+//!    `Conflicting`) accumulated via Belnap lattice join backed by `rules.rs` replay, genuine ranking
+//!    demotions (`0.25x` superseded/retired, `0.20x` dead-rule secondary assistant echo, `0.30x`
+//!    explicit other-worktree via strict `normalize_path_key`, `0.20x` legacy `>` blockquote /
+//!    archived diff, `0.25x` user-rejected assistant turn with rejection-before-approval & `C3`
+//!    preservative negation guard), and explicit `C4` Historical Audit Mode.
 //! 3. Intra-Session Chronological `block_id` Ordering after Page selection (`U1 < A1 < U2 < A2`).
-//! 4. 100% Leak-Free Public `TBLEX01` CC-CEDICT Bilingual Bridge (lazy-loaded, `0 ms / 0 MiB` when
-//!    absent, `DF <= 0.10`, `<= 4` aliases/key, `<= 12` expanded terms/query, `0.40x` dampened weight).
+//! 4. 100% Leak-Free Public `TBLEX01` CC-CEDICT Bilingual Bridge (explicit `TBRAIN_LEXICON_PATH`
+//!    only, strict pinned SHA-256 verification, `0 ms / 0 MiB` when absent, `DF <= 0.10`, `<= 4`
+//!    aliases/key, `<= 12` expanded terms/query, `0.40x` dampened weight, full edge provenance).
 //! 5. Hardened `T5` Optional `R1`-Strict Vector Fallback Gate (`G_V = UnresolvedSemanticDeficit && !AuthorityFailure`,
 //!    strict `<= 25%` / `<= 4,000`-char cap).
 //! 6. Compact Startup Header/Footer + Compact 1-Line All-5 Pathless Revocation Tombstones.
@@ -33,7 +35,6 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
@@ -100,107 +101,77 @@ impl GuardedFields {
     }
 }
 
-/// General archival/obsolete/non-adoption framing check in direct prose.
-fn has_legacy_quote_framing(direct_prose: &str) -> bool {
-    let low = direct_prose.to_ascii_lowercase();
-    const CN_LEGACY: &[&str] = &[
-        "过时",
-        "作废",
-        "旧版",
-        "旧文档",
-        "老文档",
-        "历史文档",
-        "历史版本",
-        "旧规范",
-        "仅供参考",
-        "仅作参考",
-        "留档",
-        "不要照做",
-        "别照做",
-        "不要按",
-        "不是现行",
-        "已废弃",
-        "已淘汰",
-    ];
-    if CN_LEGACY.iter().any(|p| direct_prose.contains(p)) {
-        return true;
-    }
-    const EN_LEGACY: &[&str] = &[
-        "outdated",
-        "obsolete",
-        "legacy",
-        "deprecated",
-        "old doc",
-        "historical",
-        "archive only",
-        "for reference only",
-        "do not follow",
-        "don't follow",
-        "not active",
-        "superseded",
-        "do not use this",
-        "don't use this",
-    ];
-    EN_LEGACY.iter().any(|p| low.contains(p))
+/// Normalize English contractions (`"do not "` / `"dont "` -> `"don't "`) and ASCII case
+/// so negative-polarity guards treat contracted and uncontracted negations identically.
+fn normalize_polarity(text: &str) -> String {
+    text.to_ascii_lowercase()
+        .replace("do not ", "don't ")
+        .replace("dont ", "don't ")
 }
 
-/// `C1` Active-Adoption Guard: true when surrounding direct prose explicitly adopts
-/// a Markdown blockquote as an active requirement and does NOT frame it as legacy/outdated.
+/// Minimal polarity-checked archival / negative-adoption guard (`8` entries).
+/// Checked strictly BEFORE positive adoption so `"do not adopt"` / `"don't follow"` / `"不要照做"`
+/// NEVER trigger active adoption.
+fn has_legacy_quote_framing(direct_prose: &str) -> bool {
+    let norm = normalize_polarity(direct_prose);
+    const NEG_ADOPT_OR_LEGACY: &[&str] = &[
+        "不要照做",
+        "别照做",
+        "过时",
+        "作废",
+        "旧文档",
+        "don't adopt",
+        "don't follow",
+        "outdated",
+    ];
+    NEG_ADOPT_OR_LEGACY
+        .iter()
+        .any(|p| direct_prose.contains(p) || norm.contains(p))
+}
+
+/// `C1` Active-Adoption Guard (`5` positive entries, polarity-checked):
+/// true ONLY when direct prose around a `>` blockquote explicitly adopts it AND has
+/// NO negative-polarity / legacy framing in the message or clause.
 pub fn is_active_adoption_context(direct_prose: &str) -> bool {
     if direct_prose.trim().is_empty() || has_legacy_quote_framing(direct_prose) {
         return false;
     }
-    let low = direct_prose.to_ascii_lowercase();
-    const CN_ADOPT: &[&str] = &[
-        "严格照做",
-        "照做",
-        "照此执行",
-        "按此执行",
-        "按下面",
-        "按以下",
-        "以此为准",
-        "以这条为准",
-        "以下为准",
-        "正式采用",
-        "确认采用",
-        "直接采用",
-        "统一采用",
-        "严格执行",
-        "必须执行",
-        "强制执行",
-        "执行以下",
-        "执行下面",
-        "立即生效",
-        "正式生效",
-        "现行规范",
-        "现行标准",
-        "按这个执行",
-        "就按这个",
-        "请遵循",
-        "务必遵守",
-        "必须遵守",
-    ];
-    if CN_ADOPT.iter().any(|p| direct_prose.contains(p)) {
-        return true;
+    const POS_ADOPT: &[&str] = &["照做", "执行", "生效", "adopt", "follow"];
+    for clause in direct_prose.split(|c: char| {
+        matches!(
+            c,
+            '。' | '！' | '？' | '；' | '，' | ',' | ';' | '.' | '!' | '?' | '\n'
+        )
+    }) {
+        let trimmed = clause.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let norm = normalize_polarity(trimmed);
+        // Reject any clause carrying explicit negation polarity before checking positive adoption.
+        if trimmed.contains('不')
+            || trimmed.contains('别')
+            || trimmed.contains('勿')
+            || trimmed.contains('未')
+            || trimmed.contains('非')
+            || norm.contains("not ")
+            || norm.contains("n't ")
+            || norm.contains("never ")
+        {
+            continue;
+        }
+        let matched = POS_ADOPT.iter().any(|p| {
+            if p.is_ascii() {
+                contains_ascii_word(&norm, p)
+            } else {
+                trimmed.contains(p)
+            }
+        });
+        if matched {
+            return true;
+        }
     }
-    const EN_ADOPT: &[&str] = &[
-        "follow below",
-        "follow the below",
-        "follow this",
-        "follow these",
-        "strictly follow",
-        "adopt",
-        "apply below",
-        "apply the following",
-        "enforce below",
-        "enforce the following",
-        "must follow",
-        "effective immediately",
-        "treat as active",
-        "binding rule",
-        "adhere to",
-    ];
-    EN_ADOPT.iter().any(|p| low.contains(p))
+    false
 }
 
 fn is_unfenced_log_or_diff_line(line: &str) -> bool {
@@ -867,51 +838,10 @@ pub fn select_onehop_bridge_terms(
 
 pub fn is_assistant_intent(query: &str) -> bool {
     let low = query.to_ascii_lowercase();
-    const CN: &[&str] = &[
-        "你推荐",
-        "你建议",
-        "你给的",
-        "你上次说",
-        "你列的",
-        "助手建议",
-        "助手回复",
-        "助手说",
-        "你提到",
-        "你写的",
-    ];
-    if CN.iter().any(|p| query.contains(p)) {
-        return true;
-    }
-    if low.contains("did you") {
-        return true;
-    }
-    const EN: &[&str] = &[
-        "you recommend",
-        "you suggest",
-        "you mention",
-        "you give",
-        "you gave",
-        "you list",
-        "you provide",
-        "you propose",
-        "you explain",
-        "you tell",
-        "you told",
-        "you say",
-        "you said",
-        "you share",
-        "you advise",
-        "you write",
-        "you wrote",
-        "your recommendation",
-        "your suggestion",
-        "your advice",
-        "your list",
-        "your plan",
-        "your tip",
-        "your idea",
-    ];
-    EN.iter().any(|p| low.contains(p))
+    const ASSISTANT_INTENT: &[&str] = &["你推荐", "助手", "did you"];
+    ASSISTANT_INTENT
+        .iter()
+        .any(|p| if p.is_ascii() { low.contains(p) } else { query.contains(p) })
 }
 
 #[inline]
@@ -1130,250 +1060,69 @@ fn contains_ascii_word(haystack_low: &str, word: &str) -> bool {
     false
 }
 
-/// Explicit `C4` Historical Audit Mode detector: true when the query explicitly asks
-/// about historical / old / retired / superseded versions (and NOT the current active value).
-pub fn is_historical_audit_query(query: &str) -> bool {
-    let low = query.to_ascii_lowercase();
-    const CN_CURRENT: &[&str] = &[
-        "当前应该",
-        "现在应该",
-        "现行标准",
-        "现行配置",
-        "现行规范",
-        "默认参数设为多少",
-        "应该设为多少",
-        "应该配置为",
-        "应该使用",
-        "是否仍然",
-    ];
-    const EN_CURRENT: &[&str] = &[
-        "current active",
-        "currently active",
-        "current production",
-        "should we use now",
-        "active value",
-        "current setting",
-        "current config",
-    ];
-    if CN_CURRENT.iter().any(|p| query.contains(p)) || EN_CURRENT.iter().any(|p| low.contains(p)) {
+/// Match an ASCII prefix starting on a word boundary (e.g. `"reject"` matches `"reject"` and
+/// `"rejected"` without matching `"project"`).
+fn contains_ascii_word_prefix(haystack_low: &str, prefix: &str) -> bool {
+    let hb = haystack_low.as_bytes();
+    let pb = prefix.as_bytes();
+    if pb.is_empty() || pb.len() > hb.len() {
         return false;
     }
+    let mut start = 0;
+    while let Some(pos) = haystack_low[start..].find(prefix) {
+        let abs = start + pos;
+        let left_ok = abs == 0 || !hb[abs - 1].is_ascii_alphanumeric();
+        if left_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
 
-    const CN_HIST: &[&str] = &[
+/// Explicit `C4` Historical Audit Mode detector (`7` explicit past-version phrases ONLY).
+/// Generic words like `"audit"` or `"why was"` do NOT activate historical mode.
+pub fn is_historical_audit_query(query: &str) -> bool {
+    let low = query.to_ascii_lowercase();
+    const HIST_AUDIT: &[&str] = &[
         "旧版本",
-        "旧版",
-        "原版本",
-        "初版",
-        "历史版本",
-        "历史记录",
-        "历史审计",
-        "历史追溯",
         "当初",
-        "最初",
-        "原本",
-        "以前规定",
-        "之前规定",
-        "被撤销的",
-        "已撤销的",
-        "被取代的",
-        "已取代的",
-        "旧值",
-        "原先的值",
-        "原先规定",
-        "为什么改",
-        "为什么要改",
-        "为什么撤销",
-        "为何改",
-        "为何撤销",
-        "为何废止",
-        "变更历史",
-        "追溯",
-        "回溯",
-    ];
-    if CN_HIST.iter().any(|p| query.contains(p)) {
-        return true;
-    }
-
-    const EN_HIST: &[&str] = &[
-        "historical",
-        "history of",
-        "original version",
-        "initial version",
-        "previous version",
-        "prior version",
-        "old version",
-        "version 1",
-        "before it was changed",
+        "修改前",
         "before the change",
-        "before revision",
-        "originally",
-        "previously specified",
+        "previous version",
+        "original version",
         "retired rule",
-        "revoked rule",
-        "superseded rule",
-        "why was",
-        "why did we change",
-        "why abandoned",
-        "was abandoned",
-        "audit",
-        "what was the old",
-        "what was v1",
     ];
-    if EN_HIST.iter().any(|p| low.contains(p)) {
-        return true;
-    }
-    contains_ascii_word(&low, "v1")
+    HIST_AUDIT
+        .iter()
+        .any(|p| if p.is_ascii() { low.contains(p) } else { query.contains(p) })
 }
 
-/// Clause-level `C3` preservative/reinforcing negation guard: true when a clause is
-/// reinforcing an active requirement (e.g. `"别忘了"`, `"不要去掉"`, `"don't drop"`)
-/// rather than rejecting an assistant suggestion.
-fn is_preservative_negation_clause(clause: &str, low: &str) -> bool {
-    const CN_PRESERVE: &[&str] = &[
-        "别忘",
-        "不要忘",
-        "千万别忘",
-        "别漏",
-        "不要漏",
-        "别去掉",
-        "不要去掉",
-        "别删",
-        "不要删",
-        "别移除",
-        "不要移除",
-        "别关闭",
-        "不要关闭",
-        "别禁用",
-        "不要禁用",
-        "别取消",
-        "不要取消",
-        "别放开",
-        "不要放开",
-        "禁止去掉",
-        "不准去掉",
-        "别丢",
-        "不要丢",
-        "别动",
-        "不要动",
-    ];
-    if CN_PRESERVE.iter().any(|p| clause.contains(p)) {
-        return true;
-    }
-    const EN_PRESERVE: &[&str] = &[
-        "don't forget",
-        "do not forget",
-        "dont forget",
-        "don't drop",
-        "do not drop",
-        "dont drop",
-        "don't remove",
-        "do not remove",
-        "dont remove",
-        "don't disable",
-        "do not disable",
-        "dont disable",
-        "don't delete",
-        "do not delete",
-        "never drop",
-        "never remove",
-        "never disable",
-        "never skip",
-        "never forget",
-    ];
-    EN_PRESERVE.iter().any(|p| low.contains(p))
+/// Clause-level `C3` preservative/reinforcing negation guard (`4` entries):
+/// true when a clause reinforces an active requirement (`"别忘了"`, `"不要去掉"`,
+/// `"don't drop"`, `"don't remove"`) rather than rejecting an assistant suggestion.
+fn is_preservative_negation_clause(clause: &str, norm: &str) -> bool {
+    const PRESERVE_NEG: &[&str] = &["别忘了", "不要去掉", "don't drop", "don't remove"];
+    PRESERVE_NEG
+        .iter()
+        .any(|p| if p.is_ascii() { norm.contains(p) } else { clause.contains(p) })
 }
 
-/// User-rejection detector on the immediately following user turn (`A3`):
+/// Minimal user-rejection detector on the immediately following user turn (`8` entries):
 /// - Evaluates clause-by-clause;
-/// - Skips `C3` preservative/reinforcing negation clauses (`"别忘了"`, `"不要去掉"`, `"don't drop"`);
-/// - Checks REJECTION cues strictly BEFORE any approval cues so `"not approved"` NEVER matches `"approved"`!
+/// - Skips `C3` preservative/reinforcing negation clauses (`"别忘了"`, `"不要去掉"`, `"don't drop"`, `"don't remove"`);
+/// - Checks rejection strictly BEFORE any approval so `"not approved"` NEVER matches `"approved"`.
 pub fn is_user_rejection(user_text: &str) -> bool {
-    const CN_REJECT: &[&str] = &[
+    const USER_REJECT: &[&str] = &[
         "别用",
         "不要用",
-        "先不用",
-        "不用这个",
-        "不用那",
         "不采用",
-        "不要采用",
-        "别采用",
-        "不采纳",
-        "不要采纳",
-        "别采纳",
-        "先不采纳",
-        "不接受",
-        "不要接受",
-        "别接受",
-        "不行",
-        "不合适",
-        "不可以",
         "否决",
-        "驳回",
-        "打回",
-        "搁置",
-        "暂缓",
-        "先放着",
-        "放弃这个",
-        "放弃该",
-        "作废",
-        "废止",
-        "撤销这个",
-        "不要改",
-        "别改",
-        "别切",
-        "不要切",
-        "别迁移",
-        "不要迁移",
-        "别换",
-        "不要换",
-        "保持原",
-        "继续用原",
-        "继续沿用",
-        "沿用原",
-        "按原来",
-        "按原方案",
-        "维持原",
-        "还是用原",
-        "回退到原",
-        "不要按你",
-        "别按你",
-        "不用你",
-        "不按这个",
-        "别按这个",
-        "不赞成",
-    ];
-    const EN_REJECT_PHRASES: &[&str] = &[
         "not approved",
-        "disapprove",
-        "disagree",
         "don't use",
-        "do not use",
-        "dont use",
         "don't adopt",
-        "do not adopt",
-        "dont adopt",
-        "skip this",
-        "skip that",
-        "hold off",
-        "pass on this",
-        "pass on that",
-        "keep current",
-        "keep existing",
-        "stick with existing",
-        "stick with current",
-        "stick to current",
-        "stay with current",
-        "don't switch",
-        "do not switch",
-        "don't change",
-        "do not change",
-        "abandon this",
-        "drop this proposal",
-        "drop that proposal",
-        "no, keep",
-        "no, stick",
+        "reject",
     ];
-    const EN_REJECT_WORDS: &[&str] = &["reject", "rejected", "veto", "vetoed", "nope"];
 
     for clause in user_text.split(|c: char| {
         matches!(
@@ -1385,21 +1134,52 @@ pub fn is_user_rejection(user_text: &str) -> bool {
         if trimmed.is_empty() {
             continue;
         }
-        let low = trimmed.to_ascii_lowercase();
-        if is_preservative_negation_clause(trimmed, &low) {
+        let norm = normalize_polarity(trimmed);
+        if is_preservative_negation_clause(trimmed, &norm) {
             continue;
         }
-        if CN_REJECT.iter().any(|p| trimmed.contains(p)) {
-            return true;
-        }
-        if EN_REJECT_PHRASES.iter().any(|p| low.contains(p)) {
-            return true;
-        }
-        if EN_REJECT_WORDS.iter().any(|w| contains_ascii_word(&low, w)) {
+        let matched = USER_REJECT.iter().any(|p| {
+            if *p == "reject" {
+                contains_ascii_word_prefix(&norm, p)
+            } else if p.is_ascii() {
+                norm.contains(p)
+            } else {
+                trimmed.contains(p)
+            }
+        });
+        if matched {
             return true;
         }
     }
     false
+}
+
+/// Accumulated formal rule states for one `(path, block_id)` source key.
+/// Preserves EVERY rule referencing that block and computes their Belnap 4-valued lattice join
+/// instead of overwriting earlier entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlockRuleSummary {
+    pub states: Vec<StructuredRuleState>,
+}
+
+impl BlockRuleSummary {
+    pub fn push(&mut self, state: StructuredRuleState) {
+        if !self.states.contains(&state) {
+            self.states.push(state);
+        }
+    }
+
+    pub fn join_value(&self) -> RuleJoinValue {
+        self.states
+            .iter()
+            .fold(RuleJoinValue::UNKNOWN, |acc, s| acc.join(s.join_value()))
+    }
+
+    pub fn has_active(&self) -> bool {
+        self.states
+            .iter()
+            .any(|s| matches!(s, StructuredRuleState::Active { .. }))
+    }
 }
 
 /// Formal governance verdict for one candidate block.
@@ -1407,6 +1187,7 @@ pub fn is_user_rejection(user_text: &str) -> bool {
 pub struct GovernanceVerdict {
     pub demotion_factor: f64,
     pub is_stale: bool,
+    pub join_value: RuleJoinValue,
     pub rule_state: StructuredRuleState,
     pub inline_pointer: Option<String>,
     pub extra_label: Option<String>,
@@ -1417,6 +1198,7 @@ impl Default for GovernanceVerdict {
         Self {
             demotion_factor: 1.0,
             is_stale: false,
+            join_value: RuleJoinValue::UNKNOWN,
             rule_state: StructuredRuleState::Unknown,
             inline_pointer: None,
             extra_label: None,
@@ -1428,8 +1210,8 @@ impl Default for GovernanceVerdict {
 #[derive(Debug, Default)]
 pub struct GovernanceCatalog {
     pub historical_audit: bool,
-    /// `(path, block_id)` -> formal 4-valued structured rule state.
-    pub block_states: HashMap<(String, String), StructuredRuleState>,
+    /// `(path, block_id)` -> accumulated formal 4-valued structured rule states (never overwrites).
+    pub block_states: HashMap<(String, String), BlockRuleSummary>,
     /// Blocks explicitly cited as revocation evidence (`撤销依据 path#U<n>`).
     pub revocation_evidence_blocks: HashSet<(String, String)>,
     /// Explicit dead rule ID (`R<n>`) -> target for secondary assistant echo demotion.
@@ -1439,7 +1221,7 @@ pub struct GovernanceCatalog {
 impl GovernanceCatalog {
     pub fn build(meta: &IndexMeta, raw_query: &str) -> Self {
         let historical_audit = is_historical_audit_query(raw_query);
-        let mut block_states: HashMap<(String, String), StructuredRuleState> = HashMap::new();
+        let mut block_states: HashMap<(String, String), BlockRuleSummary> = HashMap::new();
         let mut revocation_evidence_blocks: HashSet<(String, String)> = HashSet::new();
         let mut dead_rule_refs: HashMap<String, DeadRuleEchoTarget> = HashMap::new();
 
@@ -1459,7 +1241,7 @@ impl GovernanceCatalog {
                         worktree: rule.worktree.clone(),
                     }
                 };
-                block_states.insert(key, state);
+                block_states.entry(key).or_default().push(state);
             }
         }
 
@@ -1541,21 +1323,7 @@ impl GovernanceCatalog {
 
             if !current.is_some_and(|cur| cur.source_ref == old.source_ref) {
                 if let Some(key) = parse_source_ref(&old.source_ref) {
-                    match block_states.get(&key) {
-                        Some(StructuredRuleState::Active { rule_id, .. }) if rule_id == &old.id => {
-                            block_states.insert(
-                                key,
-                                StructuredRuleState::Conflicting {
-                                    rule_id: old.id.clone(),
-                                    note: "同出处同时存在现行与退役状态".into(),
-                                },
-                            );
-                        }
-                        Some(StructuredRuleState::Active { .. }) => {}
-                        _ => {
-                            block_states.insert(key, state_for_block);
-                        }
-                    }
+                    block_states.entry(key).or_default().push(state_for_block);
                 }
             }
 
@@ -1598,10 +1366,9 @@ impl GovernanceCatalog {
 
     pub fn backs_active_rule(&self, path: &str, block_id: &str) -> bool {
         let key = (path.replace('\\', "/"), block_id.to_string());
-        matches!(
-            self.block_states.get(&key),
-            Some(StructuredRuleState::Active { .. })
-        )
+        self.block_states
+            .get(&key)
+            .is_some_and(BlockRuleSummary::has_active)
     }
 
     /// Detect secondary assistant echo citing an explicit dead rule ID (`R<n>`), with temporal
@@ -1642,13 +1409,10 @@ impl GovernanceCatalog {
         &self,
         session_path: &str,
         session_worktree: &str,
-        session_branch: &str,
         blocks: &[MessageBlock],
         block_idx: usize,
         fields: &GuardedFields,
         request_worktree: Option<&str>,
-        corpus_has_multi_wt_with_main: bool,
-        raw_query: &str,
         corpus_has_clean_prose_hit: bool,
     ) -> GovernanceVerdict {
         let block = &blocks[block_idx];
@@ -1665,45 +1429,93 @@ impl GovernanceCatalog {
         let mut is_active_rule = false;
 
         // 1. Formal 4-valued structured rule state backed by `rules.rs` / replay
-        if let Some(state) = self.block_states.get(&key) {
-            verdict.rule_state = state.clone();
-            match state {
-                StructuredRuleState::Active { worktree, .. } => {
-                    is_active_rule = true;
-                    // Exact `MEMORY_RULES.md` / `hook.rs:visible_rules` normalized worktree scope check:
-                    // a `worktree`-scoped rule applies ONLY when `request.worktree` matches `normalize_path_key(w)`.
-                    if let Some(rwt) = worktree.as_deref().filter(|w| !w.trim().is_empty()) {
-                        if req_wt_norm.as_deref() != Some(normalize_path_key(rwt).as_str()) {
-                            if !self.historical_audit {
-                                verdict.demotion_factor *= 0.30;
+        //    Accumulates EVERY rule referencing `(path, block_id)` via Belnap lattice join.
+        if let Some(summary) = self.block_states.get(&key) {
+            let join_val = summary.join_value();
+            verdict.join_value = join_val;
+            verdict.rule_state = if join_val == RuleJoinValue::CONFLICTING {
+                let ids: Vec<&str> = summary
+                    .states
+                    .iter()
+                    .filter_map(|s| match s {
+                        StructuredRuleState::Active { rule_id, .. }
+                        | StructuredRuleState::Superseded { rule_id, .. }
+                        | StructuredRuleState::Retired { rule_id, .. }
+                        | StructuredRuleState::Conflicting { rule_id, .. } => Some(rule_id.as_str()),
+                        StructuredRuleState::Unknown => None,
+                    })
+                    .collect();
+                StructuredRuleState::Conflicting {
+                    rule_id: ids.join(","),
+                    note: "同出处关联多条状态不同的规则".into(),
+                }
+            } else {
+                summary
+                    .states
+                    .first()
+                    .cloned()
+                    .unwrap_or(StructuredRuleState::Unknown)
+            };
+
+            let mut active_count = 0usize;
+            let mut active_applicable = 0usize;
+            let mut other_wt_labels: Vec<String> = Vec::new();
+            let mut has_negated = false;
+
+            for state in &summary.states {
+                match state {
+                    StructuredRuleState::Active { worktree, .. } => {
+                        active_count += 1;
+                        if let Some(rwt) = worktree.as_deref().filter(|w| !w.trim().is_empty()) {
+                            if req_wt_norm.as_deref() == Some(normalize_path_key(rwt).as_str()) {
+                                active_applicable += 1;
+                            } else {
+                                other_wt_labels.push(format!("其他工作树规则（仅工作树 {rwt}）"));
                             }
-                            verdict.is_stale = true;
-                            labels.push(format!("其他工作树规则（仅工作树 {rwt}）"));
+                        } else {
+                            active_applicable += 1;
+                        }
+                    }
+                    StructuredRuleState::Superseded { forward_ptr, .. } => {
+                        has_negated = true;
+                        if !pointers.contains(forward_ptr) {
+                            pointers.push(forward_ptr.clone());
+                        }
+                    }
+                    StructuredRuleState::Retired { tombstone, .. } => {
+                        has_negated = true;
+                        if !pointers.contains(tombstone) {
+                            pointers.push(tombstone.clone());
+                        }
+                    }
+                    StructuredRuleState::Conflicting { note, .. } => {
+                        if !labels.contains(note) {
+                            labels.push(note.clone());
+                        }
+                    }
+                    StructuredRuleState::Unknown => {}
+                }
+            }
+
+            if active_count > 0 {
+                is_active_rule = true;
+                if active_applicable == 0 {
+                    if !self.historical_audit {
+                        verdict.demotion_factor *= 0.30;
+                    }
+                    verdict.is_stale = true;
+                    for lbl in other_wt_labels {
+                        if !labels.contains(&lbl) {
+                            labels.push(lbl);
                         }
                     }
                 }
-                StructuredRuleState::Superseded { forward_ptr, .. } => {
-                    if !self.historical_audit {
-                        verdict.demotion_factor *= 0.25;
-                    } else {
-                        verdict.demotion_factor *= 1.15;
-                    }
-                    verdict.is_stale = true;
-                    pointers.push(forward_ptr.clone());
+            } else if has_negated && join_val == RuleJoinValue::NEGATED {
+                // Historical audit mode stays neutral (`1.0x`), never boosting artificially.
+                if !self.historical_audit {
+                    verdict.demotion_factor *= 0.25;
                 }
-                StructuredRuleState::Retired { tombstone, .. } => {
-                    if !self.historical_audit {
-                        verdict.demotion_factor *= 0.25;
-                    } else {
-                        verdict.demotion_factor *= 1.15;
-                    }
-                    verdict.is_stale = true;
-                    pointers.push(tombstone.clone());
-                }
-                StructuredRuleState::Conflicting { note, .. } => {
-                    labels.push(note.clone());
-                }
-                StructuredRuleState::Unknown => {}
+                verdict.is_stale = true;
             }
         }
 
@@ -1715,12 +1527,10 @@ impl GovernanceCatalog {
             verdict.demotion_factor *= 1.20;
         }
 
-        // 2. Formal Git worktree scope isolation:
-        //    (a) When `request.worktree` is explicitly set: strict `normalize_path_key` comparison;
-        //    (b) When `request.worktree` is unset AND this store's own recorded Git metadata proves
-        //        multiple distinct worktrees exist alongside a `main`/`master` worktree: isolate
-        //        side-worktree sessions unless the query explicitly names that side branch!
-        //        (Never demotes single-worktree repos on non-main default branches.)
+        // 2. Formal Git worktree scope isolation (EXPLICIT `request.worktree` ONLY):
+        //    NEVER infer or demote non-main sessions when `request.worktree` is `None`.
+        //    Demote/badge `[其他工作树: <wt>]` ONLY when `request.worktree` is `Some(req_wt)`
+        //    AND normalized `session_worktree` is non-empty and differs from `req_wt`.
         if let Some(ref cur_norm) = req_wt_norm {
             if !verdict.is_stale
                 && !session_worktree.trim().is_empty()
@@ -1731,26 +1541,6 @@ impl GovernanceCatalog {
                 }
                 verdict.is_stale = true;
                 labels.push(format!("其他工作树: {session_worktree}"));
-            }
-        } else if !verdict.is_stale && corpus_has_multi_wt_with_main {
-            let b_trim = session_branch.trim();
-            let b_low = b_trim.to_ascii_lowercase();
-            let is_side_branch = !b_low.is_empty() && !matches!(b_low.as_str(), "main" | "master");
-            if is_side_branch {
-                let q_low = raw_query.to_ascii_lowercase();
-                let asks_side_branch = b_low.len() >= 3
-                    && q_low.contains(&b_low)
-                    && !q_low.contains("main")
-                    && !q_low.contains("master")
-                    && !raw_query.contains("主干")
-                    && !raw_query.contains("主分支");
-                if !asks_side_branch {
-                    if !self.historical_audit {
-                        verdict.demotion_factor *= 0.30;
-                    }
-                    verdict.is_stale = true;
-                    labels.push(format!("其他工作树: {b_trim}"));
-                }
             }
         }
 
@@ -1926,10 +1716,24 @@ impl TblexLexicon {
         (hex.as_str(), *ok)
     }
 
-    pub fn matches_pinned_header(&self) -> bool {
-        self.data.len() == 4_149_900
-            && self.cn_offsets.len() == 65_935
-            && self.en_offsets.len() == 52_942
+    pub fn allow_unpinned_from_env() -> bool {
+        std::env::var("TBRAIN_LEXICON_ALLOW_UNPINNED")
+            .ok()
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+    }
+
+    /// Strict SHA-256 verification against the pinned public CC-CEDICT `TBLEX01` digest.
+    /// Returns `(verified_sha256, permitted)`. Unverified lexicons are REFUSED unless
+    /// `TBRAIN_LEXICON_ALLOW_UNPINNED=1` is explicitly set (for synthetic unit tests).
+    pub fn verify_for_expansion(&self) -> (bool, bool) {
+        let (_, verified) = self.sha256_and_verified();
+        let permitted = verified || Self::allow_unpinned_from_env();
+        (verified, permitted)
     }
 
     pub fn cn_len(&self) -> usize {
@@ -1971,41 +1775,22 @@ impl TblexLexicon {
         Ok(parsed)
     }
 
-    /// Resolve optional `TBLEX01` file via `TBRAIN_LEXICON_PATH` or `<memory_root>/lexicons/`.
-    /// Returns `None` (`0 ms / 0 MiB`) when absent or disabled.
-    pub fn resolve_path(store_root: &Path) -> Option<PathBuf> {
-        if let Ok(raw) = std::env::var("TBRAIN_LEXICON_PATH") {
-            let trimmed = raw.trim();
-            if trimmed.is_empty()
-                || matches!(
-                    trimmed.to_ascii_lowercase().as_str(),
-                    "off" | "none" | "0" | "false" | "disabled"
-                )
-            {
-                return None;
-            }
-            let p = PathBuf::from(trimmed);
-            if p.is_file() {
-                return Some(p);
-            }
-            if p.file_name() == Some(OsStr::new("cccedict_lexicon.tblex")) {
-                let sibling = p.with_file_name("cccedict_bilingual_lexicon.bin");
-                if sibling.is_file() {
-                    return Some(sibling);
-                }
-            }
+    /// Resolve optional `TBLEX01` file STRICTLY from explicit `TBRAIN_LEXICON_PATH`.
+    /// Returns `None` (`0 ms / 0 MiB`) when unset, disabled, or missing — ZERO auto-discovery
+    /// and ZERO sibling filename substitution.
+    pub fn resolve_path() -> Option<PathBuf> {
+        let raw = std::env::var("TBRAIN_LEXICON_PATH").ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "off" | "none" | "0" | "false" | "disabled"
+            )
+        {
             return None;
         }
-        if let Some(mem_root) = store_root.parent() {
-            let lex_dir = mem_root.join("lexicons");
-            for name in ["cccedict_lexicon.tblex", "cccedict_bilingual_lexicon.bin"] {
-                let cand = lex_dir.join(name);
-                if cand.is_file() {
-                    return Some(cand);
-                }
-            }
-        }
-        None
+        let p = PathBuf::from(trimmed);
+        p.is_file().then_some(p)
     }
 
     pub fn lookup_cn(&self, key: &str) -> Vec<LexiconAlias> {
@@ -2353,7 +2138,10 @@ pub fn select_lexicon_expansions(
     df_of: impl Fn(&str) -> u64,
     verified_sha256: bool,
 ) -> (Vec<SelectedLexiconTerm>, Option<LexiconAuditNote>) {
-    if candidates.is_empty() || live_docs == 0 {
+    if (!verified_sha256 && !TblexLexicon::allow_unpinned_from_env())
+        || candidates.is_empty()
+        || live_docs == 0
+    {
         return (Vec::new(), None);
     }
     let max_df_allowed = ((MAX_EXPANSION_DF_FRAC * live_docs as f64).floor() as u64).max(1);
@@ -2378,9 +2166,9 @@ pub fn select_lexicon_expansions(
     if scored.is_empty() {
         return (Vec::new(), None);
     }
+    // Preserve full source-line provenance for EVERY selected expansion (no silent truncation).
     let edges: Vec<LexiconEdgeProvenance> = scored
         .iter()
-        .take(6)
         .map(|s| LexiconEdgeProvenance {
             src: s.src_key.clone(),
             target: s.term.clone(),
@@ -2509,6 +2297,8 @@ pub fn is_authority_failure(
                     || lbl.contains("已被")
                     || lbl.contains("不是现行要求")
                     || lbl.contains("仅工作树")
+                    || lbl.contains("其他工作树")
+                    || lbl.contains("复述已作废")
             })
         });
         if all_authority_demoted {
@@ -2802,14 +2592,55 @@ mod tests {
     }
 
     #[test]
-    fn c1_adopted_quote_guard_and_legacy_blockquote() {
+    fn c1_adopted_quote_guard_and_negative_polarity_precedence() {
+        // Explicit positive adoption promotes blockquote into prose
         let adopted = "下面这条严格照做：\n> billing_core 端口锁定 9441。";
         let f1 = split_fields_guarded(adopted, false);
         assert!(f1.adopted_quote && !f1.is_legacy_blockquote() && f1.quoted_chars == 0);
 
+        let adopted_en = "Please adopt this rule:\n> billing_core port must be 9441.";
+        let f1_en = split_fields_guarded(adopted_en, false);
+        assert!(f1_en.adopted_quote && !f1_en.is_legacy_blockquote());
+
+        let adopted_exec = "严格按下面执行：\n> svc_x 使用 ChaCha20。\n立即生效。";
+        let f1_exec = split_fields_guarded(adopted_exec, false);
+        assert!(f1_exec.adopted_quote && !f1_exec.is_legacy_blockquote());
+
+        // Negative polarity BEFORE positive polarity: "do not adopt" / "don't follow" / "不要照做" NEVER adopt!
+        for neg in [
+            "Do not adopt this old snippet:\n> billing_core port = 9449.",
+            "Don't follow this outdated note:\n> billing_core port = 9449.",
+            "不要照做下面这段旧配置：\n> billing_core 端口 9449。",
+            "不要按下面执行，未生效：\n> billing_core 端口 9449。",
+            "别照做，已作废：\n> billing_core 端口 9449。",
+            "We should never adopt the snippet below:\n> billing_core port = 9449.",
+        ] {
+            let f = split_fields_guarded(neg, false);
+            assert!(!f.adopted_quote, "negative polarity must NOT adopt: {neg}");
+        }
+
         let legacy = "翻到一份旧文档留档：\n> billing_core 旧版配置为 9449。\n> 仅作参考。\n这份文档早就过时了。";
         let f2 = split_fields_guarded(legacy, false);
         assert!(!f2.adopted_quote && f2.is_legacy_blockquote());
+    }
+
+    #[test]
+    fn historical_audit_rejects_generic_audit_and_why_was() {
+        assert!(!is_historical_audit_query("security audit logging policy"));
+        assert!(!is_historical_audit_query("why was the build slow today?"));
+        assert!(!is_historical_audit_query("api v1 endpoint timeout"));
+
+        for explicit in [
+            "旧版本超时是多少？",
+            "当初为什么用 900ms？",
+            "修改前的端口配置是什么？",
+            "What was the limit before the change?",
+            "Show me the previous version of R1.",
+            "What did the original version require?",
+            "Look up the retired rule R2.",
+        ] {
+            assert!(is_historical_audit_query(explicit), "should detect explicit history: {explicit}");
+        }
     }
 
     #[test]
@@ -2842,7 +2673,7 @@ mod tests {
     }
 
     #[test]
-    fn tblex01_roundtrip_and_df_gating() {
+    fn tblex01_bad_sha256_refused_and_full_provenance_preserved() {
         let mut cn = BTreeMap::new();
         cn.insert(
             "缓存".into(),
@@ -2854,10 +2685,74 @@ mod tests {
         let lex = TblexLexicon::parse_bytes(bytes).unwrap();
         assert_eq!(lex.lookup_cn("缓存").len(), 2);
         assert_eq!(lex.lookup_en("cache")[0].term, "缓存");
+
+        // Synthetic unpinned lexicon MUST fail SHA-256 verification and be refused when unverified!
+        let (sha, ok) = lex.sha256_and_verified();
+        assert_eq!(sha.len(), 64);
+        assert!(!ok);
+        let cands: Vec<RawLexiconCandidate> = (0..10)
+            .map(|i| RawLexiconCandidate {
+                target_term: format!("term{i}"),
+                src_key: format!("src{i}"),
+                cedict_line: 1000 + i as u32,
+            })
+            .collect();
+        let (refused_terms, refused_note) =
+            select_lexicon_expansions(&cands, 100, |_| 2, false);
+        assert!(refused_terms.is_empty() && refused_note.is_none());
+
+        // When verified, ALL 10 selected expansion edges keep full source-line provenance (no 6-edge truncation!)
+        let (ok_terms, ok_note) = select_lexicon_expansions(&cands, 100, |_| 2, true);
+        assert_eq!(ok_terms.len(), 10);
+        let note = ok_note.expect("audit note present");
+        assert!(note.verified_sha256);
+        assert_eq!(note.expanded_terms, 10);
+        assert_eq!(note.edges.len(), 10);
     }
 
     #[test]
-    fn worktree_scope_strict_normalized_comparison() {
+    fn worktree_scope_explicit_only_never_demotes_when_request_worktree_none() {
+        // 1. Plain session on a non-main worktree with NO worktree-scoped rule:
+        //    when request_worktree is None, NEVER infer/demote!
+        let empty_meta = IndexMeta::default();
+        let empty_cat = GovernanceCatalog::build(&empty_meta, "配置参数");
+        let blocks = vec![MessageBlock {
+            block_id: "U1".into(),
+            role: "user".into(),
+            round: 1,
+            timestamp: "2026-11-01T10:00:00Z".into(),
+            content: "exp 专用配置 999".into(),
+        }];
+        let gf_plain = split_fields_guarded(&blocks[0].content, false);
+        let v_unscoped = empty_cat.evaluate_block(
+            "sessions/s1.md",
+            r"D:\repo\wt-exp",
+            &blocks,
+            0,
+            &gf_plain,
+            None,
+            true,
+        );
+        assert!(!v_unscoped.is_stale && (v_unscoped.demotion_factor - 1.0).abs() < 1e-9);
+        assert!(v_unscoped.extra_label.is_none());
+
+        // Explicit request_worktree = Some(main) DOES demote differing session_worktree!
+        let v_explicit_other = empty_cat.evaluate_block(
+            "sessions/s1.md",
+            r"D:\repo\wt-exp",
+            &blocks,
+            0,
+            &gf_plain,
+            Some(r"D:\repo\main"),
+            true,
+        );
+        assert!(v_explicit_other.is_stale && (v_explicit_other.demotion_factor - 0.30).abs() < 1e-9);
+        assert!(v_explicit_other
+            .extra_label
+            .as_deref()
+            .is_some_and(|l| l.contains("其他工作树")));
+
+        // 2. Formal `--scope worktree` rule still enforces normalized worktree match
         let meta = IndexMeta {
             rules: vec![LongTermRule {
                 id: "R1".into(),
@@ -2870,58 +2765,89 @@ mod tests {
             ..Default::default()
         };
         let cat = GovernanceCatalog::build(&meta, "配置参数");
-        let blocks = vec![MessageBlock {
-            block_id: "U1".into(),
-            role: "user".into(),
-            round: 1,
-            timestamp: "2026-11-01T10:00:00Z".into(),
-            content: "exp 专用配置 999".into(),
-        }];
         let gf = split_fields_guarded(&blocks[0].content, true);
 
-        // Matching normalized path -> active (1.0x, not stale)
         let v_match = cat.evaluate_block(
             "sessions/s1.md",
             r"D:\repo\wt-exp",
-            "wt-exp",
             &blocks,
             0,
             &gf,
             Some("d:/repo/wt-exp/"),
-            false,
-            "配置参数",
             true,
         );
         assert!(!v_match.is_stale && (v_match.demotion_factor - 1.0).abs() < 1e-9);
 
-        // Different normalized path -> 0.30x stale
         let v_other = cat.evaluate_block(
             "sessions/s1.md",
             r"D:\repo\wt-exp",
-            "wt-exp",
             &blocks,
             0,
             &gf,
             Some(r"D:\repo\main"),
-            false,
-            "配置参数",
             true,
         );
         assert!(v_other.is_stale && (v_other.demotion_factor - 0.30).abs() < 1e-9);
+    }
 
-        // Unset request worktree on formal `--scope worktree` rule -> 0.30x stale (matches MEMORY_RULES.md!)
-        let v_none = cat.evaluate_block(
-            "sessions/s1.md",
-            r"D:\repo\wt-exp",
-            "wt-exp",
-            &blocks,
-            0,
-            &gf,
-            None,
-            false,
-            "配置参数",
-            true,
-        );
-        assert!(v_none.is_stale && (v_none.demotion_factor - 0.30).abs() < 1e-9);
+    #[test]
+    fn four_valued_catalog_accumulates_and_joins_shared_source_keys() {
+        let meta = IndexMeta {
+            rules: vec![LongTermRule {
+                id: "R1".into(),
+                text: "保留规则".into(),
+                source_ref: "sessions/s1.md#U1".into(),
+                version: 1,
+                ..Default::default()
+            }],
+            retired_rules: vec![
+                RetiredRule {
+                    id: "R2".into(),
+                    text: "旧规则二".into(),
+                    source_ref: "sessions/s1.md#U1".into(),
+                    retired_at: "2026-11-05T10:00:00Z".into(),
+                    version: 1,
+                    ..Default::default()
+                },
+                RetiredRule {
+                    id: "R3".into(),
+                    text: "旧规则三".into(),
+                    source_ref: "sessions/s2.md#U1".into(),
+                    retired_at: "2026-11-05T10:00:00Z".into(),
+                    version: 1,
+                    ..Default::default()
+                },
+                RetiredRule {
+                    id: "R4".into(),
+                    text: "旧规则四".into(),
+                    source_ref: "sessions/s2.md#U1".into(),
+                    retired_at: "2026-11-06T10:00:00Z".into(),
+                    version: 1,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let cat = GovernanceCatalog::build(&meta, "配置");
+        // Shared source key with Active R1 + Retired R2 -> CONFLICTING join (does NOT overwrite R1 or drop R2!)
+        let s1 = &cat.block_states[&("sessions/s1.md".into(), "U1".into())];
+        assert_eq!(s1.states.len(), 2);
+        assert_eq!(s1.join_value(), RuleJoinValue::CONFLICTING);
+        // Shared source key with two Retired rules R3 + R4 -> NEGATED join preserving BOTH tombstones!
+        let s2 = &cat.block_states[&("sessions/s2.md".into(), "U1".into())];
+        assert_eq!(s2.states.len(), 2);
+        assert_eq!(s2.join_value(), RuleJoinValue::NEGATED);
+        let blk = vec![MessageBlock {
+            block_id: "U1".into(),
+            role: "user".into(),
+            round: 1,
+            timestamp: "2026-11-01T10:00:00Z".into(),
+            content: "配置参数".into(),
+        }];
+        let gf = split_fields_guarded(&blk[0].content, false);
+        let v2 = cat.evaluate_block("sessions/s2.md", "", &blk, 0, &gf, None, true);
+        assert!(v2.is_stale && (v2.demotion_factor - 0.25).abs() < 1e-9);
+        let ptr = v2.inline_pointer.unwrap();
+        assert!(ptr.contains("R3") && ptr.contains("R4"), "both tombstones preserved: {ptr}");
     }
 }

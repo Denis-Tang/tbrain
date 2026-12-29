@@ -47,7 +47,20 @@ def now_of(item: dict) -> str:
     return lme.iso(item["question_date"])
 
 
-def search(exe: Path, snap: Path, query: str, now: str, limit: int) -> list[str]:
+def user_evidence(item: dict) -> set[tuple[str, str, str]]:
+    """Gold user messages, following the same turn numbering as lme.ingest."""
+    gold = set()
+    for sid, turns in zip(item['haystack_session_ids'], item['haystack_sessions']):
+        if sid not in item['answer_session_ids']:
+            continue
+        users = ((t, text) for t, text in lme.stored_turns(turns) if t['role'] == 'user')
+        for n, (turn, text) in enumerate(users, 1):
+            if turn.get('has_answer'):
+                gold.add((sid, f'U{n}', text))
+    return gold
+
+
+def search(exe: Path, snap: Path, query: str, now: str, limit: int) -> list[dict]:
     env = dict(os.environ, TBRAIN_HOME=str(snap / "tbrain_home"), TBRAIN_ROLE="commander",
                TBRAIN_DISABLE_PUSH_RECALL="1", TBRAIN_NOW=now, TBRAIN_TZ="UTC")
     proc = subprocess.run([str(exe), "search", "--project", lme.PROJECT, "--query", query, "--json",
@@ -55,11 +68,7 @@ def search(exe: Path, snap: Path, query: str, now: str, limit: int) -> list[str]
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.decode("utf-8", "replace")[:400])
     res = json.loads(proc.stdout.decode("utf-8"))
-    ranked = []
-    for hit in res.get("hits", []) + res.get("partial_hits", []):
-        if hit["session_id"] not in ranked:
-            ranked.append(hit["session_id"])
-    return ranked
+    return res.get("hits", []) + res.get("partial_hits", [])
 
 
 def score(ranked: list[str], gold: set[str], ks: list[int]) -> dict:
@@ -90,9 +99,16 @@ def run_one(item, out: Path, ingest_exe: Path, ingest_sha: str, searchers: dict,
     gold = {tid for tid, src in ids.items() if src in gold_src}
     row = {"question_id": item["question_id"], "type": item["question_type"], "question": item["question"],
            "gold": len(gold)}
+    evidence = user_evidence(item)
     for name, exe in searchers.items():
-        ranked = search(exe, snap, item["question"], now_of(item), max(ks))
+        hits = search(exe, snap, item["question"], now_of(item), max(ks))
+        ranked = list(dict.fromkeys(h['session_id'] for h in hits))
         row[name] = score(ranked, gold, ks)
+        if evidence:
+            full = {(ids[h['session_id']], w['block_id'], w['excerpt'].strip())
+                    for h in hits for w in h.get('windows', [])
+                    if w.get('role') == 'user' and not w.get('truncated')}
+            row[name]['user_full'] = evidence <= full
         row[name]["top"] = [ids.get(s, s) for s in ranked[:max(ks)]]
     check_memory(snap)
     return row
@@ -153,8 +169,10 @@ def main():
             per[r["type"]].append(r[name])
             per["ALL"].append(r[name])
         summary["by_searcher"][name] = {
-            t: {"n": len(v), **{m: round(sum(x[m] for x in v) / len(v), 4)
-                                for m in v[0] if m != "top"}} for t, v in sorted(per.items())}
+            t: {"n": len(v), "user_full_n": sum('user_full' in x for x in v),
+                "user_full_pass": sum(x.get('user_full', False) for x in v),
+                **{m: round(sum(x[m] for x in v) / len(v), 4)
+                   for m in v[0] if m not in ('top', 'user_full')}} for t, v in sorted(per.items())}
     if len(searchers) >= 2:
         a, b = list(searchers)[:2]
         k = 5 if 5 in args.k else args.k[0]

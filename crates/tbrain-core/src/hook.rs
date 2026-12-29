@@ -203,6 +203,31 @@ mod tests {
         fs::write(&path, text.join("\n")).unwrap();
         assert_eq!(read_latest_assistant_from_transcript(&path).as_deref(), Some("最终回答"));
     }
+
+    #[test]
+    fn transcript_fallback_stays_in_the_current_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript.jsonl");
+        let previous_reply = json!({"role": "assistant", "content": "上一轮的回答"});
+        let tool_call = json!({"message": {"role": "assistant", "content": [{"type": "tool_use"}]}});
+        let tool_result = json!({"message": {"role": "user", "content": [{"type": "tool_result"}]}});
+        let current_reply = json!({"role": "assistant", "content": "这一轮的回答"});
+        for prompt in [
+            json!({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "新问题"}),
+            json!({"role": "user", "content": "新问题"}),
+            json!({"message": {"role": "user", "content": "新问题"}}),
+            json!({"payload": {"role": "user", "content": "新问题"}}),
+            json!({"type": "event_msg", "payload": {"type": "user_message", "message": "新问题"}}),
+        ] {
+            let cancelled = format!("{previous_reply}\n{prompt}\n{tool_call}\n{tool_result}\n");
+            fs::write(&path, cancelled).unwrap();
+            assert_eq!(read_latest_assistant_from_transcript(&path), None, "{prompt}");
+
+            let answered = format!("{previous_reply}\n{prompt}\n{current_reply}\n{tool_call}\n{tool_result}\n");
+            fs::write(&path, answered).unwrap();
+            assert_eq!(read_latest_assistant_from_transcript(&path).as_deref(), Some("这一轮的回答"));
+        }
+    }
 }
 
 /// Unified fast hook handler for all 5 hosts:
@@ -402,28 +427,14 @@ pub fn extract_event_timestamp(payload: &Value) -> Option<DateTime<Utc>> {
     .find_map(parse_flexible_timestamp)
 }
 
-pub fn build_startup_context(
-    store: &ProjectStore,
-    project: &ProjectConfig,
-    session_id: &str,
-    host: &str,
-    host_session_id: &str,
-) -> Result<String> {
-    let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
-    let worktree = store.load_active_state()?.by_host_key.remove(&host_key).and_then(|rec| rec.worktree);
-    startup_note(store, project, session_id, host, host_session_id, worktree.as_deref())
-}
-
 fn startup_note(
     store: &ProjectStore,
     project: &ProjectConfig,
+    meta: &IndexMeta,
     session_id: &str,
-    host: &str,
-    host_session_id: &str,
+    host_key: &str,
     worktree: Option<&str>,
-) -> Result<String> {
-    let meta = store.load_index_meta()?;
-    let host_key = format!("{}:{}", host.to_ascii_lowercase(), host_session_id);
+) -> String {
     let command = current_injected_command();
     let id = &project.id;
 
@@ -434,7 +445,7 @@ fn startup_note(
         store.index_path().display()
     ));
     lines.push(format!("当前会话 `{session_id}`。"));
-    lines.push(render_rules(store, project, &meta, worktree));
+    lines.push(render_rules(store, project, meta, worktree));
     lines.push(format!(
         "用户提出、修改或取消长期要求，或纠正你违反了要求时，用 flag 记录（依据是用户原话）：\n\
          新增 `{command} flag --project \"{id}\" --host-key \"{host_key}\" --op add --level constraint|principle|decision --scope project|worktree --title \"<短标题>\" --quote \"<原话片段>\"`\n\
@@ -451,7 +462,7 @@ fn startup_note(
         lines.push(POWERSHELL_COMMAND_HINT.into());
     }
 
-    Ok(lines.join("\n"))
+    lines.join("\n")
 }
 
 /// Characters of constraint text shown in full before the rest are listed by title.
@@ -464,10 +475,9 @@ fn deliver_startup(
     rec: &ActiveSessionRecord,
     worktree: Option<&str>,
 ) -> Result<(String, Option<usize>)> {
-    let mut context = startup_note(store, project, &rec.session_id, &rec.host, &rec.host_session_id, worktree)?;
-    let host_key = format!("{}:{}", rec.host.to_ascii_lowercase(), rec.host_session_id);
-    store.mark_startup_delivered(&host_key)?;
     let meta = store.load_index_meta()?;
+    let host_key = format!("{}:{}", rec.host.to_ascii_lowercase(), rec.host_session_id);
+    let mut context = startup_note(store, project, &meta, &rec.session_id, &host_key, worktree);
     if let Some(seen) = &rec.seen_rules {
         // A compaction summary may still quote a rule that has since gone; say so.
         let (gone, _) = render_rule_changes(store, project, &meta, seen, worktree, true);
@@ -855,9 +865,16 @@ fn read_latest_assistant_from_transcript(path: &Path) -> Option<String> {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             continue;
         };
+        let kind = row.get("type").and_then(Value::as_str);
+        if kind == Some("USER_INPUT")
+            || (kind == Some("event_msg")
+                && row.pointer("/payload/type").and_then(Value::as_str) == Some("user_message"))
+        {
+            break;
+        }
         // Antigravity: {"source":"MODEL","type":"PLANNER_RESPONSE","content":"..."};
         // tool-call-only planner steps carry no content and are skipped.
-        if row.get("type").and_then(Value::as_str) == Some("PLANNER_RESPONSE") {
+        if kind == Some("PLANNER_RESPONSE") {
             if let Some(text) = row.get("content").and_then(Value::as_str) {
                 if !text.trim().is_empty() {
                     return Some(text.to_string());
@@ -872,13 +889,24 @@ fn read_latest_assistant_from_transcript(path: &Path) -> Option<String> {
             .or_else(|| row.pointer("/payload/role"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        if role != "assistant" {
-            continue;
-        }
         let content = row
             .get("content")
             .or_else(|| row.pointer("/message/content"))
             .or_else(|| row.pointer("/payload/content"));
+        if role == "user" {
+            // Claude transcripts also use the user role for tool results.
+            let tool_result = content.and_then(Value::as_array).is_some_and(|items| {
+                !items.is_empty() && items.iter().all(|item| {
+                    item.get("type").and_then(Value::as_str) == Some("tool_result")
+                })
+            });
+            if !tool_result {
+                break;
+            }
+        }
+        if role != "assistant" {
+            continue;
+        }
         if let Some(text) = extract_text_from_content(content) {
             if !text.trim().is_empty() {
                 return Some(text);

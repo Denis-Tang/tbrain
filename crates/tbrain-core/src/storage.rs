@@ -159,10 +159,6 @@ pub struct ActiveSessionRecord {
     /// Rules this session was last shown; `None` until the first delivery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen_rules: Option<Vec<SeenRule>>,
-    /// SessionStart already injected the startup note into this host session,
-    /// so the first PreInvocation must not inject it a second time.
-    #[serde(default)]
-    pub startup_delivered: bool,
     /// Top directory of the Git worktree the session started in, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<String>,
@@ -311,14 +307,26 @@ impl ProjectStore {
     }
 
     fn index_meta_or_rebuilt(&self, stale: bool) -> Result<(IndexMeta, bool)> {
-        let Some(meta) = self.stored_index_meta()? else {
+        let Some(mut meta) = self.stored_index_meta()? else {
             return Ok((crate::reindex::rebuild(self, IndexMeta::default())?, false));
         };
-        let listed = meta.sessions.len() + meta.damaged.iter().filter(|d| d.whole_file).count();
         if !stale {
+            let damaged: HashSet<_> = meta.damaged.iter().filter(|d| d.whole_file)
+                .map(|d| self.root.join(&d.file)).collect();
             // Both ways: files that are not listed, and files deleted or moved in an editor.
-            let files: HashSet<_> = crate::reindex::session_files(self, true)?.into_iter().collect();
-            if files.len() <= listed && meta.sessions.iter().all(|s| files.contains(&self.root.join(&s.raw_rel_path))) {
+            let mut files: HashSet<_> = crate::reindex::session_files(self, true)?.into_iter().collect();
+            for path in &damaged {
+                files.remove(path);
+            }
+            let complete = meta.sessions.iter().all(|s| {
+                let path = self.root.join(&s.raw_rel_path);
+                files.remove(&path) || damaged.contains(&path)
+            }) && files.is_empty();
+            if complete {
+                // Older indexes could list an unreadable session alongside its damage record.
+                if !damaged.is_empty() {
+                    meta.sessions.retain(|s| !damaged.contains(&self.root.join(&s.raw_rel_path)));
+                }
                 return Ok((meta, true));
             }
         }
@@ -378,20 +386,6 @@ impl ProjectStore {
             return Ok(());
         }
         rec.seen_rules = Some(seen);
-        self.save_active_state(&state)
-    }
-
-    /// Called under the project lock after a SessionStart injection.
-    pub fn mark_startup_delivered(&self, host_key: &str) -> Result<()> {
-        let mut state = self.load_active_state()?;
-        let rec = state
-            .by_host_key
-            .get_mut(host_key)
-            .ok_or_else(|| anyhow!("找不到活动会话: {host_key}"))?;
-        if rec.startup_delivered {
-            return Ok(());
-        }
-        rec.startup_delivered = true;
         self.save_active_state(&state)
     }
 
@@ -498,7 +492,6 @@ impl ProjectStore {
             last_activity_at: Utc::now().to_rfc3339(),
             transcript_cursor: 0,
             seen_rules: None,
-            startup_delivered: false,
             worktree: (!parsed.worktree.is_empty()).then(|| parsed.worktree.clone()),
         }
     }
@@ -806,7 +799,7 @@ fn is_header_text(line: &str) -> bool {
 
 pub fn render_session_markdown(session: &ParsedSession) -> String {
     if let Some(raw) = &session.original {
-        if parse_session(raw) == *session {
+        if parse_session_with_spans(raw).0 == *session {
             return raw.clone();
         }
     }
@@ -848,10 +841,10 @@ pub fn read_and_parse_session(path: &Path) -> Result<ParsedSession> {
 }
 
 pub fn parse_session_markdown(raw: &str) -> Result<ParsedSession> {
-    Ok(parse_session(raw))
+    Ok(parse_session_with_spans(raw).0)
 }
 
-fn parse_session(raw: &str) -> ParsedSession {
+pub(crate) fn parse_session_with_spans(raw: &str) -> (ParsedSession, Vec<BlockSpan<'_>>) {
     let mut title = String::new();
     let mut session_id = String::new();
     let mut host = String::new();
@@ -889,7 +882,7 @@ fn parse_session(raw: &str) -> ParsedSession {
     }
 
     let blocks = layout
-        .into_iter()
+        .iter()
         .map(|span| {
             let body = &raw[span.body..span.end];
             // Writers add two line endings after each block. Preserve all body whitespace.
@@ -908,16 +901,16 @@ fn parse_session(raw: &str) -> ParsedSession {
                 "user"
             };
             MessageBlock {
-                round: parse_round_from_block_id(&span.id),
-                block_id: span.id,
-                timestamp: span.timestamp,
+                round: parse_round_from_block_id(span.id),
+                block_id: span.id.to_string(),
+                timestamp: span.timestamp.to_string(),
                 role: role.to_string(),
                 content,
             }
         })
         .collect();
 
-    ParsedSession {
+    let parsed = ParsedSession {
         session_id,
         host,
         host_session_id,
@@ -928,19 +921,20 @@ fn parse_session(raw: &str) -> ParsedSession {
         change_lines,
         blocks,
         original: Some(raw.to_string()),
-    }
+    };
+    (parsed, layout)
 }
 
-pub(crate) struct BlockSpan {
-    pub id: String,
-    pub timestamp: String,
+pub(crate) struct BlockSpan<'a> {
+    id: &'a str,
+    timestamp: &'a str,
     pub header: usize,
     pub body: usize,
     pub end: usize,
     pub line: usize,
 }
 
-pub(crate) fn transcript_layout(raw: &str) -> (Option<usize>, Vec<BlockSpan>) {
+fn transcript_layout(raw: &str) -> (Option<usize>, Vec<BlockSpan<'_>>) {
     let mut transcript = None;
     let mut blocks: Vec<BlockSpan> = Vec::new();
     let mut offset = 0;
@@ -976,7 +970,7 @@ fn extract_meta(line: &str, key: &str) -> Option<String> {
     Some(rest.trim().trim_matches('`').to_string())
 }
 
-fn parse_block_header(rest: &str) -> Option<(String, String)> {
+fn parse_block_header(rest: &str) -> Option<(&str, &str)> {
     let (id, tail) = rest.split_once(char::is_whitespace)?;
     let timestamp = tail
         .trim_start()
@@ -990,7 +984,7 @@ fn parse_block_header(rest: &str) -> Option<(String, String)> {
         && bytes[4] == b'-'
         && !timestamp.contains([']', '\r', '\n'])
         && parse_flexible_timestamp(timestamp).is_some())
-    .then(|| (id.to_string(), timestamp.to_string()))
+    .then_some((id, timestamp))
 }
 
 fn is_block_id(id: &str) -> bool {
@@ -1127,14 +1121,16 @@ mod tests {
     }
 
     #[test]
-    fn legacy_active_state_with_pushed_blocks_still_loads() {
+    fn legacy_active_state_with_removed_fields_still_loads() {
         let tmp = tempfile::tempdir().unwrap();
         let store = ProjectStore::new(tmp.path(), "demo", "Demo");
         let rec = store.get_or_create_session("pi", "legacy", Utc::now()).unwrap();
         let mut legacy = serde_json::to_value(rec).unwrap();
         legacy["pushed_blocks"] = serde_json::json!(["prior#U3"]);
+        legacy["startup_delivered"] = serde_json::json!(true);
         let rec: ActiveSessionRecord = serde_json::from_value(legacy).unwrap();
         assert_eq!(rec.seen_rules, None);
+        assert!(serde_json::to_value(rec).unwrap().get("startup_delivered").is_none());
     }
 
     #[test]

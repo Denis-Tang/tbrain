@@ -3,7 +3,7 @@
 use crate::origin::NOTICE;
 use crate::read::{date_range, in_range, read_file, session_path, validate_role};
 use crate::storage::{
-    collapse_whitespace, parse_flexible_timestamp, parse_session_markdown, parse_source_ref, transcript_layout,
+    collapse_whitespace, parse_flexible_timestamp, parse_session_markdown, parse_session_with_spans, parse_source_ref,
     IndexMeta, MessageBlock, ProjectStore, SessionIndexEntry,
 };
 use crate::temporal::{self, Mention, Span, Zone};
@@ -186,6 +186,8 @@ pub struct SearchWindow {
 pub struct Context {
     pub block_id: String,
     pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
     pub text: String,
 }
 
@@ -491,8 +493,8 @@ fn load_sessions(
     for entry in entries {
         let path = session_path(&entry);
         let raw = read_file(store, &path)?;
-        let (_, spans) = transcript_layout(&raw);
-        let blocks = parse_session_markdown(&raw)?.blocks;
+        let (parsed, spans) = parse_session_with_spans(&raw);
+        let blocks = parsed.blocks;
         let mut passages = Vec::new();
         for (index, (block, span)) in blocks.iter().zip(&spans).enumerate() {
             if block.role == NOTICE || (role != "all" && role != block.role) {
@@ -557,7 +559,7 @@ impl View<'_> {
         let p = &s.passages[passage];
         let block = &s.blocks[p.block];
         let stats = if block.role == "user" { &self.user } else { &self.assistant };
-        let text = &block.content[p.range.0..p.range.1];
+        let text = &block.content[p.range.0..word_end(&block.content, p.range.1)];
         let start = excerpt_start(text, &p.terms.hits, &stats.idf, cap);
         let from = text.char_indices().nth(start).map_or(text.len(), |(b, _)| b);
         let excerpt: String = text[from..].chars().take(cap).collect();
@@ -567,7 +569,7 @@ impl View<'_> {
             role: block.role.clone(),
             timestamp: block.timestamp.clone(),
             days_ago: self.clock.date_of(&block.timestamp).filter(|_| self.clock.annotate).map(|d| self.clock.days_ago(d)),
-            rule: self.notes.get(&(s.path.clone(), block.block_id.clone())).map(|n| n.label.clone()),
+            rule: self.rule_label(s, block),
             line: if truncated { p.line + text[..from].matches('\n').count() } else { 0 },
             truncated,
             context: self.context(s, p.block),
@@ -575,6 +577,10 @@ impl View<'_> {
             excerpt,
             by_meaning: false,
         }
+    }
+
+    fn rule_label(&self, s: &Session, block: &MessageBlock) -> Option<String> {
+        self.notes.get(&(s.path.clone(), block.block_id.clone())).map(|n| n.label.clone())
     }
 
     fn context(&self, s: &Session, block: usize) -> Option<Context> {
@@ -593,7 +599,7 @@ impl View<'_> {
         } else {
             text.chars().take(80).collect()
         };
-        Some(Context { block_id: before.block_id.clone(), role: before.role.clone(), text })
+        Some(Context { block_id: before.block_id.clone(), role: before.role.clone(), rule: self.rule_label(s, before), text })
     }
 
     fn header(&self, session: usize) -> SearchHit {
@@ -781,7 +787,7 @@ pub fn warm_vectors(store: &ProjectStore, embedder: &EmbedderRef) -> Result<(usi
     let mut cache = VectorCache::load(VectorCache::path_for(&store.project_id, embedder.0.model()));
     let before = cache.len();
     let texts: Vec<&str> = contents.iter().map(String::as_str).collect();
-    cache.vectors(embedder.0.as_ref(), &texts, None, usize::MAX)?;
+    cache.warm_entries(embedder.0.as_ref(), &texts)?;
     let added = cache.len() - before;
     cache.save()?;
     Ok((contents.len(), added))
@@ -987,7 +993,8 @@ pub fn search_memory(store: &ProjectStore, request: &SearchRequest) -> Result<Se
     // Fill pages up to the requested one; what earlier pages showed is skipped.
     let matching: HashSet<usize> = pool.iter().map(|e| e.session).collect();
     let budget = SEARCH_JSON_BUDGET.max(if snippet > 1_500 { snippet + 2_000 } else { 0 });
-    let waiting = matching.len().saturating_sub(limit).min(MAX_UNEXPANDED);
+    // Reserve space for a preview, not a second page of titles at the expense of the evidence.
+    let waiting = matching.len().saturating_sub(limit).min(3);
     let envelope = 420 + 170 * waiting + time_window.as_ref().map_or(0, json_len) + vector.as_ref().map_or(0, json_len);
     let page_number = request.page.max(1);
     let limit = if partial { limit.min(5) } else { limit };
@@ -1149,7 +1156,8 @@ pub fn render_text(result: &SearchResult) -> String {
             let rule = w.rule.as_deref().map(|r| format!(" [{r}]")).unwrap_or_default();
             out.push_str(&format!("\n{} {} {time}{ago}{tag}{rule}\n", speaker(&w.role), w.block_id));
             if let Some(c) = &w.context {
-                out.push_str(&format!("（前一条 {} {}：{}）\n", speaker(&c.role), c.block_id, c.text));
+                let rule = c.rule.as_deref().map(|r| format!(" [{r}]")).unwrap_or_default();
+                out.push_str(&format!("（前一条 {} {}{rule}：{}）\n", speaker(&c.role), c.block_id, c.text));
             }
             out.push_str(w.excerpt.trim_end());
             out.push('\n');

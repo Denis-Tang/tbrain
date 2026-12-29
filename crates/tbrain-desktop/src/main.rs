@@ -27,6 +27,8 @@ struct ProjectMemoryView {
     index_path: String,
     rules: Vec<LongTermRule>,
     sessions: Vec<SessionIndexEntry>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    damage: String,
 }
 
 fn resolve_cli_exe() -> PathBuf {
@@ -175,6 +177,7 @@ fn build_project_view(cfg: &TbrainConfig, memory: MemoryRules) -> ProjectMemoryV
         index_path: store.index_path().display().to_string(),
         rules: memory.rules,
         sessions: memory.sessions,
+        damage: memory.damage,
     }
 }
 
@@ -322,6 +325,27 @@ fn main() {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn project_memory_payload_includes_damage_when_present() {
+        let mut cfg = TbrainConfig::default();
+        let project = cfg.upsert_project("Example".into(), vec![]);
+        let mut memory = MemoryRules {
+            project,
+            rules: vec![],
+            sessions: vec![],
+            damage: String::new(),
+        };
+        let healthy = serde_json::to_value(build_project_view(&cfg, memory.clone())).unwrap();
+        assert!(healthy.get("damage").is_none());
+
+        memory.damage = "【规则记录有损坏】sessions/broken.md".into();
+        let damaged = serde_json::to_value(build_project_view(&cfg, memory)).unwrap();
+        assert_eq!(damaged["damage"], "【规则记录有损坏】sessions/broken.md");
+        for field in ["project", "memory_dir", "index_path", "rules", "sessions"] {
+            assert_eq!(damaged[field], healthy[field]);
+        }
+    }
 
     #[test]
     fn project_view_lists_rules_read_only_without_repo() {

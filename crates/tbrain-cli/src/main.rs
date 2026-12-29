@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::fmt::Write as _;
 use std::io::{self, Read};
 use std::path::PathBuf;
-use tbrain_core::config::{config_path, load_config, save_config, TbrainConfig};
+use tbrain_core::config::{config_path, load_config, save_config, ProjectConfig, TbrainConfig};
 use tbrain_core::hook::handle_hook;
 use tbrain_core::hosts::{connect_host, disconnect_host, status_all, ALL_HOSTS};
 use tbrain_core::role::role_and_caller;
@@ -269,11 +269,19 @@ fn main() {
 
 fn project_store(cfg: &TbrainConfig, project: &str) -> Result<ProjectStore> {
     let proj = cfg
-        .projects
-        .iter()
-        .find(|p| p.id == project || p.name.eq_ignore_ascii_case(project))
+        .find_project(project)
         .ok_or_else(|| anyhow::anyhow!("未找到项目: {project}"))?;
     Ok(ProjectStore::new(&cfg.memory_root, &proj.id, &proj.name))
+}
+
+fn projects_to_warm<'a>(cfg: &'a TbrainConfig, project: Option<&str>) -> Result<&'a [ProjectConfig]> {
+    match project {
+        Some(project) => cfg
+            .find_project(project)
+            .map(std::slice::from_ref)
+            .ok_or_else(|| anyhow::anyhow!("未找到项目: {project}")),
+        None => Ok(&cfg.projects),
+    }
 }
 
 fn with_usage(
@@ -283,10 +291,7 @@ fn with_usage(
 ) -> Result<()> {
     let mut usage = Usage::start(command);
     let cfg = load_config()?;
-    usage.project = cfg.projects
-        .iter()
-        .find(|p| p.id == project || p.name.eq_ignore_ascii_case(project))
-        .map(|p| p.id.clone());
+    usage.project = cfg.find_project(project).map(|p| p.id.clone());
     let mut output = String::new();
     let result = execute(&cfg, &mut usage, &mut output);
     print!("{output}");
@@ -494,9 +499,7 @@ fn run() -> Result<()> {
         Commands::Inspect { project, json } => {
             let cfg = load_config()?;
             let proj = cfg
-                .projects
-                .iter()
-                .find(|p| p.id == project || p.name.eq_ignore_ascii_case(&project))
+                .find_project(&project)
                 .ok_or_else(|| anyhow::anyhow!("未找到项目: {}", project))?;
             let store = ProjectStore::new(&cfg.memory_root, &proj.id, &proj.name);
             let meta = store.load_index_meta()?;
@@ -681,9 +684,12 @@ fn run() -> Result<()> {
             let memory = resolve_memory_rules(cfg, &project)?;
             usage.set_counts(memory.rules.len(), memory.rules.len());
             if json {
-                let report = serde_json::json!({
+                let mut report = serde_json::json!({
                     "project_id": memory.project.id, "project_name": memory.project.name, "rules": memory.rules,
                 });
+                if !memory.damage.is_empty() {
+                    report["damage"] = Value::String(memory.damage);
+                }
                 writeln!(output, "{}", serde_json::to_string_pretty(&report)?)?;
             } else {
                 output.push_str(&render_rules_text(cfg, &memory));
@@ -717,13 +723,12 @@ fn run() -> Result<()> {
                 }
                 VectorAction::Warm { project } => {
                     let cfg = load_config()?;
+                    let projects = projects_to_warm(&cfg, project.as_deref())?;
                     let embedder = vector::system_embedder().map_err(|why| anyhow::anyhow!(why))?;
-                    if let Some(id) = project.as_deref() {
-                        project_store(&cfg, id)?;
-                    }
-                    for p in cfg.projects.iter().filter(|p| project.as_deref().is_none_or(|id| id == p.id)) {
+                    for p in projects {
                         let started = std::time::Instant::now();
-                        let (messages, added) = tbrain_core::search::warm_vectors(&project_store(&cfg, &p.id)?, &embedder)?;
+                        let store = ProjectStore::new(&cfg.memory_root, &p.id, &p.name);
+                        let (messages, added) = tbrain_core::search::warm_vectors(&store, &embedder)?;
                         println!("{}", serde_json::json!({ "project": p.id, "messages": messages, "embedded": added,
                             "seconds": started.elapsed().as_secs_f32() }));
                     }
@@ -760,6 +765,21 @@ fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vector_warm_selects_the_project_by_id_or_display_name() {
+        let mut cfg = TbrainConfig::default();
+        cfg.upsert_project("First Project".into(), vec![]);
+        cfg.upsert_project("Other Project".into(), vec![]);
+
+        for name in ["first-project", "FIRST PROJECT"] {
+            let selected = projects_to_warm(&cfg, Some(name)).unwrap();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].id, "first-project");
+        }
+        assert_eq!(projects_to_warm(&cfg, None).unwrap().len(), 2);
+        assert!(projects_to_warm(&cfg, Some("FIRST-PROJECT")).is_err());
+    }
 
     #[test]
     fn flag_parses_a_supersede_and_rejects_unknown_ops_or_mixed_evidence() {

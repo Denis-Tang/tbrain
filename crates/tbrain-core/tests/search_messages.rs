@@ -1,4 +1,4 @@
-//! docs/SEARCH.md, cases Q01-Q12.
+//! docs/SEARCH.md, cases Q01-Q13.
 use std::collections::HashSet;
 use tbrain_core::search::{render_text, search_memory, SearchRequest, SearchResult, SearchWindow, SEARCH_JSON_BUDGET};
 use tbrain_core::storage::{parse_flexible_timestamp, LongTermRule, ProjectStore, RetiredRule};
@@ -106,6 +106,7 @@ fn q05_two_characters_apart_are_not_a_word() {
 fn q06_a_rule_title_leads_to_the_words_behind_it() {
     let (_tmp, store) = store_with(&[
         ("a", 1, "user", "以后不要调第三方的东西"),
+        ("a", 1, "assistant", "我会使用离线方案"),
         ("b", 2, "user", "把按钮改成蓝色"),
     ]);
     let mut meta = store.load_index_meta().unwrap();
@@ -136,6 +137,14 @@ fn q06_a_rule_title_leads_to_the_words_behind_it() {
     assert!(ask(&store, "外部接口").hits.is_empty());
     let label = windows(&ask(&store, "第三方"))[0].rule.clone().unwrap();
     assert!(label.contains("已撤销") && label.contains("不是现行要求"), "{label}");
+
+    // An assistant-only match must not bring the retired instruction back as unmarked context.
+    let r = ask(&store, "离线方案");
+    let w = windows(&r)[0];
+    assert_eq!(w.role, "assistant");
+    assert!(w.rule.is_none());
+    assert_eq!(serde_json::to_value(w).unwrap()["context"]["rule"], label);
+    assert!(render_text(&r).contains(&format!("前一条 [USER] U1 [{label}]：以后不要调第三方的东西")));
 }
 
 #[test]
@@ -218,6 +227,21 @@ fn q12_a_word_is_found_wherever_a_long_message_is_cut() {
     for before in 1195..1205 {
         let text = format!("{}库存{}", "好".repeat(before), "的".repeat(100));
         let (_tmp, store) = store_with(&[("a", 1, "user", &text)]);
-        assert_eq!(ask(&store, "库存").user_messages.matched, 1, "{before}");
+        let r = ask(&store, "库存");
+        assert_eq!(r.user_messages.matched, 1, "{before}");
+        assert!(windows(&r)[0].excerpt.contains("库存"), "{before}");
     }
+}
+
+#[test]
+fn q13_preview_titles_do_not_crowd_out_the_users_last_sentence() {
+    let keys: Vec<_> = (1..=24).map(|i| format!("s{i}")).collect();
+    let text = format!("库存同步：{}最终改为每小时。", "背景".repeat(105));
+    let messages: Vec<_> = keys.iter().enumerate()
+        .map(|(i, k)| (k.as_str(), i as u32 + 1, "user", text.as_str())).collect();
+    let (_tmp, store) = store_with(&messages);
+    let r = ask(&store, "库存同步");
+    assert_eq!(r.hits.len(), 12);
+    assert!(r.has_more && !r.unexpanded_sessions.is_empty());
+    assert!(windows(&r).iter().all(|w| w.excerpt == text), "{:?}", windows(&r)[0]);
 }

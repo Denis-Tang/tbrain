@@ -1,6 +1,8 @@
 use chrono::{TimeZone, Utc};
 use std::fs;
+use tbrain_core::read::{list_sessions, ListRequest};
 use tbrain_core::reindex::{reindex, Mode};
+use tbrain_core::search::{search_memory, SearchRequest};
 use tbrain_core::storage::ProjectStore;
 
 #[test]
@@ -114,4 +116,67 @@ fn recreates_only_missing_markdown_index_even_without_rules() {
     assert_eq!(write.backups.len(), 1);
     assert!(write.backups[0].starts_with("state/index_meta.json.bak-"));
     assert_eq!(fs::read(store.index_path()).unwrap(), index);
+}
+
+#[test]
+fn a_lenient_rebuild_keeps_healthy_sessions_searchable_and_listable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ProjectStore::new(tmp.path(), "demo", "Demo");
+    let at = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let healthy = store.get_or_create_session("pi", "healthy", at).unwrap();
+    store
+        .append_message("pi", "healthy", "user", "QueueStore request", at)
+        .unwrap();
+    let corrupt = store.get_or_create_session("pi", "corrupt", at).unwrap();
+    let mut stored = store.load_index_meta().unwrap();
+    assert_eq!(stored.sessions.len(), 2);
+    fs::write(store.root.join(&corrupt.session_rel_path), [0xff, 0xfe]).unwrap();
+    let stale = store.root.join("state/index.stale");
+    fs::write(&stale, "").unwrap();
+
+    let meta = store.load_index_meta().unwrap();
+    assert_eq!(meta.sessions.len(), 1);
+    assert_eq!(meta.sessions[0].session_id, healthy.session_id);
+    assert_eq!(meta.damaged.len(), 1);
+    assert_eq!(
+        meta.damaged[0].file,
+        corrupt.session_rel_path.replace('\\', "/")
+    );
+    assert!(meta.damaged[0].whole_file);
+
+    let assert_healthy_session = || {
+        let result = search_memory(
+            &store,
+            &SearchRequest {
+                query: "QueueStore".into(),
+                vector: "off".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].session_id, healthy.session_id);
+        let listed = list_sessions(
+            &store,
+            &ListRequest {
+                with_preview: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(listed.sessions.len(), 1);
+        assert_eq!(listed.sessions[0].session_id, healthy.session_id);
+        assert_eq!(
+            listed.sessions[0].user_preview.as_deref(),
+            Some("QueueStore request")
+        );
+    };
+    assert_healthy_session();
+
+    // An earlier lenient rebuild could record damage and leave the damaged session indexed.
+    stored.damaged = meta.damaged;
+    store.write_index_and_meta(&stored).unwrap();
+    assert!(!stale.exists());
+    assert_eq!(store.load_index_meta().unwrap().damaged, stored.damaged);
+    assert_healthy_session();
 }

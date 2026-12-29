@@ -200,6 +200,12 @@ pub fn slugify_project_id(name: &str) -> String {
 }
 
 impl TbrainConfig {
+    pub fn find_project(&self, id_or_name: &str) -> Option<&ProjectConfig> {
+        self.projects
+            .iter()
+            .find(|p| p.id == id_or_name || p.name.eq_ignore_ascii_case(id_or_name))
+    }
+
     pub fn resolve_project_for_cwd(&self, cwd: &str) -> Option<&ProjectConfig> {
         let target = normalize_path_key(cwd);
         if target.is_empty() {
@@ -248,10 +254,6 @@ impl TbrainConfig {
             }
         }
         same_repo
-    }
-
-    pub fn project_memory_dir(&self, project_id: &str) -> PathBuf {
-        self.memory_root.join(project_id)
     }
 
     pub fn upsert_project(&mut self, name: String, paths: Vec<String>) -> ProjectConfig {

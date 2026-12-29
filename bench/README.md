@@ -44,6 +44,10 @@ python bench/bench_longmemeval.py --tbrain-exe <tbrain.exe> --data D:/data/longm
 
 ## 不调模型的检索检查
 
+复现[首屏证据实验](../docs/SEARCH.md#首屏证据实验2026-12-25)：用同一批已写入的 LongMemEval_S 快照，给 `bench_temporal_retrieval.py` 传入 `--only-cached --k 1 5 12 --search base=<基线程序> --search new=<候选程序>`，另按下方说明提供数据、输出目录和与快照一致的 `--ingest-exe`（本轮写入程序 SHA-256 前缀 `7d28197d34570dec`）。使用空的 `TBRAIN_VECTOR_MODEL_DIR` 目录、不提供模型。`max(k)` 决定首屏会话数；比较时必须一致。
+
+`user_full_pass / user_full_n`：只评证据会话内有 `has_answer` 用户消息的题。所有这些消息都须在首屏以用户身份、正确会话和块号、不截断且正文一致的形式出现。只出现标题、助手转述、上下文引用或局部摘录不算。逐题 `user_full` 未标注时省略，不计成答对或答错。
+
 改检索或时间线之后，先用这两个脚本免费比对，再决定要不要花钱跑端到端评测。两者都不调用模型，都只读已写入的快照，跑完核对快照没被改动。
 
 - `bench_temporal_retrieval.py`：LongMemEval 每题的历史经真实 hook 写入一次（缓存在 `--out`，按写入用的二进制区分），然后用题面作查询、`TBRAIN_NOW` 设为提问日期，比较各个二进制把证据会话排在第几：`any@k`（前 k 名至少有一场证据会话）、`all@k`、MRR，并列出两个二进制之间结果不同的题。`--only-cached` 只评已写入的题，可以和正在写入的任务并行。
@@ -60,6 +64,50 @@ python bench/bench_longmemeval.py --tbrain-exe <tbrain.exe> --data D:/data/longm
 置顶的损失来自两类题：证据分布在几个时间点（"比几个月前好多少"），以及时间词说的是要做事的时间（"今晚推荐个纪录片"）。题面直接当查询时，证据会话进前 5 的比例本来就有 97%，检索不是 LongMemEval 的主要瓶颈。LoCoMo 60 道可核对的时间题里，答案日期直接出现在前 3 个命中中的从 8 题增加到 13 题，没有题变少；样本小，只说明方向。
 
 评测用的数据时间没有时区，按 UTC 写入，所以 `TbrainCLI` 统一设置 `TBRAIN_TZ=UTC`；LongMemEval 的读者调用 `tbrain` 时 `TBRAIN_NOW` 设为该题的提问时间，"两周前"按提问那天换算。
+
+## 档案导航与自主调查（调用模型）
+
+后续 [独立提案、强制补查与用户时间线对照](../docs/NAVIGATION_STUDY.md) 记录了隔离方式、两套判分和复现命令。
+
+`bench_navigation.py` 是研究入口，不改变正式搜索。依赖本机 Pi 登录和 `bench/subscription` 分支（本次 `a3bbe50`）的 `bench_subscription.PiChat`；若该模块不在当前分支，将其 `bench` 目录加入 `PYTHONPATH`。使用公开数据的封存快照，不要传私人会话。输出另建本地目录，变更快照、依赖或模型时不要复用旧目录。
+
+```powershell
+$env:PYTHONPATH = 'D:/TbrainBench/bench-wt/bench'
+$common = @('--data','D:/TbrainBench/longmemeval/longmemeval_s_cleaned.json','--snapshots','D:/TbrainBench/retrieval','--exe','target/release/tbrain.exe','--workers','5')
+python -B bench/bench_navigation.py @common --out D:/TbrainBench/nav-question
+python -B bench/bench_navigation.py @common --planned --out D:/TbrainBench/nav-planned
+```
+
+2026-12-25，LongMemEval_S 两批不重叠的 36 题（每批时间 12、跨会话 10、更新 8、不可答 6）。第一批题面首搜，第二批由独立模型会话拟定同题三组共用的首搜词。工具返回累计上限 24,000 字符，每次最多 16,000；首搜后可自主追加两次查找、浏览或打开原件。检索禁用向量。回答、规划和按题型判分均为 `gpt-5.6-luna`、thinking off，独立重置会话，裁判不看分组；同题同答共用一次判决。每题每组一次，216 个非空回答、204 个不同题答对。两个样本不同，不能用轮间差异推断拟词收益。
+
+| 搜索呈现组合 | 题面首搜 | 拟词首搜 | 合计 | 主动追加调查 | 平均模型 tokens | 首搜 p95 |
+|---|---:|---:|---:|---:|---:|---:|
+| 当前文本输出，缩短引用编号 | 26/36 | 27/36 | 53/72 | 6/72 | 4,185 | 110 ms |
+| 目录优先：20 场、每场 1 窗、160 字 | 20/36 | 26/36 | 46/72 | 17/72 | 3,176 | 94 ms |
+| 混合：12 场、每场最多 3 窗、540 字，首搜索页另取最多 3 场相邻用户原话 | 25/36 | 30/36 | 55/72 | 5/72 | 4,467 | 141 ms |
+
+Token 为回答链累计模型用量（含缓存及分摊到各组的拟词，不含裁判）；首搜计时含 CLI 调用和混合组内置读取，不含三组共同的会话编号准备。上限相同不等于实际证据量相同。三组是策略组合，不能单独归因于标题、截断或自动展开。
+
+混合对当前 6 胜 4 负 62 平，双侧精确 McNemar p=0.754；目录对当前 9 胜 16 负 47 平，p=0.230。在当前答对而目录答错的 16 题中，15 题目录组未追加查询。按记录的检索词回放这 15 题，14 题当前首屏包含全部标注用户消息全文、目录未包含（折叠空白后比对，不代表答案必须依赖全文）。优先研究模型如何判断证据不足，不改变默认检索。仅为单模型小样本探索，非全量成绩。
+
+## 编程交接与后文核对（实验，不改产品）
+
+`bench_handoff.py` 用真实 CLI 导入合成档案，比较排序原文、同文件最新记录、后续用户消息和代码变化提示。`--stress` 测换话题、连续改口与缺证；`--bridge` 复用压力题并补回助手问句。`--prepare` 只生成输入，不调用回答模型。见[复现命令、成本和反例](../docs/research/2026-12-25-handoff.md)。
+
+## 确定性日期工具（实验，不改产品）
+
+[实验结果与限制](../docs/DATE_TOOL_STUDY.md)。复用上节 `$common`、PiChat CLI 适配器和模型订阅；命令只用终端与 RPC，不启动桌面前端。除单元测试和最后一条离线核对外均消耗模型额度。目录请另选；原配置中断后可在同目录续跑，不能同时启动两个写入者。
+
+```powershell
+python -B bench/test_date_tools.py
+python -B bench/bench_navigation.py @common --date-tools --out D:/TbrainBench/date-main
+python -B bench/bench_nav_review.py @common --run D:/TbrainBench/date-main --out D:/TbrainBench/date-audit
+python -B bench/bench_date_cases.py --out D:/TbrainBench/date-cases
+python -B bench/bench_date_cases.py --forced --out D:/TbrainBench/date-forced
+python -B bench/bench_gap_audit.py D:/TbrainBench/date-main/scores.json
+```
+
+`bench_gap_audit.py` 逐行输出可比对的日期与数值；`stated != elapsed` 只表示发现潜在算术矛盾，不写回、不自动判错。
 
 ## 和宿主记录对账（不调模型）
 

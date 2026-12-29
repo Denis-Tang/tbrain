@@ -63,8 +63,32 @@ fn read_json_or_empty(path: &Path) -> Result<Value> {
 }
 
 fn is_tbrain_hook_entry(entry: &Value) -> bool {
-    let s = entry.to_string().to_ascii_lowercase();
-    s.contains("tbrain") && s.contains("hook")
+    match entry.get("hooks").and_then(Value::as_array) {
+        Some(group) => group.iter().any(is_tbrain_hook_command),
+        None => is_tbrain_hook_command(entry),
+    }
+}
+
+fn is_tbrain_hook_command(entry: &Value) -> bool {
+    ["command", "commandWindows"]
+        .into_iter()
+        .filter_map(|key| entry.get(key).and_then(Value::as_str))
+        .any(|command| {
+            let command = command.trim_start();
+            let command = command.strip_prefix('&').unwrap_or(command).trim_start();
+            let invocation = if let Some(quoted) = command.strip_prefix('"') {
+                quoted.split_once('"')
+            } else if let Some(quoted) = command.strip_prefix('\'') {
+                quoted.split_once('\'')
+            } else {
+                command.split_once(char::is_whitespace)
+            };
+            invocation.is_some_and(|(path, args)| {
+                let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                name.to_ascii_lowercase().contains("tbrain")
+                    && args.split_whitespace().next().is_some_and(|arg| arg.eq_ignore_ascii_case("hook"))
+            })
+        })
 }
 
 pub fn normalize_host_name(raw: &str) -> Result<&'static str> {
@@ -410,24 +434,7 @@ pub fn connect_host(host: &str, exe_path: &Path) -> Result<HostActionResult> {
             let path = home.join(".codex").join("hooks.json");
             backup_if_exists(&path)?;
             let mut root = read_json_or_empty(&path)?;
-            strip_tbrain_hooks_from_json(&mut root);
-            let hooks = ensure_hooks_obj(&mut root);
-            for (ev_name, ev_arg) in [
-                ("SessionStart", "session_start"),
-                ("UserPromptSubmit", "user_prompt"),
-                ("Stop", "stop"),
-            ] {
-                let cmd = format!("\"{}\" hook --host codex --event {}", exe_str, ev_arg);
-                let cmd_win = format!("& \"{}\" hook --host codex --event {}", exe_str, ev_arg);
-                push_hook_group(hooks, ev_name, json!({
-                    "hooks": [{
-                        "type": "command",
-                        "command": cmd,
-                        "commandWindows": cmd_win,
-                        "timeout": 8
-                    }]
-                }));
-            }
+            apply_codex_tbrain_hooks(&mut root, &exe_str);
             atomic_write(&path, serde_json::to_string_pretty(&root)?.as_bytes())?;
             Ok(HostActionResult {
                 host: h.into(),
@@ -673,18 +680,46 @@ fn push_hook_group(hooks: &mut serde_json::Map<String, Value>, event_name: &str,
     }
 }
 
+fn apply_codex_tbrain_hooks(root: &mut Value, exe_str: &str) {
+    strip_tbrain_hooks_from_json(root);
+    let hooks = ensure_hooks_obj(root);
+    for (event, arg) in [
+        ("SessionStart", "session_start"),
+        ("UserPromptSubmit", "user_prompt"),
+        ("Stop", "stop"),
+    ] {
+        let command = format!("\"{exe_str}\" hook --host codex --event {arg}");
+        let command_windows = format!("& \"{exe_str}\" hook --host codex --event {arg}");
+        push_hook_group(hooks, event, json!({
+            "hooks": [{
+                "type": "command",
+                "command": command,
+                "commandWindows": command_windows,
+                "timeout": 8
+            }]
+        }));
+    }
+}
+
 fn strip_tbrain_hooks_from_json(root: &mut Value) -> usize {
     let Some(hooks) = root.get_mut("hooks").and_then(|v| v.as_object_mut()) else {
         return 0;
     };
     let mut removed = 0usize;
-    let keys: Vec<String> = hooks.keys().cloned().collect();
-    for k in keys {
-        if let Some(list) = hooks.get_mut(&k).and_then(|v| v.as_array_mut()) {
-            let before = list.len();
-            list.retain(|entry| !is_tbrain_hook_entry(entry));
-            removed += before - list.len();
-        }
+    for list in hooks.values_mut().filter_map(Value::as_array_mut) {
+        list.retain_mut(|entry| {
+            if let Some(group) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
+                let before = group.len();
+                group.retain(|handler| !is_tbrain_hook_command(handler));
+                removed += before - group.len();
+                before == 0 || !group.is_empty()
+            } else if is_tbrain_hook_command(entry) {
+                removed += 1;
+                false
+            } else {
+                true
+            }
+        });
     }
     removed
 }
@@ -821,27 +856,22 @@ fn agy_schema_errors(root: &Value) -> Vec<String> {
 }
 
 fn strip_tbrain_block_from_dsh_yaml(raw: &str) -> String {
-    let mut out = Vec::new();
-    let mut skipping = false;
-    for line in raw.lines() {
-        if line.trim() == "# >>> tbrain-v2-hook >>>" {
-            skipping = true;
-            continue;
+    let mut out = String::with_capacity(raw.len());
+    let mut start = None;
+    for line in raw.split_inclusive('\n') {
+        match line.trim() {
+            "# >>> tbrain-v2-hook >>>" => start = Some(out.len()),
+            "# <<< tbrain-v2-hook <<<" => {
+                if let Some(start) = start.take() {
+                    out.truncate(start);
+                    continue;
+                }
+            }
+            _ => {}
         }
-        if line.trim() == "# <<< tbrain-v2-hook <<<" {
-            skipping = false;
-            continue;
-        }
-        if !skipping {
-            out.push(line);
-        }
+        out.push_str(line);
     }
-    let joined = out.join("\n");
-    if joined.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", joined.trim_end())
-    }
+    out
 }
 
 #[cfg(test)]
@@ -940,6 +970,46 @@ mod tests {
         let arr = doc["hooks"]["SessionStart"].as_array().unwrap();
         assert_eq!(arr.len(), 1);
         assert!(arr[0].to_string().contains("orca"));
+    }
+
+    #[test]
+    fn codex_disconnect_and_reconnect_preserve_other_commands_in_a_shared_group() {
+        let orca = json!({"type": "command", "command": "C:/Tbrain/tools/orca-hook.cmd", "timeout": 10});
+        let group_with_orca = json!({"matcher": "*", "hooks": [orca]});
+        let mut doc = json!({
+            "hooks": {
+                "SessionStart": [
+                    {
+                        "matcher": "*",
+                        "hooks": [
+                            {"type": "command", "command": "\"C:/old/tbrain.exe\" hook --host codex --event session_start"},
+                            orca
+                        ]
+                    },
+                    {"type": "command", "commandWindows": "& \"C:/old/tbrain.exe\" hook --host codex --event session_start"}
+                ]
+            }
+        });
+        assert_eq!(strip_tbrain_hooks_from_json(&mut doc), 2);
+        assert_eq!(doc["hooks"]["SessionStart"], json!([group_with_orca]));
+
+        apply_codex_tbrain_hooks(&mut doc, "C:/new/tbrain.exe");
+        assert_eq!(doc["hooks"]["SessionStart"][0], group_with_orca);
+        assert_eq!(doc["hooks"]["SessionStart"][1]["hooks"][0]["command"],
+            "\"C:/new/tbrain.exe\" hook --host codex --event session_start");
+        let connected = doc.clone();
+        apply_codex_tbrain_hooks(&mut doc, "C:/new/tbrain.exe");
+        assert_eq!(doc, connected);
+    }
+
+    #[test]
+    fn dsh_strip_preserves_an_unclosed_block_and_the_rest_of_the_file() {
+        let unclosed = "# >>> tbrain-v2-hook >>>\r\n- insert:\r\n    - id: orca";
+        let before = "- insert:\r\n    - id: other\r\n";
+        let closed = "# >>> tbrain-v2-hook >>>\r\n- insert:\r\n    - id: tbrain-v2-hook\r\n# <<< tbrain-v2-hook <<<\r\n";
+        let expected = format!("{before}{unclosed}");
+        assert_eq!(strip_tbrain_block_from_dsh_yaml(&expected), expected);
+        assert_eq!(strip_tbrain_block_from_dsh_yaml(&format!("{before}{closed}{unclosed}")), expected);
     }
 
     #[test]

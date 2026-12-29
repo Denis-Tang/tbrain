@@ -13,20 +13,15 @@ pub struct MemoryRules {
     pub project: ProjectConfig,
     pub rules: Vec<LongTermRule>,
     pub sessions: Vec<SessionIndexEntry>,
-    /// Empty unless decisions could not be read (docs/MEMORY_RULES.md §4).
+    /// Empty unless the index records damage to sessions or decisions.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub damage: String,
 }
 
-fn memory_project<'a>(cfg: &'a TbrainConfig, project_id: &str) -> Result<&'a ProjectConfig> {
-    cfg.projects
-        .iter()
-        .find(|p| p.id == project_id || p.name.eq_ignore_ascii_case(project_id))
-        .ok_or_else(|| anyhow!("未找到项目: {project_id}"))
-}
-
 pub fn resolve_memory_rules(cfg: &TbrainConfig, project_id: &str) -> Result<MemoryRules> {
-    let project = memory_project(cfg, project_id)?;
+    let project = cfg
+        .find_project(project_id)
+        .ok_or_else(|| anyhow!("未找到项目: {project_id}"))?;
     let store = ProjectStore::new(&cfg.memory_root, &project.id, &project.name);
     let meta = store.load_index_meta()?;
     Ok(MemoryRules { project: project.clone(), damage: damage_note(&meta), rules: meta.rules, sessions: meta.sessions })

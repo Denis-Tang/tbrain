@@ -730,6 +730,79 @@ fn completing_an_index_does_not_revive_what_it_lists_as_retired() {
 }
 
 #[test]
+fn reindex_write_keeps_a_retirement_whose_decision_was_removed() {
+    let fx = fixture();
+    fx.say("a", "禁止使用外部 API。");
+    fx.add("a", "禁止使用外部 API", "禁止外部 API", RuleLevel::Constraint);
+    fx.say("b", "外部 API 可以用了。");
+    fx.retire("b", "R1", 1, "外部 API 可以用了").unwrap();
+    let before = fx.store.load_index_meta().unwrap();
+    assert_eq!(before.retired_rules.len(), 1);
+    let path = fx.store.root.join(session_path(&fx, "b"));
+    let raw = fs::read_to_string(&path).unwrap();
+    let without_revoke: String = raw.split_inclusive('\n')
+        .filter(|line| !line.starts_with("- [DECISION] ")).collect();
+    assert_ne!(raw, without_revoke);
+    fs::write(path, without_revoke).unwrap();
+
+    let report = reindex(&fx.store, Mode::Write).unwrap();
+    assert_eq!(report.decisions, ["add R1"]);
+    let after = fx.store.load_index_meta().unwrap();
+    assert!(after.rules.is_empty());
+    assert_eq!(after.retired_rules, before.retired_rules);
+}
+
+#[test]
+fn sessions_with_missing_or_duplicate_ids_cannot_add_rules() {
+    let fx = fixture();
+    fx.say("a", "禁止使用外部 API。");
+    let rule = fx.add("a", "禁止使用外部 API", "禁止外部 API", RuleLevel::Constraint);
+    let source = session_path(&fx, "a");
+    let raw = fs::read_to_string(fx.store.root.join(&source)).unwrap();
+    let duplicate = raw.replace(r#""id":"R1""#, r#""id":"R91""#);
+    assert_ne!(duplicate, raw);
+    let missing_id: String = raw.replace(r#""id":"R1""#, r#""id":"R92""#)
+        .split_inclusive('\n').filter(|line| !line.starts_with("- session_id: ")).collect();
+    let duplicate_path = "sessions/2026-12/duplicate.md";
+    let missing_id_path = "sessions/2026-12/missing-id.md";
+    fs::write(fx.store.root.join(duplicate_path), duplicate).unwrap();
+    fs::write(fx.store.root.join(missing_id_path), missing_id).unwrap();
+
+    let report = reindex(&fx.store, Mode::Write).unwrap();
+    assert_eq!(report.decisions, ["add R1"]);
+    let meta = fx.store.load_index_meta().unwrap();
+    assert_eq!(meta.rules, [rule]);
+    assert_eq!(meta.sessions.len(), 1);
+    assert_eq!(meta.sessions[0].raw_rel_path, source);
+    assert_eq!(meta.damaged.len(), 2);
+    for path in [duplicate_path, missing_id_path] {
+        assert!(meta.damaged.iter().any(|d| d.whole_file && d.file == path));
+    }
+}
+
+#[test]
+fn a_moved_session_is_replayed_only_once_when_two_copies_exist() {
+    let fx = fixture();
+    fx.say("a", "禁止使用外部 API。");
+    fx.add("a", "禁止使用外部 API", "禁止外部 API", RuleLevel::Constraint);
+    let original = fx.store.root.join(session_path(&fx, "a"));
+    let copies = ["sessions/2026-12/moved-a.md", "sessions/2026-12/moved-b.md"];
+    fs::rename(&original, fx.store.root.join(copies[0])).unwrap();
+    fs::copy(fx.store.root.join(copies[0]), fx.store.root.join(copies[1])).unwrap();
+
+    let report = reindex(&fx.store, Mode::Write).unwrap();
+    assert_eq!(report.decisions, ["add R1"]);
+    let meta = fx.store.load_index_meta().unwrap();
+    assert_eq!(meta.sessions.len(), 1);
+    assert_eq!(meta.damaged.len(), 1);
+    let accepted = meta.sessions[0].raw_rel_path.as_str();
+    let rejected = meta.damaged[0].file.as_str();
+    assert!(meta.damaged[0].whole_file);
+    assert!(copies.contains(&accepted) && copies.contains(&rejected));
+    assert_ne!(accepted, rejected);
+}
+
+#[test]
 fn an_id_given_out_twice_keeps_the_new_rule_and_says_so() {
     let fx = fixture();
     fx.say("a", "以后禁止外部 API。");

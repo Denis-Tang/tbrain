@@ -19,7 +19,7 @@ pub fn message_kind(message: &str) -> &'static str {
         || message.starts_with("找不到")
         || message.starts_with("记忆文件不存在:")
         || message.starts_with("指定版本与角色中找不到块:")
-        || message.starts_with("当前待合并变更中找不到")
+        || message.starts_with("指定角色中找不到块:")
     {
         "not_found"
     } else if message.starts_with("无效的")
@@ -284,6 +284,11 @@ impl fmt::Display for UsageSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifies_a_missing_role_block_as_not_found() {
+        assert_eq!(message_kind("指定角色中找不到块: U6"), "not_found");
+    }
 
     #[test]
     fn usage_is_optional_and_appends_json_lines() {

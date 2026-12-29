@@ -1,7 +1,7 @@
 //! docs/VECTOR.md: the vector fallback answers only when the words of the query are not in the memory.
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use tbrain_core::search::{search_memory, SearchRequest, SearchResult};
+use tbrain_core::search::{search_memory, warm_vectors, SearchRequest, SearchResult};
 use tbrain_core::storage::{parse_flexible_timestamp, ProjectStore};
 use tbrain_core::vector::{Embed, EmbedderRef};
 
@@ -209,7 +209,8 @@ fn sessions_in_a_wide_time_window_are_ranked_by_meaning_and_open_on_the_match() 
 fn a_message_found_by_meaning_is_not_repeated_on_a_later_page() {
     let (_tmp, store) = store_with("once", &[
         ("a", "Miso miso miso eats."),
-        ("b", "The login page timed out, says Miso."),
+        ("b", "The login page timed out."),
+        ("c", "Miso sleeps."),
     ]);
     let (_, e) = embedder(false);
     let mut seen = Vec::new();
@@ -217,10 +218,30 @@ fn a_message_found_by_meaning_is_not_repeated_on_a_later_page() {
         let r = search_memory(&store, &SearchRequest {
             query: "登录 超时 Miso".into(), limit: 1, max_windows: 1, page, embedder: Some(e.clone()), ..Default::default()
         }).unwrap();
+        if page == 1 {
+            assert!(r.has_more);
+            assert!(r.hits.iter().flat_map(|h| &h.windows).any(|w| {
+                w.by_meaning && w.excerpt == "The login page timed out."
+            }), "{:?}", lines(&r));
+        } else {
+            assert!(r.hits.iter().flat_map(|h| &h.windows).all(|w| !w.by_meaning));
+        }
         seen.extend(r.hits.iter().flat_map(|h| h.windows.iter().map(|w| (h.session_id.clone(), w.block_id.clone()))));
     }
     let distinct: std::collections::HashSet<_> = seen.iter().collect();
-    assert_eq!((seen.len(), distinct.len()), (2, 2), "{seen:?}");
+    assert_eq!((seen.len(), distinct.len()), (3, 3), "{seen:?}");
+}
+
+#[test]
+fn warmed_message_vectors_are_reused_by_search() {
+    let (_tmp, store) = english_memory("warm");
+    let (calls, e) = embedder(false);
+    assert_eq!(warm_vectors(&store, &e).unwrap(), (4, 4));
+    assert_eq!(warm_vectors(&store, &e).unwrap(), (4, 0));
+    assert_eq!(calls.texts.load(Ordering::SeqCst), 4);
+    let result = search(&store, "登录 超时", Some(e), "auto");
+    assert!(result.hits[0].windows[0].by_meaning);
+    assert_eq!(calls.texts.load(Ordering::SeqCst), 5);
 }
 
 #[test]

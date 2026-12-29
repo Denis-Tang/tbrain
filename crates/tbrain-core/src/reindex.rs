@@ -29,6 +29,12 @@ pub struct Report {
 pub(crate) fn rebuild(store: &ProjectStore, mut meta: IndexMeta) -> Result<IndexMeta> {
     let mut report = Report { mode: Mode::Write, decisions: vec![], differences: vec![], backups: vec![] };
     let decisions = scan(store, &mut meta, &mut report, true)?;
+    let known = seed_lost_retirements(&meta, &decisions);
+    project(&decisions, known, &mut meta, &mut report);
+    Ok(meta)
+}
+
+fn seed_lost_retirements(meta: &IndexMeta, decisions: &[Decision]) -> IndexMeta {
     // Seed only lost retirements. Preloading a recorded replacement would skip the old
     // version and its repeats, which 2.7 did not copy into the replacement.
     let recorded: BTreeSet<_> = decisions.iter().filter_map(|d| match &d.action {
@@ -38,9 +44,7 @@ pub(crate) fn rebuild(store: &ProjectStore, mut meta: IndexMeta) -> Result<Index
     }).collect();
     let retired_rules = meta.retired_rules.iter()
         .filter(|r| !recorded.contains(&(&r.id, r.version, &r.retired_at))).cloned().collect();
-    let known = IndexMeta { retired_rules, ..Default::default() };
-    project(&decisions, known, &mut meta, &mut report);
-    Ok(meta)
+    IndexMeta { retired_rules, ..Default::default() }
 }
 
 /// Every session file on disk, in or out of the index. `lenient` passes over folders that cannot
@@ -96,15 +100,21 @@ fn scan(store: &ProjectStore, meta: &mut IndexMeta, report: &mut Report, lenient
             }
             session => session.with_context(|| file.clone())?,
         };
-        read_lines(&file, &mut session.change_lines.iter().map(String::as_str), &mut damaged)?;
         // Without an ID of its own a session cannot be listed: a copy, or a header edited away.
-        let known = indexed.get(&session.session_id);
-        if session.session_id.is_empty() || known.is_some_and(|(other, _)| *other != file && store.root.join(other).is_file()) {
+        let known = indexed.get_mut(&session.session_id);
+        let duplicate = known.as_ref().is_some_and(|(other, _)| {
+            *other != file && store.root.join(other).is_file()
+        });
+        if session.session_id.is_empty() || duplicate {
             damaged.push(Damage { file, rules: Vec::new(), whole_file: true });
-        } else if let Some((_, i)) = known {
+            continue;
+        }
+        read_lines(&file, &mut session.change_lines.iter().map(String::as_str), &mut damaged)?;
+        if let Some((indexed_path, i)) = known {
             let entry = &mut meta.sessions[*i];
-            if entry.raw_rel_path.replace('\\', "/") != file {
+            if *indexed_path != file {
                 report.differences.push(format!("会话文件已挪动 {}", session.session_id));
+                indexed_path.clone_from(&file);
                 entry.raw_rel_path = file;
             }
             if is_default_session_title(&entry.title) && !is_default_session_title(&session.title) {
@@ -117,7 +127,13 @@ fn scan(store: &ProjectStore, meta: &mut IndexMeta, report: &mut Report, lenient
             meta.sessions.push(session.index_entry(file));
         }
     }
+    let damaged_files: BTreeSet<_> = damaged.iter()
+        .filter(|d| d.whole_file).map(|d| d.file.as_str()).collect();
     meta.sessions.retain(|s| {
+        if !damaged_files.is_empty() && damaged_files.contains(s.raw_rel_path.replace('\\', "/").as_str()) {
+            report.differences.push(format!("会话文件无法索引 {}", s.session_id));
+            return false;
+        }
         let kept = store.root.join(&s.raw_rel_path).is_file();
         if !kept {
             report.differences.push(format!("会话文件已不在 {}", s.session_id));
@@ -219,7 +235,8 @@ pub fn reindex(store: &ProjectStore, mode: Mode) -> Result<Report> {
         IndexMeta::default()
     };
     let decisions = scan(store, &mut meta, &mut report, false)?;
-    project(&decisions, IndexMeta::default(), &mut meta, &mut report);
+    let known = seed_lost_retirements(&meta, &decisions);
+    project(&decisions, known, &mut meta, &mut report);
     if store.stale_path().try_exists()? {
         report.differences.push("索引更新未完成".into());
     }

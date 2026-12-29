@@ -90,9 +90,7 @@ fn apply_request(cfg: &TbrainConfig, req: &RuleRequest, written: &mut bool) -> R
         bail!("当前进程标记为子任务（TBRAIN_ROLE/TBRAIN_IGNORE），不能修改项目规则");
     }
     let project = cfg
-        .projects
-        .iter()
-        .find(|p| p.id == req.project_id || p.name.eq_ignore_ascii_case(&req.project_id))
+        .find_project(&req.project_id)
         .ok_or_else(|| anyhow!("未找到项目: {}", req.project_id))?;
     let store = ProjectStore::new(&cfg.memory_root, &project.id, &project.name);
     let _guard = store.lock()?;

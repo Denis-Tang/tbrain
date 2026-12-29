@@ -79,6 +79,16 @@ def iso(raw: str) -> str:
     return stamp.replace(tzinfo=timezone.utc).isoformat()
 
 
+def stored_turns(turns):
+    """The store skips empty messages and exact repeats of the previous block."""
+    last = None
+    for turn in turns:
+        text = (turn.get("content") or "").strip()
+        if text and (turn["role"], text) != last:
+            last = (turn["role"], text)
+            yield turn, text
+
+
 def ingest(item: dict, qdir: Path, exe: Path, bin_sha: str) -> Path:
     """Feed the question's haystack through the hook; returns the memory root. Cached per binary."""
     snap = qdir / "snapshot"
@@ -99,12 +109,7 @@ def ingest(item: dict, qdir: Path, exe: Path, bin_sha: str) -> Path:
         at = iso(date)
         session = f"lme-{n:03d}-{sid}"[:120]
         tb.hook("session_start", {"session_id": session, "cwd": str(tb.work_dir), "timestamp": at})
-        last = None
-        for turn in turns:
-            text = (turn.get("content") or "").strip()
-            if not text or (turn["role"], text) == last:
-                continue  # the store skips an exact repeat of the previous block
-            last = (turn["role"], text)
+        for turn, text in stored_turns(turns):
             if turn["role"] == "user":
                 tb.hook("user_prompt", {"session_id": session, "cwd": str(tb.work_dir), "prompt": text, "timestamp": at})
                 expected_user += 1

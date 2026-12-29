@@ -275,6 +275,27 @@ impl VectorCache {
         query: Option<&str>,
         max_new: usize,
     ) -> Result<Lookup> {
+        let (query, skipped) = self.fill_entries(embedder, texts, query, max_new)?;
+        Ok(Lookup {
+            vectors: texts.iter().map(|t| self.vectors.get(&key(t)).cloned()).collect(),
+            query,
+            skipped,
+        })
+    }
+
+    /// Populates the cache without gathering the resulting vectors.
+    pub(crate) fn warm_entries(&mut self, embedder: &dyn Embed, texts: &[&str]) -> Result<()> {
+        self.fill_entries(embedder, texts, None, usize::MAX)?;
+        Ok(())
+    }
+
+    fn fill_entries(
+        &mut self,
+        embedder: &dyn Embed,
+        texts: &[&str],
+        query: Option<&str>,
+        max_new: usize,
+    ) -> Result<(Option<Vec<f32>>, usize)> {
         let mut missing: Vec<String> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut skipped = 0;
@@ -317,11 +338,7 @@ impl VectorCache {
             }
             pending.clear();
         }
-        Ok(Lookup {
-            vectors: texts.iter().map(|t| self.vectors.get(&key(t)).cloned()).collect(),
-            query: query_vec,
-            skipped,
-        })
+        Ok((query_vec, skipped))
     }
 
     /// Atomic replace; a concurrent writer can only make the other's additions recomputed later.

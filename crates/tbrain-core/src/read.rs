@@ -1,8 +1,12 @@
 //! Listing sessions and reading their words as stored.
-use crate::storage::{is_safe_relative_path, parse_session_markdown, transcript_layout, ProjectStore, SessionIndexEntry};
+use crate::storage::{
+    is_safe_relative_path, parse_session_markdown, parse_session_with_spans, IndexMeta,
+    ProjectStore, SessionIndexEntry,
+};
 use anyhow::{bail, Result};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
+use std::cell::OnceCell;
 use std::fs;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -180,10 +184,11 @@ pub(crate) fn speaker_tag(role: &str) -> &'static str {
     }
 }
 
-fn resolve_target(
+fn resolve_target<'a>(
     store: &ProjectStore,
     target: &str,
-) -> Result<(String, Option<SessionIndexEntry>)> {
+    snapshot: &'a OnceCell<Result<IndexMeta>>,
+) -> Result<(String, Option<&'a SessionIndexEntry>)> {
     if !is_safe_relative_path(target) {
         bail!("无效的读取目标: {target}");
     }
@@ -194,7 +199,9 @@ fn resolve_target(
     if target.contains('/') && !explicit {
         bail!("无效的会话路径: {target}");
     }
-    let sessions = store.load_index_meta()?.sessions;
+    let meta = snapshot.get_or_init(|| store.load_index_meta()).as_ref()
+        .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+    let sessions = &meta.sessions;
     let mut entry = sessions.iter().find(|s| {
         if explicit { session_path(s) == target } else { s.session_id == target }
     });
@@ -204,7 +211,7 @@ fn resolve_target(
         && target.ends_with(".md")
         && !(explicit && store.root.join(target).is_file());
     if stem_fallback {
-        entry = unique_session_by_stem(&sessions, target)?;
+        entry = unique_session_by_stem(sessions, target)?;
     }
     let path = if explicit && !stem_fallback {
         target.to_string()
@@ -213,7 +220,7 @@ fn resolve_target(
     } else {
         bail!("找不到会话: {target}");
     };
-    Ok((path, entry.cloned()))
+    Ok((path, entry))
 }
 
 fn unique_session_by_stem<'a>(
@@ -247,8 +254,16 @@ fn unique_session_by_stem<'a>(
 }
 
 pub fn read_memory(store: &ProjectStore, request: &ReadRequest) -> Result<ReadResult> {
+    read_memory_with_snapshot(store, request, &OnceCell::new())
+}
+
+fn read_memory_with_snapshot(
+    store: &ProjectStore,
+    request: &ReadRequest,
+    snapshot: &OnceCell<Result<IndexMeta>>,
+) -> Result<ReadResult> {
     validate_role(&request.role)?;
-    let (path, entry) = resolve_target(store, &request.target.replace('\\', "/"))?;
+    let (path, entry) = resolve_target(store, &request.target.replace('\\', "/"), snapshot)?;
     let raw = read_file(store, &path)?;
     let mut block_line = None;
     let mut header_lines = Vec::new();
@@ -263,8 +278,7 @@ pub fn read_memory(store: &ProjectStore, request: &ReadRequest) -> Result<ReadRe
             raw,
         )
     } else {
-        let parsed = parse_session_markdown(&raw)?;
-        let (_, spans) = transcript_layout(&raw);
+        let (parsed, spans) = parse_session_with_spans(&raw);
         let mut rendered = String::new();
         if request.role != "all" {
             rendered.push_str(&format!(
@@ -314,11 +328,11 @@ pub fn read_memory(store: &ProjectStore, request: &ReadRequest) -> Result<ReadRe
         if request.role == "all" {
             rendered.push_str(&raw[cursor..]);
         }
-        let date = entry.as_ref().map(|s| s.date.clone()).or_else(|| {
+        let date = entry.map(|s| s.date.clone()).or_else(|| {
             crate::storage::parse_flexible_timestamp(&parsed.started_at)
                 .map(|t| t.date_naive().to_string())
         });
-        let title = entry.map_or(parsed.title, |s| s.title);
+        let title = entry.map_or(parsed.title, |s| s.title.clone());
         (title, date, rendered)
     };
     if request.around_block.is_some() && block_line.is_none() {
@@ -483,9 +497,10 @@ pub fn read_memory_batch(
     store: &ProjectStore,
     requests: &[ReadRequest],
 ) -> Vec<ReadBatchItem> {
+    let snapshot = OnceCell::new();
     requests
         .iter()
-        .map(|request| match read_memory(store, request) {
+        .map(|request| match read_memory_with_snapshot(store, request, &snapshot) {
             Ok(result) => ReadBatchItem::Success(result),
             Err(error) => ReadBatchItem::Error {
                 target: request.target.clone(),

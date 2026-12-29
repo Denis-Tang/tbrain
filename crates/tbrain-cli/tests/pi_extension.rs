@@ -101,9 +101,13 @@ for (const child of [false, true]) {
 }
 
 fn run_extension(name: &str, driver: &str, check: impl FnOnce(&ProjectStore)) {
-    if Command::new("node").arg("--version").output().is_err() {
-        eprintln!("skipped: node is not installed");
-        return;
+    match Command::new("node").arg("--version").output() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipped: node is not installed");
+            return;
+        }
+        Err(e) => panic!("failed to start node: {e}"),
+        Ok(_) => {}
     }
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("pi-{name}-{}", std::process::id()));
     let (home, repo, memory) = (root.join("home"), root.join("repo"), root.join("memory"));

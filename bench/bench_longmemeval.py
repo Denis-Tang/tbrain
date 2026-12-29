@@ -146,9 +146,13 @@ def run_one(item: dict, run_dir: Path, exe: Path, bin_sha: str, run_fp: str, arg
     hyp = res.get("hypothesis", "")
     verdict, _, _ = locomo.llm_call([{"role": "user", "content": judge_prompt(item, hyp)}],
                                     qdir / "judge_cache", "judge", max_tokens=10)
+    v_norm = verdict.strip().lower()
+    first_tok = (v_norm.split()[0].strip(".,!?:;\"'()[]") if v_norm else "")
+    strict_ok = first_tok == "yes"
     return {"question_id": item["question_id"], "type": item["question_type"],
             "abstention": item["question_id"].endswith("_abs"), "status": res.get("status"),
-            "correct": "yes" in verdict.strip().lower(), "hypothesis": hyp, "answer": str(item["answer"]),
+            "correct": "yes" in v_norm, "strict_correct": strict_ok, "raw_verdict": verdict.strip()[:60],
+            "hypothesis": hyp, "answer": str(item["answer"]),
             "turns": res.get("turns"), "mem_tokens_est": res.get("mem_tokens_est")}
 
 

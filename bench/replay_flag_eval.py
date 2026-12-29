@@ -120,11 +120,11 @@ class Case:
         self.message = self.spec["message"] + (f"\n\n[宿主本轮注入]\n{note}" if note else "")
 
     # ---------- agent ----------
-    def run_agent(self, model: str, effort: str, timeout: int) -> None:
+    def run_agent(self, model: str, effort: str, timeout: int, service_tier: str = "priority") -> None:
         prompt = AGENT_BRIEF.format(startup=self.startup, history=self.history, message=self.message)
         (self.dir / "prompt.md").write_text(prompt, encoding="utf-8")
         cmd = [CODEX, "exec", "-m", model, "-c", f'model_reasoning_effort="{effort}"',
-               "-c", 'service_tier="default"', "-s", "workspace-write", "-C", str(self.cwd),
+               "-c", f'service_tier="{service_tier}"', "-s", "workspace-write", "-C", str(self.cwd),
                "--add-dir", str(self.dir), "--skip-git-repo-check", "--ephemeral",
                "--disable", "hooks", "--disable", "plugins", "--disable", "apps",
                "--disable", "unbounded_connection_retries", "-c", "notify=[]",
@@ -217,7 +217,7 @@ def run_case(spec, root, exe, args):
     case = Case(spec, root, exe)
     try:
         case.setup()
-        case.run_agent(args.model, args.effort, args.timeout)
+        case.run_agent(args.model, args.effort, args.timeout, args.service_tier)
         return case.grade()
     except Exception as err:  # keep the batch going; the failure is part of the report
         return {"id": spec["id"], "kind": spec["kind"], "pass": False, "problems": [f"harness: {err}"],
@@ -231,6 +231,7 @@ def main():
     ap.add_argument("--cases", default="", help="comma-separated case ids; default all")
     ap.add_argument("--model", default="gpt-6.3-astra")
     ap.add_argument("--effort", default="medium")
+    ap.add_argument("--service-tier", default="priority", choices=["priority", "default", "flex"])
     ap.add_argument("--jobs", type=int, default=3)
     ap.add_argument("--timeout", type=int, default=900)
     args = ap.parse_args()

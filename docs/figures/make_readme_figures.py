@@ -366,24 +366,24 @@ def fig_architecture(lang: str) -> None:
     rbox(ax, 31.2, 16.0, 38.4, 9.2, fc=WHITE, ec=COBALT, lw=1.35, rad=1.0, zorder=3)
     ax.text(
         50.4, 23.1,
-        "按消息确定性检索引擎（纯 Rust）" if zh else "Message-Level Deterministic Search Engine (Pure Rust)",
-        fontsize=9.4, fontweight="bold", color=COBALT_DEEP, ha="center", va="center", zorder=4,
+        "分层段索引 segidx 与分域检索引擎（纯 Rust）" if zh else "Pure-Rust segidx LSM & Fielded Search Engine",
+        fontsize=9.3, fontweight="bold", color=COBALT_DEEP, ha="center", va="center", zorder=4,
     )
     # 3 crisp engine component chips inside Box 2D
     pill(
         ax, 38.2, 19.1, 12.2, 3.8,
-        "用户优先 BM25\n规则标题作路标" if zh else "User-First BM25\nRule-Title Signposts",
-        fc=COBALT_TINT, ec=COBALT_LINE, tc=COBALT_DEEP, fs=7.5, bold=False,
+        "分域 BM25F · 64KB 缓冲读\n75/25 双通道时间正序" if zh else "Fielded BM25F · 64KiB Buf\n75/25 Chronological Pack",
+        fc=COBALT_TINT, ec=COBALT_LINE, tc=COBALT_DEEP, fs=7.2, bold=False,
     )
     pill(
         ax, 50.8, 19.1, 11.4, 3.8,
-        "纯函数双语时间线\n上周三 / 2 weeks ago" if zh else "Bilingual Timeline\nPure Date Resolver",
-        fc=EMERALD_TINT, ec=EMERALD_LINE, tc=EMERALD, fs=7.5, bold=False,
+        "双语时间线 + 公开词典\nCC-CEDICT（零人工词）" if zh else "Bilingual Timeline +\nPinned CC-CEDICT Lexicon",
+        fc=EMERALD_TINT, ec=EMERALD_LINE, tc=EMERALD, fs=7.2, bold=False,
     )
     pill(
         ax, 63.1, 19.1, 11.6, 3.8,
-        "本地 ONNX 向量兜底\n仅零命中/跨语种启用" if zh else "Local ONNX Fallback\nNo-Match / Cross-Lang",
-        fc=SURFACE, ec=BORDER, tc=MUTED, fs=7.5, bold=False,
+        "门控 ONNX 向量兜底\n默认关闭 · 权威冲突禁用" if zh else "Gated ONNX Fallback\nOff by Default · R1-Strict",
+        fc=SURFACE, ec=BORDER, tc=MUTED, fs=7.2, bold=False,
     )
 
     # Box 2E: Provenance Verifier
@@ -405,15 +405,15 @@ def fig_architecture(lang: str) -> None:
     rbox(ax, 52.6, 3.0, 17.0, 10.6, fc=AMBER_TINT, ec=AMBER, lw=1.25, rad=1.0, zorder=3)
     ax.text(
         61.1, 11.4,
-        "规则回放与索引自愈" if zh else "Rule Replay & Self-Heal",
+        "规则治理与 segidx 自愈" if zh else "Governance & Self-Heal",
         fontsize=9.1, fontweight="bold", color=AMBER, ha="center", va="center", zorder=4,
     )
     ax.text(
         61.1, 6.9,
-        "按写入序回放 [DECISION] 日志\n生成 INDEX.md 与 index_meta.json\n索引误删或损坏时自动重建"
+        "四值规则状态 · 显式 --worktree\n1 行撤销墓碑防静默遗忘\nsegidx 误删/外改自动重建"
         if zh
-        else "Replays [DECISION] log in order\nto build INDEX.md & index_meta;\nauto-rebuilds if deleted/corrupted",
-        fontsize=7.6, color=TEXT, ha="center", va="center", linespacing=1.35, zorder=4,
+        else "4-valued rule state · --worktree\n1-line revocation tombstones\nsegidx auto-heals on edit/loss",
+        fontsize=7.4, color=TEXT, ha="center", va="center", linespacing=1.35, zorder=4,
     )
 
     # ── Column 3: Delivered to Agent & User ─────────────────────────────────
@@ -451,15 +451,15 @@ def fig_architecture(lang: str) -> None:
     rbox(ax, 75.8, 3.0, 22.0, 10.6, fc=EMERALD_TINT, ec=EMERALD, lw=1.35, rad=1.0, zorder=3)
     ax.text(
         86.8, 11.4,
-        "开局注入与压缩后自动恢复" if zh else "Startup & Compaction Injection",
-        fontsize=9.2, fontweight="bold", color=EMERALD, ha="center", va="center", zorder=4,
+        "开局注入、墓碑与压缩恢复" if zh else "Startup, Tombstones & Recovery",
+        fontsize=9.1, fontweight="bold", color=EMERALD, ha="center", va="center", zorder=4,
     )
     ax.text(
         86.8, 6.8,
-        "• 新会话 & 压缩后自动注入硬约束原话\n• 中途仅推变更差量，无变化保持静默\n• 重复纠正 ≥2 次自动置顶提醒"
+        "• 新会话 & 压缩后注入现行约束原话\n• 1 行列出已撤销旧规，省 55% 空样板\n• 重复纠正 ≥2 次自动置顶提醒"
         if zh
-        else "• Active constraints + #U<n> quotes\n• Mid-session diff-only (silent if same)\n• Repeat count >=2 pinned to top",
-        fontsize=7.8, color=TEXT, ha="center", va="center", linespacing=1.36, zorder=4,
+        else "• Active constraints + #U<n> quotes\n• 1-line retired tombstones (−55% boilerplate)\n• Repeat count >=2 pinned to top",
+        fontsize=7.6, color=TEXT, ha="center", va="center", linespacing=1.36, zorder=4,
     )
 
     # ── Orthogonal, Zero-Crossing Arrows ────────────────────────────────────
@@ -556,17 +556,17 @@ def fig_comparison(lang: str) -> None:
     cols = (
         [
             (1.0, 23.0, "工程机制维度"),
-            (25.2, 18.8, "Tbrain 2.8"),
+            (25.2, 18.8, "Tbrain 2.9"),
             (45.2, 17.5, "手写规则文件\nCLAUDE.md / AGENTS.md"),
-            (63.7, 17.8, "LLM 摘要型记忆\n如 Mem0 / EverOS"),
+            (63.7, 17.8, "LLM 摘要型记忆\n如 Mem0 / Graphiti"),
             (82.5, 16.5, "纯全文 / 向量 RAG\n普通检索插件"),
         ]
         if zh
         else [
             (1.0, 23.0, "Engineering Guarantee"),
-            (25.2, 18.8, "Tbrain 2.8"),
+            (25.2, 18.8, "Tbrain 2.9"),
             (45.2, 17.5, "Static Rule Files\nCLAUDE.md / AGENTS.md"),
-            (63.7, 17.8, "LLM-Summarized Memory\ne.g. Mem0, EverOS"),
+            (63.7, 17.8, "LLM-Summarized Memory\ne.g. Mem0, Graphiti"),
             (82.5, 16.5, "Naive Full-Text /\nVector RAG"),
         ]
     )

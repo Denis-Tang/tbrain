@@ -8,7 +8,7 @@
   <p>Pure Rust · Zero LLM calls by default · Immutable Markdown · Native hooks for Claude Code, Codex, Antigravity, Pi &amp; DSH</p>
 
   <p>
-    <a href="Cargo.toml"><img src="https://img.shields.io/badge/Version-2.8.1-1D4ED8?style=flat-square" alt="Version 2.8.1"></a>
+    <a href="Cargo.toml"><img src="https://img.shields.io/badge/Version-2.9.0-1D4ED8?style=flat-square" alt="Version 2.9.0"></a>
     <img src="https://img.shields.io/badge/Core-Pure%20Rust-0F172A?style=flat-square&logo=rust&logoColor=white" alt="Pure Rust">
     <img src="https://img.shields.io/badge/Default%20LLM%20Cost-%240-047857?style=flat-square" alt="Default LLM Cost $0">
     <img src="https://img.shields.io/badge/Platform-Windows%20x64-334155?style=flat-square" alt="Windows x64">
@@ -130,22 +130,50 @@ Tbrain leaves intent judgment to the active coding agent and hands **everything 
 
 For engineers auditing Tbrain's exact invariants and specifications:
 
-- **Append-Only Verbatim Storage:** Main-session turns (`#U1`, `#A1`, ...) are written atomically to `sessions/*.md` and never modified. Even if you move or delete a session file in an editor, Tbrain locates relocated files by filename and keeps active rule quotes functional.
-- **Code-Enforced Rule Guardrails ([docs/MEMORY_RULES.md](docs/MEMORY_RULES.md) *(ZH)*):** Rules are organized into `constraint`, `principle`, and `decision` tiers. Every `tbrain flag` mutation checks that `--quote` appears verbatim in a real user turn, guards concurrent updates with `--base-version` (recording `[CONFLICT]` evidence on mismatch), and blocks relaxing or retiring a `constraint` unless backed by *new* user words.
-- **Message-Level BM25, Timeline & Dormant Vector Fallback ([docs/SEARCH.md](docs/SEARCH.md) · [docs/TIMELINE.md](docs/TIMELINE.md) · [docs/VECTOR.md](docs/VECTOR.md) *(ZH)*):** Scores user and assistant messages separately (CJK bigrams + English inflection normalization), uses active rule titles as zero-LLM signposts to original quotes, resolves English/Chinese dates in ~60 µs/message, and keeps the optional local ONNX model (`tbrain-embed`) completely dormant unless a query hits `no_match` or `cross_language`.
-- **Self-Healing Indexes & Corruption Transparency:** `INDEX.md` and `state/index_meta.json` are pure deterministic replays of `[DECISION]` records. Delete or corrupt them and Tbrain rebuilds automatically; if a decision record inside a session file is damaged, Tbrain explicitly warns which rule ID and file may be stale instead of silently masking the error.
+- **Append-Only Verbatim Storage & Pure-Rust `segidx` LSM:** Main-session turns (`#U1`, `#A1`, ...) are written atomically to `sessions/*.md` and never modified. Derived indexing runs on a zero-C-dependency pure-Rust size-tiered LSM (`state/segidx/`) with 64 KiB buffered posting reads, dual-slot CRC32C manifests (`500/500` crash recovery), and automatic reconciliation when session files are externally edited, relocated, or deleted.
+- **Code-Enforced Rule Guardrails & Revocation Tombstones ([docs/MEMORY_RULES.md](docs/MEMORY_RULES.md) *(ZH)*):** Rules are organized into `constraint`, `principle`, and `decision` tiers under a 4-valued authority state (`Active`, `Superseded`, `Retired`, `Conflict/OtherScope`) with explicit `--worktree` scoping. Every `tbrain flag` mutation checks that `--quote` appears verbatim in a real user turn, guards concurrent updates with `--base-version`, blocks relaxing a `constraint` without *new* user words, and surfaces compact 1-line revocation tombstones at startup so retired rules never vanish silently (`−54.8%` empty startup boilerplate while keeping full `3,000 / 4,000`-char active rule caps).
+- **Fielded Retrieval, Pinned Bilingual Lexicon & R1-Strict Gated Fallback ([docs/SEARCH.md](docs/SEARCH.md) · [docs/TIMELINE.md](docs/TIMELINE.md) · [docs/VECTOR.md](docs/VECTOR.md) *(ZH)*):** Separates blockquotes, code/logs, and user prose syntactically (`10/10` on buried 6 KB log-tail instructions), runs bounded RM3 + 1-hop bridging, packs output with a `75/25` user/assistant split sorted chronologically inside each session (`U1 < A1 < U2`), supports an optional SHA-256-pinned public `CC-CEDICT` bilingual lexicon (zero hand-authored synonyms), resolves English/Chinese dates in ~60 µs/message, and keeps the optional local ONNX model (`tbrain-embed`, `--vector auto`, off by default) strictly gated against authority/rule conflicts (`0/180` false triggers).
+- **Self-Healing Indexes & Corruption Transparency:** `INDEX.md`, `state/index_meta.json`, and `state/segidx/` are pure deterministic projections of `sessions/*.md`. Delete or corrupt them and Tbrain rebuilds automatically (`20/20` exact post-edit parity); if a decision record inside a session file is damaged, Tbrain explicitly warns which rule ID and file may be stale instead of silently masking the error.
 
 ---
 
 ## Benchmarks
 
-Tbrain publishes **all evaluation scripts, anonymized summary JSONs, confidence intervals, and negative/retracted findings** in [`docs/research/`](docs/research/README.md) *(ZH)* and [`bench/`](bench/README.md) *(ZH)*. We never cherry-pick numbers or compare across mismatched models and prompts.
+Tbrain publishes **all evaluation scripts, anonymized summary JSONs, confidence intervals, and negative/falsified findings** in [`docs/research/`](docs/research/README.md) *(ZH)* and [`bench/`](bench/README.md) *(ZH)*. We report gains alongside statistical parity slices, ceiling effects, and explicit failure boundaries rather than cherry-picking favorable slices.
 
-### 1. BEAM 500K Head-to-Head (`Tbrain 2.8.1` vs `Mem0 2.2.1` vs `EverOS`)
+### 1. 10,000-Session Local Storage & Indexing Benchmark (`121.6 MiB` Markdown)
 
-Under a pre-frozen protocol across **35 long public conversations (700 questions, 1,959 rubric items)** using the exact same answering & blind judge model (`openai/gpt-5.6-luna`) and the same 32,000-character memory budget:
+Under a matched serial harness over **10,000 high-entropy bilingual engineering sessions (100,000 messages, `121.63 MiB` raw Markdown)** with aligned durability (`sync_data`/`sync_all`), Tbrain 2.9's pure-Rust `tbrain-segidx` compares against open-source local engines as follows:
 
-![BEAM 500K Head-to-Head Evaluation and Cost Efficiency](docs/figures/beam_eval_en.png)
+![10,000-Session Local Engine Benchmark](docs/figures/scale_10k_engines_en.png)
+
+- **Matched bare-engine harness:** `tbrain-segidx` achieves `20.0 ms` p50 / `47.5 ms` p95 cold-process latency, `11.5×` sustained 160-append OS write amplification (`104×` lower than Tantivy `1,201×`, `856×` lower than redb `9,843×`, `7,247×` lower than legacy `2.8.1`), `+0.90 MiB` binary delta, `0` C dependencies, and `500/500` crash recovery (`20/20` exact post-edit parity). *(Note: Tantivy `0.22` links C `zstd-sys`, while `0.27` with `--no-default-features` removes the C dependency.)*
+- **Full production CLI end-to-end (`tbrain.exe`, incl. `28.4 ms` process spawn & rule governance):** `101.8 ms` p50 / `141.6 ms` p95 across 70 mixed queries (**`48×` p50 / `187×` p95 speedup** over `2.8.1`'s `5,012 / 27,841 ms`), `24.9 MiB` max query RAM, `10.9 s` / `120.3 MiB` peak streaming rebuild, and **`−91.6%` p95 OS `ReadOps`** (`−47.3%` buried 6 KB log-tail p95) via buffered `SegmentReader`. On sequential `tbrain hook` appends, `segidx` delta WA is `8.8×` (same-session) and `338×` (new-session, rewriting a ~2 MiB metadata journal every 32 appends; `504×/750×` whole-process, still >110× lower than `2.8.1`).
+
+### 2. Untouched Blind Holdout Scorecard (`1,647` Items + `64` Real Coding Runs)
+
+After freezing binary `332cf308` (`v2.9.0` core), we unlocked an untouched blind holdout (`2,692` opaque `sess_<8hex>` IDs, `0` cached calls, `100%` budget & immutability compliance) covering real Python (`jinja`) and Rust (`globset`/`semver`) counterfactual coding worlds plus blind QA pillars:
+
+![Untouched Blind Holdout Scorecard — Gains, Parity & Honest Boundaries](docs/figures/blind_eval_scorecard_en.png)
+
+- **Real counterfactual coding (`16` worlds × `4` arms = `64` real `pytest`/`cargo test --offline` runs, zero LLM judge):** Tbrain 2.9 reaches **`100%` resolution (`16/16`, `0%` wrong-world errors, `100%` World-D `flag retire` recovery)** vs `25%` No-Memory (`p = 4.88e-4`) and `50%` stale `AGENTS.md` (`50%` wrong-world errors, `0%` on `flag retire`, `p = 7.81e-3`), with `−34.2%` startup chars vs `2.8.1` (`763k` vs `637k` total tokens across all 16 tasks, and `−35.3%` tokens on all 3 Rust distractor tasks).
+- **Verified blind gains:** `6 KB` buried log-tail instruction visibility `10% → 100%`; anti-stale Clean Evidence Delivery `CED@B` `10.0% → 69.2%` (`+59.2 pp`, `p = 8.47e-22`, **`0.0%` false demotion** on active controls, **`100%` historical audit recall**); non-vector cross-lingual/fuzzy QA `66.5% → 80.0%` (`+13.5 pp`, `p = 1.40e-6`, `MKQA ZH→EN 40.0% → 93.3%`) at **`−39.1%` fewer input tokens**; optional gated vector fallback (`--vector auto`) reaches **`96.5%`** (`PrefEval 27.5% → 100%`) with **`0/180`** false triggers on rule-conflict/stale cases.
+- **Honest parity slices & open boundaries:** On blind Temporal (`217Q`: `69.6%` vs `70.5%`, `p = 0.75`) and Abstention (`240Q`: `94.2%` vs `94.2%`, `p = 1.00`), 2.9 holds statistical parity while cutting input tokens `−8.6%` to `−17.9%` (`MuSiQue` selective AURC `−16.3%`). Pure implicit zero-overlap preferences (`PrefEval`) remain a non-vector ceiling (`27.5%` without vector fallback), uncodified prose supersession (`A3/A4/A6`) is intentionally deferred to the LLM to preserve `0%` false demotions, and strict 5-event global ordering over 100K-token narratives (`BEAM_event_ordering`) scores `0/20` under a single 16 KB window. *(Disclosure: blind coding is 100% programmatic; blind QA used Gemini reader + independent anonymized Gemini judge with `96.8%–100%` bidirectional swap consistency; OpenAI second-vendor re-check pending OAuth refresh. Full log: [2026-12-30 R1–R2 Research Log](docs/research/2026-12-30-r1-r2-autonomous-research-and-blind-eval.md) *(ZH)*.)*
+
+### 3. External Framework Tradeoffs (`Tbrain` vs `Mem0` vs `Graphiti` + Full 500Q Reference)
+
+Under matched serial runs on `gpt-5.6-luna`:
+
+![External Memory Framework Comparison — Cost, Fidelity & Full 500Q Reference](docs/figures/external_cost_and_fidelity_en.png)
+
+- **Ingestion cost vs exactness:** Across `102` matched items (`569` sessions), Mem0 burned `5.61M` input tokens (`749` LLM calls; `7.4 min/Q` on long chat) and Graphiti burned `17.18M` input tokens (`5,168` calls; `21.7 min/Q`), whereas Tbrain used **`0` ingest LLM tokens** (`33 ms` local rebuild). On the `90Q` mini-repo exact-parameter check (a simple ceiling suite where plain BM25 also scores `100%`), LLM-on-write rewriting caused Mem0 to drop to `88.9%` and Graphiti to `93.3%`.
+- **Full 500Q LongMemEval_S reality check:** Rather than extrapolating from the tiny `12Q` cost slice (`Tbrain 12/12`, `Mem0 12/12`, `Graphiti 8/12` with tighter truncation), we evaluated the entire **500-question LongMemEval_S**: `Tbrain 2.8.1` scored **`76.2%`** vs plain flat BM25 **`74.6%`** (`+1.6 pp`, `p = 0.46`, not statistically significant; `93.6%` blind-judge agreement) and No-Memory `6.2%`. Full write-up: [Wave 1 Diagnostics](docs/research/2026-12-29-wave1-diagnostics.md) *(ZH)*.
+
+### 4. BEAM 500K Head-to-Head — All 10 Categories (`Tbrain 2.8.1` vs `Mem0 2.2.1` vs `EverOS`)
+
+Under a pre-frozen protocol across **35 long public conversations (700 questions, 1,959 rubric items)** using the exact same answering & blind judge model (`openai/gpt-5.6-luna`) and 32,000-character memory budget (archived `2026-12-25` run, showing all 10 categories without omitting weak slices):
+
+![BEAM 500K All-10-Category Head-to-Head Comparison](docs/figures/beam_eval_v2_en.png)
 
 | System | Mean Score (/100) | Score ≥ 0.5 | Abstention (/100) | Avg Context (est. tokens) | Cumulative Ingest | Standalone Store |
 |---|---:|---:|---:|---:|---:|---:|
@@ -154,25 +182,21 @@ Under a pre-frozen protocol across **35 long public conversations (700 questions
 | EverOS (`b1f865e`) | 62.87 | 491 / 700 | 40.71 | 7,998 | 36.91 h | *(shared DB)* |
 
 **How to read these results honestly:**
-- **Overall score parity without LLM ingestion:** Tbrain recorded the highest mean score (`65.13`), while storing all `19,029 / 19,029` user turns verbatim with **0 LLM extractions** and **0 vector fallback triggers**. In 10,000 conversation-cluster bootstrap draws, `Tbrain − Mem0 = +1.44 [−1.14, +3.96]` and `Tbrain − EverOS = +2.26 [−0.13, +4.65]` — neither crosses our pre-registered 5-point superiority threshold, so we report parity rather than claiming statistical dominance.
-- **Where Tbrain pulls far ahead:** **Abstention** (`64.29` vs `47.14` / `40.71`) — because Tbrain returns verbatim evidence and honest coverage counts instead of fabricated summaries, models hallucinate far less when evidence is missing. Tbrain also scores highest on **Information Extraction** (`80.92` vs `77.07` / `77.48`) and **Knowledge Update** (`60.71` vs `56.67` / `50.60`), while using **21% fewer context tokens** and **37× less standalone disk space** than Mem0 (optional shared fallback model adds ~241 MiB if installed).
-- **Known tradeoffs & open fronts:** Excluding the 70 abstention questions, all three average `65.2–65.5`. Event ordering (`45.7`) and temporal reasoning (`47.3`) remain active research priorities. Retrieval median latency in this benchmark was `531 ms` (p95 `984 ms`, including repeated CLI process startup) vs Mem0 `250 ms` (in-process) and EverOS `344 ms` (local HTTP). Cumulative ingest hours include queuing/rate-limits and are not guaranteed speedup ratios. Full write-up: [2026-12-25 BEAM & Preferences Study](docs/research/2026-12-25-beam-and-preferences.md) *(ZH)* · Data: [`docs/eval/2026-12-25-beam-and-preferences.json`](docs/eval/2026-12-25-beam-and-preferences.json).
+- **Overall score parity without LLM ingestion:** Tbrain recorded `65.13` (partial-credit rubric mean, not exact match) with **0 LLM extractions** and **0 vector fallback triggers**. In 10,000 conversation-cluster bootstrap draws, `Tbrain − Mem0 = +1.44 [−1.14, +3.96]` and `Tbrain − EverOS = +2.26 [−0.13, +4.65]` — both CIs cross zero and fall below our pre-registered 5-point threshold, so we report parity rather than statistical superiority.
+- **Moat vs weakness:** **Abstention** (`64.29` vs `47.14` / `40.71`) is the sole large lead, while excluding abstention all three average `65.2–65.5` across the remaining 9 categories (`630Q`). **Global Event Ordering** (`45.7` partial credit; `0/20` strict exact-order) and **Temporal Reasoning** (`47.3`) remain honest limitations. Retrieval median latency in this archived 2.8.1 run was `531 ms` (incl. CLI spawn) vs Mem0 `250 ms` (in-process) and EverOS `344 ms` (HTTP); `v2.9.0`'s `segidx` directly targets this scaling bottleneck. Full write-up: [2026-12-25 BEAM & Preferences Study](docs/research/2026-12-25-beam-and-preferences.md) *(ZH)* · Data: [`docs/eval/2026-12-25-beam-and-preferences.json`](docs/eval/2026-12-25-beam-and-preferences.json).
 
-### 2. Rule Adherence, Compaction Survival & Verbatim Search
+### 5. Rule Adherence, Compaction Survival & Historical v2.8 Search Upgrade
 
 ![Rule Survival, Post-Compaction Recovery & Message-Level Search Upgrade](docs/figures/rules_recovery_en.png)
 
 - **Cross-session rule adherence (PrefEval, n=100):** `13/100` (No Memory) → `70/100` (Tbrain 2.8.0) → **`79/100`** (Tbrain 2.8.1; `+9 pp`, 95% CI `[+1, +18]`). *(In this tiny 5-item profile, Mem0 fits all 5 preferences in a single recall window at 99/100, which does not extrapolate to long-running repositories.)*
 - **Survival across automatic context compaction (n=40):** `22/40` (55%) → **`31/40` (77.5%)** (`+22.5 pp`, 95% CI `[+12.5, +32.5]`).
 - **Safe retirement (n=20 each):** **`20/20`** correctly retired when explicitly requested; **`0/20`** falsely retired during normal tasks.
-- **Message-level search upgrade (2.7.1 → 2.8, zero LLM calls):**
-  - Real project memory (76 rule titles → page-1 original user quote): `46%` → **`97%`** (`86%` even without rule-title signposts).
-  - BEAM 100K (355 questions → page-1 annotated evidence, same ~2,300 token budget): `41%` → **`65%`** across all 9 categories.
-  - Pure-Rust throughput: `~0.5–0.6 s` over 2,000 sessions / 10,000 messages; bilingual date parser processes 99,046 LongMemEval user turns in `~6 s`.
+- **Message-level search upgrade (2.7.1 → 2.8, zero LLM calls):** Real project memory page-1 hit rate `46%` → **`97%`** (`86%` without rule-title signposts); BEAM 100K (`355Q`) page-1 annotated evidence `41%` → **`65%`** across all 9 categories.
 
-> **Reproduce all README charts:** `python docs/figures/make_readme_figures.py`
+> **Reproduce all README charts:** `python docs/figures/make_readme_figures.py && python docs/figures/make_readme_r2_figures.py`
 > **Historical v2.4 Benchmarks (LoCoMo 1,986Q, Anti-Pollution, Dreaming Ablation):** See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) *(ZH)*.
-> **Open Research & Retraction Log:** See [docs/research/README.md](docs/research/README.md) *(ZH)*.
+> **Open Research, Falsification Graveyard & Retraction Log:** See [docs/research/README.md](docs/research/README.md) *(ZH)*.
 
 ---
 
@@ -185,10 +209,10 @@ Under a pre-frozen protocol across **35 long public conversations (700 questions
 | Layer | Implementation |
 |---|---|
 | Core Engine & CLI | Pure Rust workspace (`tbrain-core`, `tbrain-cli`) — zero external runtime dependencies |
-| Retrieval Engine | Message-level BM25 (CJK bigrams + English normalization) · pure-function bilingual timeline · rule-title signposts |
-| Optional Vector Fallback | Standalone `tbrain-embed` ONNX helper (`paraphrase-multilingual-MiniLM-L12-v2` quantized, 384-dim, SHA-256 verified) — never loaded unless triggered |
-| Desktop Workbench | Tauri 2 + native HTML / CSS / JS (`tbrain-desktop`) — zero heavy frontend framework |
-| Local Storage | Append-only Markdown (`sessions/`) + deterministic derived state (`INDEX.md`, `state/index_meta.json`) |
+| Retrieval & Index Engine | Pure-Rust `tbrain-segidx` LSM (64 KiB buffered reader) · fielded BM25F · `75/25` chronological packing · pure-function bilingual timeline · optional SHA-256-pinned public `CC-CEDICT` lexicon |
+| Optional Vector Fallback | Standalone `tbrain-embed` ONNX helper (`paraphrase-multilingual-MiniLM-L12-v2` quantized, 384-dim, SHA-256 verified) — off by default, R1-strict gated against authority conflicts |
+| Desktop Workbench | Tauri 2 + native HTML / CSS / JS (`tbrain-desktop`) — zero heavy frontend framework · signed in-app auto-updater (`latest-v2.json`) |
+| Local Storage | Append-only Markdown (`sessions/`) + rebuildable derived state (`INDEX.md`, `state/index_meta.json`, `state/segidx/`) |
 
 ### On-Disk Vault Layout
 
@@ -199,14 +223,15 @@ Under a pre-frozen protocol across **35 long public conversations (700 questions
 │   └── 2026-12/
 │       └── 2026-12-25_100412_ab12cd.md   # Immutable verbatim turns (#U1, #A1...) + [DECISION] log
 └── state/
-    └── index_meta.json             # Deterministic replay projection (auto-heals if deleted/corrupted)
+    ├── index_meta.json             # Deterministic replay projection (auto-heals if deleted/corrupted)
+    └── segidx/                     # Pure-Rust size-tiered LSM segments + CRC32C dual manifests (rebuildable)
 ```
 
 ---
 
 ## Quick Start
 
-> **Platform & Release Status:** Tbrain targets **Windows x64** (`tbrain-desktop` and process-tree subagent detection use Windows APIs). The latest `2.8.1` architecture is currently built from source below; the prebuilt GitHub installer still points to legacy [v2.4.0](https://github.com/Denis-Tang/tbrain/releases/tag/v2.4.0) until the next release build is published.
+> **Platform & Installer:** Tbrain targets **Windows x64** (`tbrain-desktop` and process-tree subagent detection use Windows APIs). Download the signed **`v2.9.0`** installer directly from [GitHub Releases](https://github.com/Denis-Tang/tbrain/releases/latest) (supports in-app signed auto-updates via `latest-v2.json`), or build from source below.
 
 ### 1. Build from Source
 
